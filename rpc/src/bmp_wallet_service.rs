@@ -84,6 +84,10 @@ pub struct WalletNotOpen;
 /// can hold `Arc<dyn BmpWalletService>` and be exercised against a stub in tests. Deliberately
 /// *not* a subtrait of [`crate::wallet::WalletService`]: that trait models the bitcoind-backed
 /// trade wallet, which this user-facing wallet no longer depends on.
+#[expect(
+    clippy::double_must_use,
+    reason = "tonic::async_trait marks generated futures as must-use"
+)]
 #[tonic::async_trait]
 pub trait BmpWalletService {
     /// Whether the wallet is open and, if a chain data source is configured, has completed at

@@ -29,8 +29,8 @@ use zeroize::Zeroizing;
 
 use crate::chain_data_source::ChainDataSource;
 use crate::coin_selection::{AlwaysSpendImportedFirst, SpendImportedOnly};
-use crate::error::{Result, WalletErrorKind};
 use crate::error::WalletErrorKind::InvalidUTXO;
+use crate::error::{Result, WalletErrorKind};
 use crate::password::Password;
 use crate::persisted::{BMPDatabase, BMPWalletPersister as _, DBStorage, PersistenceError};
 use crate::protocol_wallet_api::{
@@ -721,7 +721,7 @@ impl BMPWallet {
         if !visited.insert(txid) {
             return Ok(());
         }
-        let mut found: Option<std::sync::Arc<Transaction>> = None;
+        let mut found: Option<Arc<Transaction>> = None;
         let mut confirmed = false;
         for wallet in self.graph_wallets() {
             if let Some(wallet_tx) = wallet.get_tx(txid) {
@@ -999,9 +999,10 @@ impl ProtocolWalletApi for BMPWallet {
     }
 
     fn lock_utxo(&mut self, utxo: OutPoint) -> Result<()> {
-        let is_wallet_utxo = self.list_utxos().iter().any(|u| {
-            u.tx_id == utxo.txid && u.vout == utxo.vout
-        });
+        let is_wallet_utxo = self
+            .list_utxos()
+            .iter()
+            .any(|u| u.tx_id == utxo.txid && u.vout == utxo.vout);
 
         if !is_wallet_utxo {
             return Err(InvalidUTXO);
