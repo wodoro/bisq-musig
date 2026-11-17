@@ -1,38 +1,46 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::collections::btree_map::Entry;
+use std::sync::{Arc, Mutex};
 
 use bdk_wallet::bitcoin::address::{NetworkChecked, NetworkUnchecked, NetworkValidation};
 use bdk_wallet::bitcoin::{
-    Address, Amount, FeeRate, Network, Psbt, TapSighash, Transaction, Txid, XOnlyPublicKey,
+    Address, Amount, FeeRate, Network, Psbt, Script, TapSighash, Transaction, Txid, XOnlyPublicKey,
 };
-use guardian::ArcMutexGuardian;
 use musig2::secp::{MaybeScalar, Point, Scalar};
 use musig2::{PartialSignature, PubNonce};
 use protocol::multisig::{KeyCtx, KeyPair, PointExt as _, SigCtx};
 use protocol::receiver::{Receiver, ReceiverList};
+use protocol::script_paths;
 use protocol::state::{ClosureType, TradeState};
 use protocol::transaction::{
     ClaimTxBuilder, CustomPayoutTxBuilder, DepositTxBuilder, NetworkParams as _, PenaltyTxBuilder,
     RedirectTxBuilder, SwapTxBuilder, TransactionExt as _, WarningTxBuilder,
 };
-use protocol::{mocks, script_paths};
 use thiserror::Error;
 use tracing::{info, instrument};
+use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::storage::{ByRef, ByVal, Storage};
 
 pub trait TradeModelStore {
-    fn add_trade_model(&self, trade_model: TradeModel);
+    /// Adds `trade_model`, unless a trade with the same ID exists, in which case the existing
+    /// one is kept and `false` returned.
+    fn add_trade_model(&self, trade_model: TradeModel) -> bool;
     fn get_trade_model(&self, trade_id: &str) -> Option<Arc<Mutex<TradeModel>>>;
 }
 
-type TradeModelMemoryStore = Mutex<BTreeMap<String, Arc<Mutex<TradeModel>>>>;
+pub type TradeModelMemoryStore = Mutex<BTreeMap<String, Arc<Mutex<TradeModel>>>>;
 
 impl TradeModelStore for TradeModelMemoryStore {
-    fn add_trade_model(&self, trade_model: TradeModel) {
-        // TODO: Maybe use try_insert (or similar), to disallow overwriting a trade model with the same ID.
-        self.lock().unwrap().insert(trade_model.trade_id.clone(), Arc::new(Mutex::new(trade_model)));
+    fn add_trade_model(&self, trade_model: TradeModel) -> bool {
+        match self.lock().unwrap().entry(trade_model.trade_id.clone()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert(Arc::new(Mutex::new(trade_model)));
+                true
+            }
+        }
     }
 
     fn get_trade_model(&self, trade_id: &str) -> Option<Arc<Mutex<TradeModel>>> {
@@ -40,14 +48,14 @@ impl TradeModelStore for TradeModelMemoryStore {
     }
 }
 
-pub static TRADE_MODELS: LazyLock<TradeModelMemoryStore> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
-#[derive(Default)]
+/// The state of one trade. Methods that need the trade wallet take it as an argument, so the
+/// caller decides how long the wallet stays locked (e.g. across coin selection and locking the
+/// selected coins).
 pub struct TradeModel {
     trade_id: String,
     my_role: Role,
+    network: Network,
     state: TradeState,
-    trade_wallet: Option<Arc<Mutex<dyn ProtocolWalletApi + Send + 'static>>>,
     keys: Keys,
     deposit_tx: DepositTx,
     swap_tx: SwapTx,
@@ -193,13 +201,20 @@ macro_rules! access {
 }
 
 impl TradeModel {
-    pub fn new(trade_id: String, my_role: Role) -> Self {
-        let mut trade_model = Self { trade_id, my_role, ..Default::default() };
-        let network = trade_model.trade_wallet.insert(if trade_model.am_buyer() {
-            Arc::new(Mutex::new(mocks::mock_buyer_trade_wallet()))
-        } else {
-            Arc::new(Mutex::new(mocks::mock_seller_trade_wallet()))
-        }).lock().unwrap().network();
+    pub fn new(trade_id: String, my_role: Role, network: Network) -> Self {
+        let mut trade_model = Self {
+            trade_id,
+            my_role,
+            network,
+            state: TradeState::default(),
+            keys: Keys::default(),
+            deposit_tx: DepositTx::default(),
+            swap_tx: SwapTx::default(),
+            penalty_tx: PenaltyTx::default(),
+            custom_payout_tx: CustomPayoutTx::default(),
+            buyer_txs: ArbitrationTxs::default(),
+            seller_txs: ArbitrationTxs::default(),
+        };
         for txs in [&mut trade_model.buyer_txs, &mut trade_model.seller_txs] {
             txs.warning.builder.set_lock_time(network.warning_lock_time());
             txs.redirect.builder.set_lock_time(network.redirect_lock_time());
@@ -213,11 +228,6 @@ impl TradeModel {
 
     pub const fn am_buyer(&self) -> bool {
         matches!(self.my_role, Role::BuyerAsMaker | Role::BuyerAsTaker)
-    }
-
-    fn trade_wallet(&self) -> Result<ArcMutexGuardian<dyn ProtocolWalletApi + Send + 'static>> {
-        Ok(ArcMutexGuardian::take(self.trade_wallet.clone()
-            .ok_or(ProtocolErrorKind::MissingTradeWallet)?).unwrap())
     }
 
     #[instrument(skip_all)]
@@ -268,8 +278,11 @@ impl TradeModel {
         Ok(())
     }
 
-    pub fn set_trade_fee_receiver(&mut self, receiver: Option<Receiver<NetworkUnchecked>>) -> Result<()> {
-        let network = self.trade_wallet()?.network();
+    pub fn set_trade_fee_receiver(
+        &mut self,
+        receiver: Option<Receiver<NetworkUnchecked>>,
+    ) -> Result<()> {
+        let network = self.network;
         self.deposit_tx.builder.set_trade_fee_receivers(receiver
             .map(|r| r.require_network(network)).transpose()?
             .into_iter().collect());
@@ -288,11 +301,11 @@ impl TradeModel {
         Ok(RedirectTxBuilder::available_amount_msat(escrow_amount, self.prepared_tx_fee_rate()?)?)
     }
 
-    pub fn init_my_key_shares(&mut self) -> Result<()> {
+    pub fn init_my_key_shares(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<()> {
         self.keys.buyer_payout_ctx.init_my_key_share();
         self.keys.seller_payout_ctx.init_my_key_share();
         if self.keys.my_multisig_script_key.is_none() {
-            self.keys.my_multisig_script_key = Some(self.trade_wallet()?.new_internal_key()?);
+            self.keys.my_multisig_script_key = Some(wallet.new_internal_key()?);
         }
         Ok(())
     }
@@ -314,7 +327,7 @@ impl TradeModel {
 
     // TODO: Try to refactor this method:
     pub fn aggregate_key_shares(&mut self) -> Result<()> {
-        let network = self.trade_wallet()?.network();
+        let network = self.network;
         self.keys.buyer_payout_ctx.aggregate_pub_key_shares()?;
         self.keys.seller_payout_ctx.aggregate_pub_key_shares()?;
 
@@ -368,9 +381,8 @@ impl TradeModel {
         Ok(())
     }
 
-    pub fn init_my_addresses(&mut self) -> Result<()> {
+    pub fn init_my_addresses(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<()> {
         if self.penalty_tx.builder.payout_address().is_err() {
-            let mut wallet = self.trade_wallet()?;
             if !self.am_buyer() {
                 self.swap_tx.builder.set_payout_address(wallet.new_address()?);
             }
@@ -379,7 +391,6 @@ impl TradeModel {
             my_txs.redirect.builder.set_anchor_address(wallet.new_address()?);
             my_txs.claim.builder.set_payout_address(wallet.new_address()?);
             self.penalty_tx.builder.set_payout_address(my_txs.claim.builder.payout_address()?.clone());
-            drop(wallet);
         }
         Ok(())
     }
@@ -393,8 +404,11 @@ impl TradeModel {
         })
     }
 
-    pub fn set_peer_addresses(&mut self, addresses: ExchangedAddresses<ByVal, NetworkUnchecked>) -> Result<()> {
-        let addresses = addresses.require_network(self.trade_wallet()?.network())?;
+    pub fn set_peer_addresses(
+        &mut self,
+        addresses: ExchangedAddresses<ByVal, NetworkUnchecked>,
+    ) -> Result<()> {
+        let addresses = addresses.require_network(self.network)?;
         let peer_txs = if self.am_buyer() { &mut self.seller_txs } else { &mut self.buyer_txs };
         peer_txs.warning.builder.set_anchor_address(addresses.warning_tx_fee_bump);
         peer_txs.redirect.builder.set_anchor_address(addresses.redirect_tx_fee_bump);
@@ -402,13 +416,17 @@ impl TradeModel {
         Ok(())
     }
 
-    pub fn init_my_half_deposit_psbt(&mut self) -> Result<()> {
-        if self.my_half_deposit_psbt().is_err() {
-            if self.am_buyer() {
-                self.deposit_tx.builder.init_buyers_half_psbt(&mut *self.trade_wallet()?, &mut rand::rng())?;
-            } else {
-                self.deposit_tx.builder.init_sellers_half_psbt(&mut *self.trade_wallet()?, &mut rand::rng())?;
-            }
+    /// Selects our funding coins and locks them in `wallet`, which must stay borrowed throughout
+    /// so that nothing else can select them in between.
+    pub fn init_my_half_deposit_psbt(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<()> {
+        if self.am_buyer() {
+            self.deposit_tx
+                .builder
+                .init_buyers_half_psbt(wallet, &mut rand::rng())?;
+        } else {
+            self.deposit_tx
+                .builder
+                .init_sellers_half_psbt(wallet, &mut rand::rng())?;
         }
         Ok(())
     }
@@ -470,10 +488,11 @@ impl TradeModel {
     }
 
     pub fn set_redirection_receivers<I, E>(&mut self, receivers: I) -> Result<(), E>
-        where I: IntoIterator<Item = Result<Receiver<NetworkUnchecked>, E>>,
-              E: From<ProtocolErrorKind>
+    where
+        I: IntoIterator<Item = Result<Receiver<NetworkUnchecked>, E>>,
+        E: From<ProtocolErrorKind>,
     {
-        let network = self.trade_wallet()?.network();
+        let network = self.network;
         let mut vec = Vec::new();
         for receiver in receivers {
             vec.push(receiver?.require_network(network).map_err(ProtocolErrorKind::from)?);
@@ -659,7 +678,7 @@ impl TradeModel {
         Ok(())
     }
 
-    pub fn sign_deposit_psbt(&mut self) -> Result<bool> {
+    pub fn sign_deposit_psbt(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<bool> {
         // Check that we have all the prepared tx data we need:
         let my_txs = if self.am_buyer() { &self.buyer_txs } else { &self.seller_txs };
         my_txs.warning.builder.signed_tx()?;
@@ -676,9 +695,9 @@ impl TradeModel {
         // Now sign the Deposit Tx. It is CRITICAL that we don't share the PSBT or signed tx until
         // the trade state has successfully advanced past `Init` to `Deposit`.
         if self.am_buyer() {
-            self.deposit_tx.builder.sign_buyer_inputs(&mut *self.trade_wallet()?)?;
+            self.deposit_tx.builder.sign_buyer_inputs(wallet)?;
         } else {
-            self.deposit_tx.builder.sign_seller_inputs(&mut *self.trade_wallet()?)?;
+            self.deposit_tx.builder.sign_seller_inputs(wallet)?;
         }
         self.update_state(TradeState::Deposit)
     }
@@ -693,9 +712,22 @@ impl TradeModel {
         Ok(())
     }
 
-    pub fn signed_deposit_tx(&self) -> Result<Transaction> {
+    /// The fully signed Deposit Tx, with the peer's signatures from `peers_psbt`. Unlike
+    /// [`Self::combine_deposit_psbts`], this does not keep them, so that a set the network
+    /// rejects can be replaced by a retry.
+    pub fn signed_deposit_tx_with(&self, peers_psbt: Psbt) -> Result<Transaction> {
         access!(self, _ if self.state >= Deposit)?;
-        Ok(self.deposit_tx.builder.signed_tx()?)
+        Ok(self
+            .deposit_tx
+            .builder
+            .signed_tx_combined_with(peers_psbt)?)
+    }
+
+    /// The txid of the Deposit Tx, known to both peers once we have signed it, even before we
+    /// hold the peer's signatures.
+    pub fn deposit_txid(&self) -> Result<Txid> {
+        access!(self, _ if self.state >= Deposit)?;
+        Ok(*self.deposit_tx.builder.txid()?)
     }
 
     pub fn set_swap_tx_input_peers_partial_signature(&mut self, sig: PartialSignature) {
@@ -775,14 +807,29 @@ impl TradeModel {
         self.update_state(TradeState::SellerReadyToRelease)
     }
 
-    pub fn close_trade(&mut self, closure_type: ClosureType) -> Result<bool> {
+    pub fn close_trade(
+        &mut self,
+        closure_type: ClosureType,
+        wallet: &mut dyn ProtocolWalletApi,
+    ) -> Result<bool> {
         match closure_type {
             ClosureType::Forced if !self.am_buyer() => {
                 self.swap_tx.builder.signed_tx()?;
                 // TODO: Make sure we are committed to broadcasting the Swap Tx.
             }
-            ClosureType::Cooperative | ClosureType::Forced => {
-                // TODO: Should export the private key to the wallet, not just check we've got it:
+            ClosureType::Cooperative => {
+                // TODO(RW-02): Neither this nor the release of our key share in SignSwapTx checks
+                //  that the deposit is confirmed; the trade state alone gates them, and the client
+                //  owns the confirmation check (BT-01). The daemon now sees the deposit through
+                //  the trade wallet, so the protocol ADR should decide whether it checks too.
+                let prv_key = *self.keys.my_payout_ctx_mut().aggregated_key()?.prv_key()?;
+                self.penalty_tx.builder.signed_tx()?;
+                // Import before closing, so a failed import leaves the trade open for a retry.
+                self.import_my_payout_key(prv_key, wallet)?;
+            }
+            ClosureType::Forced => {
+                // TODO: As in the cooperative close, import the private key into the wallet,
+                //  not just check we've got it:
                 self.keys.my_payout_ctx_mut().aggregated_key()?.prv_key()?;
                 self.penalty_tx.builder.signed_tx()?;
                 // TODO: If forced closure, make sure we've seen the Swap Tx on the network.
@@ -792,9 +839,40 @@ impl TradeModel {
                 // TODO: Make sure we are committed to broadcasting the Custom Payout Tx, unless we
                 //  have already seen it on the network.
             }
-            _ => todo!("unimplemented closure type")
+            _ => return Err(ProtocolErrorKind::UnsupportedClosureType(closure_type)),
         }
         self.update_state(TradeState::TradeClosed(closure_type))
+    }
+
+    /// Hands the wallet the full key of our Deposit Tx payout output, so it can spend it.
+    fn import_my_payout_key(
+        &self,
+        prv_key: Scalar,
+        wallet: &mut dyn ProtocolWalletApi,
+    ) -> Result<()> {
+        let [buyer_pub_key, seller_pub_key] = self.keys.multisig_script_keys()?;
+        let my_payout = if self.am_buyer() {
+            self.deposit_tx.builder.buyer_payout()?
+        } else {
+            self.deposit_tx.builder.seller_payout()?
+        };
+        // Never import a key that does not control our payout output, as the payout would then
+        // silently stay unspendable.
+        check_payout_key(
+            prv_key,
+            [buyer_pub_key, seller_pub_key],
+            &my_payout.prevout.script_pubkey,
+        )?;
+        let tap_tree = script_paths::deposit_payout_tap_tree(buyer_pub_key, seller_pub_key)?;
+        // TODO(Q-18): Each imported key gets a wallet database of its own, synced from that
+        //  wallet's own checkpoint, which on compact block filters can mean a scan from genesis.
+        // TODO(RW-27): The key cannot be derived from the seed, so until the payout is spent to an
+        //  HD address, a restore from the seed words alone does not recover it.
+        match wallet.import_private_key(prv_key, Some(tap_tree)) {
+            // A retried close finds the key already imported.
+            Ok(()) | Err(WalletErrorKind::DuplicateKey) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn set_custom_payout_tx_fee_rate(&mut self, fee_rate: FeeRate) {
@@ -815,8 +893,8 @@ impl TradeModel {
         Ok(())
     }
 
-    pub fn sign_custom_payout_psbt(&mut self) -> Result<bool> {
-        self.custom_payout_tx.builder.sign_partial(&mut *self.trade_wallet()?)?;
+    pub fn sign_custom_payout_psbt(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<bool> {
+        self.custom_payout_tx.builder.sign_partial(wallet)?;
         self.update_state(TradeState::CustomPayoutSigned)
     }
 
@@ -895,18 +973,38 @@ impl Keys {
     }
 }
 
+/// Fails with [`ProtocolErrorKind::PayoutKeyMismatch`] unless `prv_key`, with the Deposit Tx
+/// payout tap tree of the two multisig script keys, controls `payout_script`. This is the output
+/// the wallet derives when the key is imported with that tap tree.
+fn check_payout_key(
+    prv_key: Scalar,
+    [buyer_pub_key, seller_pub_key]: [&XOnlyPublicKey; 2],
+    payout_script: &Script,
+) -> Result<()> {
+    let internal_key = XOnlyPublicKey::from_slice(&prv_key.base_point_mul().serialize_xonly())
+        .map_err(|_| ProtocolErrorKind::PayoutKeyMismatch)?;
+    let descriptor =
+        script_paths::deposit_payout_descriptor(&internal_key, buyer_pub_key, seller_pub_key)?;
+    if descriptor.script_pubkey().as_script() != payout_script {
+        return Err(ProtocolErrorKind::PayoutKeyMismatch);
+    }
+    Ok(())
+}
+
 type Result<T, E = ProtocolErrorKind> = std::result::Result<T, E>;
 
 #[derive(Error, Debug)]
 #[error(transparent)]
 #[non_exhaustive]
 pub enum ProtocolErrorKind {
-    #[error("missing trade wallet")]
-    MissingTradeWallet,
     #[error("missing script key")]
     MissingScriptKey,
     #[error("access denied")]
     AccessDenied,
+    #[error("the aggregated payout key does not control our Deposit Tx payout output")]
+    PayoutKeyMismatch,
+    #[error("unsupported closure type: {0:?}")]
+    UnsupportedClosureType(ClosureType),
     #[error("illegal state transition for {role:?}: {old_state} -> {new_state}")]
     IllegalStateTransition {
         role: Role,
@@ -928,5 +1026,57 @@ pub enum ProtocolErrorKind {
     AddressParse(#[from] bdk_wallet::bitcoin::address::ParseError),
     Transaction(#[from] protocol::transaction::TransactionErrorKind),
     Multisig(#[from] protocol::multisig::MultisigErrorKind),
-    Wallet(#[from] wallet::error::WalletErrorKind),
+    Wallet(#[from] WalletErrorKind),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(byte: u8) -> Scalar {
+        Scalar::from_slice(&[byte; 32]).unwrap()
+    }
+
+    fn x_only(key: Scalar) -> XOnlyPublicKey {
+        XOnlyPublicKey::from_slice(&key.base_point_mul().serialize_xonly()).unwrap()
+    }
+
+    fn has_odd_y(key: Scalar) -> bool {
+        key.base_point_mul().serialize()[0] == 0x03
+    }
+
+    #[test]
+    fn a_payout_key_of_either_parity_is_accepted() -> Result<()> {
+        let (buyer, seller) = (x_only(key(2)), x_only(key(3)));
+        let even = (1..=u8::MAX).map(key).find(|&k| !has_odd_y(k)).unwrap();
+        let odd = (1..=u8::MAX).map(key).find(|&k| has_odd_y(k)).unwrap();
+        for payout_key in [even, odd] {
+            let payout_script =
+                script_paths::deposit_payout_descriptor(&x_only(payout_key), &buyer, &seller)?
+                    .script_pubkey();
+            check_payout_key(payout_key, [&buyer, &seller], &payout_script)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_key_controlling_the_payout_output_may_be_imported() -> Result<()> {
+        let (payout_key, buyer, seller) = (key(1), x_only(key(2)), x_only(key(3)));
+        let payout_script =
+            script_paths::deposit_payout_descriptor(&x_only(payout_key), &buyer, &seller)?
+                .script_pubkey();
+
+        check_payout_key(payout_key, [&buyer, &seller], &payout_script)?;
+        // Another key, e.g. one aggregated from a wrong share:
+        assert!(matches!(
+            check_payout_key(key(4), [&buyer, &seller], &payout_script),
+            Err(ProtocolErrorKind::PayoutKeyMismatch)
+        ));
+        // The right key with the script keys swapped: another tap tree, so another output.
+        assert!(matches!(
+            check_payout_key(payout_key, [&seller, &buyer], &payout_script),
+            Err(ProtocolErrorKind::PayoutKeyMismatch)
+        ));
+        Ok(())
+    }
 }

@@ -8,7 +8,7 @@ use bdk_wallet::bitcoin::taproot::{Signature, TAPROOT_ANNEX_PREFIX};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, OutPoint, Psbt, Sequence, TapSighash, TapSighashType,
-    Transaction, TxIn, TxOut, Txid, Weight, Witness, absolute, relative, script,
+    Transaction, TxIn, TxOut, Txid, Weight, Witness, absolute, relative,
 };
 use bdk_wallet::miniscript::DefiniteDescriptorKey;
 use bdk_wallet::miniscript::psbt::PsbtInputExt as _;
@@ -129,8 +129,12 @@ impl TxOutput {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn mock_1_btc_coin(outpoint: &'static str) -> Self {
-        let script_pubkey = script::Builder::new().push_int(1).push_slice([0; 32]).into_script();
+        let script_pubkey = bdk_wallet::bitcoin::script::Builder::new()
+            .push_int(1)
+            .push_slice([0; 32])
+            .into_script();
         Self {
             outpoint: outpoint.parse().expect("for mocking only; assumed valid outpoint str"),
             prevout: TxOut { value: Amount::ONE_BTC, script_pubkey },
@@ -259,27 +263,43 @@ impl DepositTxBuilder {
             .ok_or(TransactionErrorKind::Overflow)
     }
 
+    /// Selects the funding coins from `wallet` and locks them there, unless already done.
     pub fn init_buyers_half_psbt(
         &mut self,
         wallet: &mut (impl ProtocolWalletApi + ?Sized),
         rng: &mut dyn RngCore,
     ) -> Result<&mut Self> {
+        if self.buyers_half_psbt.is_some() {
+            return Ok(self);
+        }
         let deposit_amount = *self.buyers_security_deposit()?;
         let fee_rate = *self.fee_rate()?;
-        Ok(self.set_buyers_half_psbt(
-            psbt::create_half_deposit_psbt(wallet, deposit_amount, fee_rate, &[], rng)?))
+        let half_psbt = psbt::create_half_deposit_psbt(wallet, deposit_amount, fee_rate, &[], rng)?;
+        psbt::reserve_inputs(wallet, &half_psbt)?;
+        Ok(self.set_buyers_half_psbt(half_psbt))
     }
 
+    /// Selects the funding coins from `wallet` and locks them there, unless already done.
     pub fn init_sellers_half_psbt(
         &mut self,
         wallet: &mut (impl ProtocolWalletApi + ?Sized),
         rng: &mut dyn RngCore,
     ) -> Result<&mut Self> {
+        if self.sellers_half_psbt.is_some() {
+            return Ok(self);
+        }
         let deposit_amount = self.sellers_trade_deposit()?;
         let fee_rate = *self.fee_rate()?;
         let trade_fee_receivers = self.trade_fee_receivers()?;
-        Ok(self.set_sellers_half_psbt(
-            psbt::create_half_deposit_psbt(wallet, deposit_amount, fee_rate, trade_fee_receivers, rng)?))
+        let half_psbt = psbt::create_half_deposit_psbt(
+            wallet,
+            deposit_amount,
+            fee_rate,
+            trade_fee_receivers,
+            rng,
+        )?;
+        psbt::reserve_inputs(wallet, &half_psbt)?;
+        Ok(self.set_sellers_half_psbt(half_psbt))
     }
 
     pub fn compute_unsigned_tx(&mut self) -> Result<&mut Self> {
@@ -346,6 +366,14 @@ impl DepositTxBuilder {
     }
 
     pub fn signed_tx(&self) -> Result<Transaction> { psbt::extract_signed_tx(self.psbt()?) }
+
+    /// The signed tx of our PSBT combined with `other`, leaving our PSBT as it is. Combining
+    /// never replaces a signature already present, so keeping a bad one would make it stick.
+    pub fn signed_tx_combined_with(&self, other: Psbt) -> Result<Transaction> {
+        let mut psbt = self.psbt()?.clone();
+        psbt.combine(other)?;
+        psbt::extract_signed_tx(&psbt)
+    }
 }
 
 #[derive(Default)]
@@ -885,6 +913,32 @@ mod tests {
 
         let signed_tx = builder0.signed_tx()?;
         assert_eq!(SIGNED_CUSTOM_PAYOUT_TX_WEIGHT, signed_tx.weight());
+        Ok(())
+    }
+
+    #[test]
+    fn init_half_psbt_twice_selects_and_locks_coins_once() -> Result<()> {
+        let mut rng = ChaCha20Rng::from_seed([0x96; 32]);
+        let mut wallet = mock_buyer_trade_wallet();
+        let mut builder = DepositTxBuilder::default();
+        builder
+            .set_buyers_security_deposit(Amount::from_sat(20_000_016))
+            .set_fee_rate(FeeRate::from_sat_per_kwu(5158))
+            .init_buyers_half_psbt(&mut wallet, &mut rng)?;
+        let half_psbt = builder.buyers_half_psbt()?.clone();
+        let locked = wallet.list_locked_utxos();
+        assert_eq!(
+            psbt::prevout_set(&half_psbt)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            locked
+        );
+
+        // E.g. a retried GetNonceShares: selecting again would lock coins the trade never uses.
+        builder.init_buyers_half_psbt(&mut wallet, &mut rng)?;
+
+        assert_eq!(&half_psbt, builder.buyers_half_psbt()?);
+        assert_eq!(locked, wallet.list_locked_utxos());
         Ok(())
     }
 

@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             base64("swapTxInputPeersPartialSignature")
         ])
         .serde_serialized_type("CloseTradeRequest", &[
-            opt_base64("myOutputPeersPrvKeyShare"), opt_hex("swapTx")
+            redacted_opt_bytes("myOutputPeersPrvKeyShare"), opt_hex("swapTx")
         ])
         .serde_serialized_type("CustomCloseTradeRequest", &[
             base64("peersCustomPayoutPsbt")
@@ -73,10 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hex("tx")
         ])
         .serde_serialized_type("SwapTxSignatureResponse", &[
-            opt_base64("peerOutputPrvKeyShare")
+            redacted_opt_bytes("peerOutputPrvKeyShare")
         ])
         .serde_serialized_type("CloseTradeResponse", &[
-            opt_base64("peerOutputPrvKeyShare"), opt_hex("swapTx"), opt_hex("penaltyTx")
+            redacted_opt_bytes("peerOutputPrvKeyShare"), opt_hex("swapTx"), opt_hex("penaltyTx")
         ])
         .serde_serialized_type("CustomPayoutPsbt", &[
             base64("psbt")
@@ -192,6 +192,14 @@ const fn redacted_string(field: &str) -> CustomField<'_> {
     (
         field,
         Cow::Borrowed("#[serde(serialize_with = \"crate::pb::convert::redact::string\")]"),
+    )
+}
+
+/// A payout private key share: whoever also holds the other share can spend the payout.
+const fn redacted_opt_bytes(field: &str) -> CustomField<'_> {
+    (
+        field,
+        Cow::Borrowed("#[serde(serialize_with = \"crate::pb::convert::redact::opt_bytes\")]"),
     )
 }
 

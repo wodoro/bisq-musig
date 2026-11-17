@@ -1,0 +1,1188 @@
+//! End-to-end test of the `Musig` trade-protocol gRPC service with real wallets on regtest.
+//!
+//! Each trader runs its own in-process daemon: the `Musig` service backed by the same
+//! [`BMPWalletServiceImpl`] that serves the bisq2-facing `wallet.Wallet` service, syncing through
+//! electrs or (as musigd does) compact block filters, and broadcasting through bitcoind. The test
+//! drives both roles through the generated gRPC clients only, from `InitTrade` to the cooperative
+//! `CloseTrade` key exchange, and then spends each trader's payout output with the wallet's own
+//! `SendToAddress`.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail, ensure};
+use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+use bdk_wallet::bitcoin::address::NetworkUnchecked;
+use bdk_wallet::bitcoin::{
+    Address, Amount, FeeRate, Network, OutPoint, Psbt, Script, Transaction, Txid, Weight, Witness,
+    consensus,
+};
+use chain::CBFScanner;
+use protocol::receiver::Receiver;
+use rpc::bmp_wallet_service::{
+    BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, BmpWalletServer,
+};
+use rpc::pb::bmp_wallet::wallet_client::WalletClient;
+use rpc::pb::bmp_wallet::{
+    GetBalanceRequest, GetBalanceResponse, GetUnusedAddressRequest, ListTransactionsRequest,
+    ListUtxosRequest, OpenOrCreateWalletRequest, PubAddressInfo, SendToAddressRequest, Utxo,
+};
+use rpc::pb::musigrpc::musig_client::MusigClient;
+use rpc::pb::musigrpc::{
+    CloseTradeRequest, DepositPsbt, DepositTxSignatureRequest, NonceSharesMessage,
+    NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest, PubKeySharesRequest,
+    PubKeySharesResponse, PublishDepositTxRequest, ReceiverAddressAndAmount, Role,
+    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, TxConfirmationStatus,
+};
+use rpc::server::{MusigImpl, MusigServer};
+use testenv::TestEnv;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tonic::transport::Channel;
+use tonic::transport::server::TcpIncoming;
+use tonic::{Code, Streaming};
+use wallet::chain_data_source::ChainDataSource;
+
+const PASSWORD: &str = "Trade-Passw0rd";
+const TRADE_ID: &str = "e2e-trade-1";
+
+const FUNDING: Amount = Amount::from_sat(10_000_000);
+const TRADE_AMOUNT: Amount = Amount::from_sat(1_000_000);
+const BUYERS_SECURITY_DEPOSIT: Amount = Amount::from_sat(150_000);
+const SELLERS_SECURITY_DEPOSIT: Amount = Amount::from_sat(160_000);
+const TRADE_FEE: Amount = Amount::from_sat(5_000);
+const DEPOSIT_TX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(1_000);
+const PREPARED_TX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(1_000);
+const CLAIM_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(500);
+/// Kept back from each payout when spending it, so the claim needs no other input.
+const CLAIM_RESERVE: Amount = Amount::from_sat(2_000);
+
+const WALLET_POLL_PERIOD: Duration = Duration::from_millis(200);
+
+/// How long to wait for a chain event: 60 s, or `MUSIG_E2E_WAIT_SECS` on a slow machine.
+///
+/// # Panics
+/// If `MUSIG_E2E_WAIT_SECS` is set but not a whole number of seconds, so that a typo is not
+/// silently replaced by the default.
+fn wait_timeout() -> Duration {
+    static TIMEOUT: OnceLock<Duration> = OnceLock::new();
+    *TIMEOUT.get_or_init(|| match std::env::var("MUSIG_E2E_WAIT_SECS") {
+        Ok(secs) => Duration::from_secs(secs.trim().parse().unwrap_or_else(|_| {
+            panic!("MUSIG_E2E_WAIT_SECS must be a whole number of seconds, got {secs:?}")
+        })),
+        Err(_) => Duration::from_secs(60),
+    })
+}
+
+/// Where the daemons' wallets sync from.
+#[derive(Clone, Copy)]
+enum ChainSource {
+    Electrum,
+    /// Compact block filters from bitcoind's P2P port, as in production. Never sees the mempool.
+    Cbf,
+}
+
+/// One trader's daemon: the `Musig` and `wallet.Wallet` services sharing one `BMPWallet`.
+struct Daemon {
+    musig: MusigClient<Channel>,
+    wallet: WalletClient<Channel>,
+    server: JoinHandle<Result<(), tonic::transport::Error>>,
+    sync: JoinHandle<rpc::wallet::Result<futures_util::never::Never>>,
+}
+
+impl Daemon {
+    async fn start<S>(wallet_service: Arc<BMPWalletServiceImpl<S>>) -> anyhow::Result<Self>
+    where
+        S: ChainDataSource + Send + Sync + 'static,
+    {
+        let sync = Arc::clone(&wallet_service).spawn_connection();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(MusigServer::new(MusigImpl::with_trade_wallet(Arc::clone(
+                    &wallet_service,
+                )
+                    as _)))
+                .add_service(BmpWalletServer::new(BmpWalletImpl { wallet_service }))
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+        let url = format!("http://{addr}");
+        Ok(Self {
+            musig: MusigClient::connect(url.clone()).await?,
+            wallet: WalletClient::connect(url).await?,
+            server,
+            sync,
+        })
+    }
+
+    async fn start_on_chain(
+        env: &TestEnv,
+        source: ChainSource,
+        wallet_dir: &Path,
+    ) -> anyhow::Result<Self> {
+        match source {
+            ChainSource::Electrum => Self::start_on(env, env.new_testchain()?, wallet_dir).await,
+            ChainSource::Cbf => {
+                let peer = env.p2p_socket_addr().context("bitcoind has no P2P port")?;
+                let cbf = CBFScanner::from_hostnames(&[peer.to_string()]);
+                Self::start_on(env, cbf, wallet_dir).await
+            }
+        }
+    }
+
+    async fn start_on<S>(env: &TestEnv, chain: S, wallet_dir: &Path) -> anyhow::Result<Self>
+    where
+        S: ChainDataSource + Send + Sync + 'static,
+    {
+        let broadcaster = BitcoinCoreChainApi::new(Arc::new(env.bitcoin_core_rpc_client()?));
+        let service = BMPWalletServiceImpl::new(wallet_dir, Network::Regtest)
+            .with_chain_data_source(chain)
+            .with_broadcaster(Arc::new(broadcaster))
+            .with_poll_period(WALLET_POLL_PERIOD);
+        Self::start(Arc::new(service)).await
+    }
+
+    async fn open_wallet(&mut self) -> anyhow::Result<()> {
+        let response = self
+            .wallet
+            .open_or_create_wallet(OpenOrCreateWalletRequest {
+                password: PASSWORD.to_owned(),
+            })
+            .await?
+            .into_inner();
+        ensure!(response.success, "wallet did not open");
+        Ok(())
+    }
+
+    async fn new_address(&mut self) -> anyhow::Result<Address> {
+        let address = self
+            .wallet
+            .get_unused_address(GetUnusedAddressRequest {})
+            .await?
+            .into_inner()
+            .address
+            .context("missing address")?
+            .address;
+        Ok(address
+            .parse::<Address<NetworkUnchecked>>()?
+            .require_network(Network::Regtest)?)
+    }
+
+    async fn balance(&mut self) -> anyhow::Result<GetBalanceResponse> {
+        Ok(self
+            .wallet
+            .get_balance(GetBalanceRequest {})
+            .await?
+            .into_inner())
+    }
+
+    async fn utxos(&mut self) -> anyhow::Result<Vec<Utxo>> {
+        Ok(self
+            .wallet
+            .list_utxos(ListUtxosRequest {})
+            .await?
+            .into_inner()
+            .utxos)
+    }
+
+    fn stop(self) {
+        self.server.abort();
+        self.sync.abort();
+    }
+}
+
+/// Polls `check` until it yields `Some`, failing after [`wait_timeout`].
+async fn wait_for<T, F, Fut>(what: &str, mut check: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<Option<T>>>,
+{
+    let start = Instant::now();
+    loop {
+        if let Some(value) = check().await? {
+            return Ok(value);
+        }
+        if start.elapsed() > wait_timeout() {
+            bail!("timed out waiting for {what}");
+        }
+        tokio::time::sleep(WALLET_POLL_PERIOD).await;
+    }
+}
+
+/// Reads stream events until one has at least `min_confirmations`, failing after
+/// [`wait_timeout`].
+async fn next_status_with(
+    stream: &mut Streaming<TxConfirmationStatus>,
+    min_confirmations: u32,
+) -> anyhow::Result<TxConfirmationStatus> {
+    tokio::time::timeout(wait_timeout(), async {
+        loop {
+            let status = stream
+                .message()
+                .await?
+                .context("confirmation stream ended")?;
+            if status.num_confirmations >= min_confirmations {
+                return anyhow::Ok(status);
+            }
+        }
+    })
+    .await
+    .context("timed out waiting for a confirmation status")?
+}
+
+fn outpoint(utxo: &Utxo) -> anyhow::Result<OutPoint> {
+    Ok(OutPoint::new(utxo.tx_id.parse()?, utxo.vout))
+}
+
+/// The funding coins of a half-deposit PSBT, with their values.
+fn half_psbt_inputs(message: &NonceSharesMessage) -> anyhow::Result<Vec<(OutPoint, Amount)>> {
+    let psbt = Psbt::deserialize(&message.half_deposit_psbt)?;
+    psbt.unsigned_tx
+        .input
+        .iter()
+        .zip(&psbt.inputs)
+        .map(|(txin, input)| {
+            Ok((
+                txin.previous_output,
+                input
+                    .witness_utxo
+                    .as_ref()
+                    .context("missing witness utxo")?
+                    .value,
+            ))
+        })
+        .collect()
+}
+
+fn nonce_shares_request(
+    peers_keys: &PubKeySharesResponse,
+    trade_fee_receiver: &ReceiverAddressAndAmount,
+) -> NonceSharesRequest {
+    NonceSharesRequest {
+        trade_id: TRADE_ID.to_owned(),
+        buyer_output_peers_pub_key_share: peers_keys.buyer_output_pub_key_share.clone(),
+        seller_output_peers_pub_key_share: peers_keys.seller_output_pub_key_share.clone(),
+        peers_multisig_script_key: peers_keys.multisig_script_key.clone(),
+        deposit_tx_fee_rate: DEPOSIT_TX_FEE_RATE.to_sat_per_kwu(),
+        prepared_tx_fee_rate: PREPARED_TX_FEE_RATE.to_sat_per_kwu(),
+        trade_amount: TRADE_AMOUNT.to_sat(),
+        buyers_security_deposit: BUYERS_SECURITY_DEPOSIT.to_sat(),
+        sellers_security_deposit: SELLERS_SECURITY_DEPOSIT.to_sat(),
+        trade_fee_receiver: Some(trade_fee_receiver.clone()),
+    }
+}
+
+fn sum(amounts: impl IntoIterator<Item = Amount>) -> Amount {
+    amounts.into_iter().fold(Amount::ZERO, |a, b| a + b)
+}
+
+/// The fee paid by `tx`, from its confirmed prevouts as bitcoind sees them.
+fn tx_fee(env: &TestEnv, tx: &Transaction) -> anyhow::Result<Amount> {
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let mut input_value = Amount::ZERO;
+    for txin in &tx.input {
+        let prev = rpc.get_raw_transaction(&txin.previous_output.txid, None)?;
+        let vout = usize::try_from(txin.previous_output.vout)?;
+        input_value += prev.output.get(vout).context("missing prevout")?.value;
+    }
+    let output_value = sum(tx.output.iter().map(|o| o.value));
+    input_value
+        .checked_sub(output_value)
+        .context("outputs exceed inputs")
+}
+
+/// Checks that exactly the funding coins `inputs` are locked, with their full value.
+async fn assert_reserved(
+    daemon: &mut Daemon,
+    inputs: &[(OutPoint, Amount)],
+    role: &str,
+) -> anyhow::Result<()> {
+    let locked: BTreeSet<OutPoint> = daemon
+        .utxos()
+        .await?
+        .iter()
+        .filter(|u| u.is_locked)
+        .map(outpoint)
+        .collect::<anyhow::Result<_>>()?;
+    let reserved: BTreeSet<OutPoint> = inputs.iter().map(|(o, _)| *o).collect();
+    assert_eq!(
+        locked, reserved,
+        "{role}: exactly the funding coins must be locked"
+    );
+    assert_eq!(
+        daemon.balance().await?.locked,
+        sum(inputs.iter().map(|(_, v)| *v)).to_sat(),
+        "{role} locked balance"
+    );
+    Ok(())
+}
+
+/// The value of the unspent outputs of `txid` that `daemon`'s wallet holds.
+async fn owned_outputs_of(daemon: &mut Daemon, txid: Txid) -> anyhow::Result<Amount> {
+    let txid = txid.to_string();
+    Ok(sum(daemon
+        .utxos()
+        .await?
+        .iter()
+        .filter(|u| u.tx_id == txid)
+        .map(|u| Amount::from_sat(u.amount))))
+}
+
+/// Checks who paid for the deposit, from each trader's change and the constants alone: the
+/// seller pays the trade fee, and each trader pays the mining fee of their own half of the
+/// deposit. The halves differ only by the trade fee output, so the seller's share of the mining
+/// fee is larger by that output's weight. Returns the buyer's and the seller's change.
+async fn assert_deposit_fee_shares(
+    buyer: &mut Daemon,
+    seller: &mut Daemon,
+    deposit_tx: &Transaction,
+    deposit_fee: Amount,
+    trade_fee_script: &Script,
+) -> anyhow::Result<(Amount, Amount)> {
+    let txid = deposit_tx.compute_txid();
+    let buyer_change = owned_outputs_of(buyer, txid).await?;
+    let seller_change = owned_outputs_of(seller, txid).await?;
+    let buyer_fee = FUNDING
+        .checked_sub(BUYERS_SECURITY_DEPOSIT + buyer_change)
+        .context("the buyer got back more than they put in")?;
+    let seller_fee = FUNDING
+        .checked_sub(TRADE_AMOUNT + SELLERS_SECURITY_DEPOSIT + TRADE_FEE + seller_change)
+        .context("the seller got back more than they put in")?;
+
+    let trade_fee_output_weight = deposit_tx
+        .output
+        .iter()
+        .find(|o| o.script_pubkey == *trade_fee_script)
+        .context("no trade fee output")?
+        .weight();
+    let weight = deposit_tx.weight();
+    // Each half rounds its share up by at most a few weight units, as in the total fee check.
+    let slack = DEPOSIT_TX_FEE_RATE * Weight::from_wu(8);
+    for (role, fee, half_weight) in [
+        ("buyer", buyer_fee, (weight - trade_fee_output_weight) / 2),
+        ("seller", seller_fee, (weight + trade_fee_output_weight) / 2),
+    ] {
+        let expected = DEPOSIT_TX_FEE_RATE * half_weight;
+        assert!(
+            fee + slack >= expected && fee <= expected + slack,
+            "{role} paid {fee} of the deposit's mining fee, expected {expected} within {slack}"
+        );
+    }
+    assert_eq!(
+        buyer_fee + seller_fee,
+        deposit_fee,
+        "the two shares make up the deposit's mining fee"
+    );
+    Ok((buyer_change, seller_change))
+}
+
+/// Waits until the wallet lists `outpoint` as an unspent output, returning it.
+async fn wait_for_utxo(daemon: &mut Daemon, outpoint: OutPoint) -> anyhow::Result<Utxo> {
+    wait_for("payout output to appear in the wallet", || {
+        let mut wallet = daemon.wallet.clone();
+        async move {
+            let utxos = wallet
+                .list_utxos(ListUtxosRequest {})
+                .await?
+                .into_inner()
+                .utxos;
+            Ok(utxos
+                .into_iter()
+                .find(|u| self::outpoint(u).is_ok_and(|o| o == outpoint)))
+        }
+    })
+    .await
+}
+
+/// Spends `payout` (minus [`CLAIM_RESERVE`]) to a bitcoind address through the wallet's own
+/// `SendToAddress`, mines it, and checks that the payout output funded it.
+async fn claim_payout(
+    env: &mut TestEnv,
+    daemon: &mut Daemon,
+    payout: OutPoint,
+    payout_value: Amount,
+) -> anyhow::Result<()> {
+    let recipient = env.new_address()?;
+    let amount = payout_value - CLAIM_RESERVE;
+    let txid: Txid = daemon
+        .wallet
+        .send_to_address(SendToAddressRequest {
+            passphrase: PASSWORD.to_owned(),
+            address: Some(PubAddressInfo {
+                address: recipient.to_string(),
+            }),
+            amount: amount.to_sat(),
+            fee_rate_per_kwu: Some(CLAIM_FEE_RATE.to_sat_per_kwu()),
+        })
+        .await?
+        .into_inner()
+        .tx_id
+        .parse()?;
+
+    env.mine_block()?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let info = rpc.get_raw_transaction_info(&txid, None)?;
+    ensure!(
+        info.confirmations.unwrap_or(0) >= 1,
+        "claim tx {txid} is not confirmed"
+    );
+    let tx: Transaction = consensus::deserialize(&info.hex)?;
+
+    ensure!(
+        tx.input.iter().any(|i| i.previous_output == payout),
+        "claim tx {txid} does not spend the payout output {payout}"
+    );
+    // Relies on the wallet spending imported coins first (`AlwaysSpendImportedFirst`), which
+    // RW-09 may change for trade funding; the deposit change would also cover the claim.
+    ensure!(
+        tx.input.len() == 1,
+        "the payout alone covers the claim, got {} inputs",
+        tx.input.len()
+    );
+    let to_recipient = sum(tx
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey == recipient.script_pubkey())
+        .map(|o| o.value));
+    assert_eq!(
+        to_recipient, amount,
+        "recipient must get exactly the requested amount"
+    );
+    let fee = tx_fee(env, &tx)?;
+    let change = sum(tx.output.iter().map(|o| o.value)) - to_recipient;
+    assert_eq!(
+        amount + change + fee,
+        payout_value,
+        "payout = amount + change + fee"
+    );
+    // A key-path spend of the imported payout key: an estimate assuming a script-path spend
+    // would overpay.
+    assert!(
+        fee >= CLAIM_FEE_RATE * tx.weight()
+            && fee <= CLAIM_FEE_RATE * (tx.weight() + Weight::from_wu(4)),
+        "claim fee {fee} does not match its weight {}",
+        tx.weight()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cooperative_trade_over_grpc_with_real_wallets() -> anyhow::Result<()> {
+    cooperative_trade(ChainSource::Electrum).await
+}
+
+/// As above, on the production chain source. In particular, the payout keys are imported long
+/// after the deposit confirmed, so this checks that the wallet still finds the payouts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cooperative_trade_over_grpc_with_real_wallets_on_cbf() -> anyhow::Result<()> {
+    cooperative_trade(ChainSource::Cbf).await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario, best read top to bottom"
+)]
+async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    let (seller_dir, buyer_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut seller = Daemon::start_on_chain(&env, source, seller_dir.path()).await?;
+    let mut buyer = Daemon::start_on_chain(&env, source, buyer_dir.path()).await?;
+
+    // --- Fund both wallets ---
+    seller.open_wallet().await?;
+    buyer.open_wallet().await?;
+    let seller_funding_address = seller.new_address().await?;
+    let buyer_funding_address = buyer.new_address().await?;
+    env.fund_address(&seller_funding_address, FUNDING)?;
+    env.fund_address(&buyer_funding_address, FUNDING)?;
+    env.mine_block()?;
+    for daemon in [&mut seller, &mut buyer] {
+        wait_for("funds to confirm", || {
+            let mut wallet = daemon.wallet.clone();
+            async move {
+                let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+                Ok((b.confirmed == FUNDING.to_sat()).then_some(()))
+            }
+        })
+        .await?;
+    }
+
+    // --- InitTrade: key shares and the real chain height ---
+    let init = |role: Role| PubKeySharesRequest {
+        trade_id: TRADE_ID.to_owned(),
+        my_role: role.into(),
+    };
+    let seller_keys = seller
+        .musig
+        .init_trade(init(Role::SellerAsMaker))
+        .await?
+        .into_inner();
+    let buyer_keys = buyer
+        .musig
+        .init_trade(init(Role::BuyerAsTaker))
+        .await?
+        .into_inner();
+    let tip = u32::try_from(env.block_count()?)?;
+    assert_eq!(
+        seller_keys.current_block_height, tip,
+        "height must come from the chain"
+    );
+    assert_eq!(
+        buyer_keys.current_block_height, tip,
+        "height must come from the chain"
+    );
+    let err = seller
+        .musig
+        .init_trade(init(Role::SellerAsMaker))
+        .await
+        .expect_err("a trade id must not be reused");
+    assert_eq!(err.code(), Code::AlreadyExists, "got: {err}");
+
+    // --- GetNonceShares: half-deposit PSBTs from the real wallets, funding coins locked ---
+    let trade_fee_receiver = ReceiverAddressAndAmount {
+        address: env.new_address()?.to_string(),
+        amount: TRADE_FEE.to_sat(),
+    };
+    let seller_nonces = seller
+        .musig
+        .get_nonce_shares(nonce_shares_request(&buyer_keys, &trade_fee_receiver))
+        .await?
+        .into_inner();
+    let buyer_nonces = buyer
+        .musig
+        .get_nonce_shares(nonce_shares_request(&seller_keys, &trade_fee_receiver))
+        .await?
+        .into_inner();
+    // A retried call (say, after a lost response) answers the same, and selects and locks no
+    // other coins (`assert_reserved` below checks the locks).
+    for (daemon, peers_keys, nonces) in [
+        (&mut seller, &buyer_keys, &seller_nonces),
+        (&mut buyer, &seller_keys, &buyer_nonces),
+    ] {
+        let again = daemon
+            .musig
+            .get_nonce_shares(nonce_shares_request(peers_keys, &trade_fee_receiver))
+            .await?
+            .into_inner();
+        assert_eq!(
+            &again, nonces,
+            "a retried GetNonceShares must answer the same"
+        );
+    }
+
+    let lock_probe_address = env.new_address()?;
+    let seller_inputs = half_psbt_inputs(&seller_nonces)?;
+    let buyer_inputs = half_psbt_inputs(&buyer_nonces)?;
+    for (daemon, inputs, role) in [
+        (&mut seller, &seller_inputs, "seller"),
+        (&mut buyer, &buyer_inputs, "buyer"),
+    ] {
+        ensure!(!inputs.is_empty(), "{role} half-deposit PSBT has no inputs");
+        assert_reserved(daemon, inputs, role).await?;
+        let balance = daemon.balance().await?;
+        assert_eq!(
+            balance.balance, 0,
+            "{role}: the only coin is reserved, nothing is left to spend"
+        );
+        let spend = daemon
+            .wallet
+            .send_to_address(SendToAddressRequest {
+                passphrase: PASSWORD.to_owned(),
+                address: Some(PubAddressInfo {
+                    address: lock_probe_address.to_string(),
+                }),
+                amount: 10_000,
+                fee_rate_per_kwu: Some(CLAIM_FEE_RATE.to_sat_per_kwu()),
+            })
+            .await;
+        let err = spend.expect_err("a wallet payment must not spend reserved coins");
+        // The wallet's own error text: its status code is INTERNAL (RW-17), which says nothing.
+        assert!(
+            err.message().contains("Insufficient funds"),
+            "{role}: only the reservation may stop the payment, got: {err}"
+        );
+    }
+
+    // Trade addresses come from the wallets, are distinct, and are not handed out again.
+    let trade_addresses: Vec<&str> = [&seller_nonces, &buyer_nonces]
+        .iter()
+        .flat_map(|m| {
+            [
+                m.warning_tx_fee_bump_address.as_str(),
+                m.redirect_tx_fee_bump_address.as_str(),
+                m.claim_tx_payout_address.as_str(),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        trade_addresses.iter().collect::<BTreeSet<_>>().len(),
+        trade_addresses.len(),
+        "trade addresses must be distinct"
+    );
+    for daemon in [&mut seller, &mut buyer] {
+        let fresh = daemon.new_address().await?.to_string();
+        assert!(
+            !trade_addresses.contains(&fresh.as_str()),
+            "{fresh} was already given to the trade"
+        );
+    }
+
+    // Before SignDepositTx there is no deposit to publish or to follow. (Every protocol error
+    // is INTERNAL until RD-22 gives them precise codes.)
+    let refused = |err: tonic::Status, what: &str| {
+        assert_eq!(err.code(), Code::Internal, "{what}, got: {err}");
+        assert!(
+            err.message().contains("access denied"),
+            "{what}, got: {err}"
+        );
+    };
+    let err = buyer
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(DepositPsbt {
+                deposit_psbt: seller_nonces.half_deposit_psbt.clone(),
+            }),
+        })
+        .await
+        .expect_err("no deposit to publish before it is signed");
+    refused(err, "publish before signing");
+    let err = seller
+        .musig
+        .subscribe_tx_confirmation_status(SubscribeTxConfirmationStatusRequest {
+            trade_id: TRADE_ID.to_owned(),
+        })
+        .await
+        .expect_err("no deposit to follow before it is signed");
+    refused(err, "subscribe before signing");
+    let err = seller
+        .musig
+        .subscribe_tx_confirmation_status(SubscribeTxConfirmationStatusRequest {
+            trade_id: "no-such-trade".to_owned(),
+        })
+        .await
+        .expect_err("no such trade");
+    assert_eq!(err.code(), Code::NotFound, "got: {err}");
+
+    // --- GetPartialSignatures ---
+    assert_eq!(
+        seller_nonces.redirection_amount_msat,
+        buyer_nonces.redirection_amount_msat
+    );
+    let redirection_receivers: Vec<ReceiverAddressAndAmount> =
+        Receiver::compute_receivers_from_shares(
+            vec![(env.new_address()?, 1.0)],
+            seller_nonces.redirection_amount_msat,
+            PREPARED_TX_FEE_RATE,
+        )
+        .context("no redirection receivers")?
+        .iter()
+        .map(|r| ReceiverAddressAndAmount {
+            address: r.address.to_string(),
+            amount: r.amount.to_sat(),
+        })
+        .collect();
+    let partial_sigs_request = |peers_nonce_shares: &NonceSharesMessage| PartialSignaturesRequest {
+        trade_id: TRADE_ID.to_owned(),
+        peers_nonce_shares: Some(peers_nonce_shares.clone()),
+        redirection_receivers: redirection_receivers.clone(),
+        buyer_ready_to_release: false,
+    };
+    let seller_sigs: PartialSignaturesMessage = seller
+        .musig
+        .get_partial_signatures(partial_sigs_request(&buyer_nonces))
+        .await?
+        .into_inner();
+    let buyer_sigs: PartialSignaturesMessage = buyer
+        .musig
+        .get_partial_signatures(partial_sigs_request(&seller_nonces))
+        .await?
+        .into_inner();
+    for (daemon, peers_nonces, sigs) in [
+        (&mut seller, &buyer_nonces, &seller_sigs),
+        (&mut buyer, &seller_nonces, &buyer_sigs),
+    ] {
+        let again = daemon
+            .musig
+            .get_partial_signatures(partial_sigs_request(peers_nonces))
+            .await?
+            .into_inner();
+        assert_eq!(
+            &again, sigs,
+            "a retried GetPartialSignatures must answer the same"
+        );
+    }
+    let deposit_txid: Txid = seller_sigs
+        .contractual_tx_ids
+        .as_ref()
+        .context("missing contractual txids")?
+        .deposit_tx_id
+        .parse()?;
+    assert_eq!(
+        buyer_sigs
+            .contractual_tx_ids
+            .as_ref()
+            .map(|t| t.deposit_tx_id.as_str()),
+        Some(deposit_txid.to_string().as_str()),
+        "both peers must agree on the deposit txid"
+    );
+
+    // --- SignDepositTx ---
+    let sign_request = |peers: &PartialSignaturesMessage| DepositTxSignatureRequest {
+        trade_id: TRADE_ID.to_owned(),
+        peers_partial_signatures: Some(peers.clone()),
+    };
+    let seller_deposit_psbt = seller
+        .musig
+        .sign_deposit_tx(sign_request(&buyer_sigs))
+        .await?
+        .into_inner();
+    let buyer_deposit_psbt = buyer
+        .musig
+        .sign_deposit_tx(sign_request(&seller_sigs))
+        .await?
+        .into_inner();
+    for (daemon, peers_sigs, psbt) in [
+        (&mut seller, &buyer_sigs, &seller_deposit_psbt),
+        (&mut buyer, &seller_sigs, &buyer_deposit_psbt),
+    ] {
+        let again = daemon
+            .musig
+            .sign_deposit_tx(sign_request(peers_sigs))
+            .await?
+            .into_inner();
+        assert_eq!(&again, psbt, "a retried SignDepositTx must answer the same");
+    }
+    // Still reserved while the deposit waits to be published.
+    assert_reserved(&mut seller, &seller_inputs, "seller").await?;
+    assert_reserved(&mut buyer, &buyer_inputs, "buyer").await?;
+
+    // --- PublishDepositTx (taker) and SubscribeTxConfirmationStatus (maker) ---
+    // An invalid peer signature is refused by the node, leaves the taker's coins unspent and
+    // reserved, and does not stand in the way of the valid one.
+    let mut bogus_psbt = Psbt::deserialize(&seller_deposit_psbt.deposit_psbt)?;
+    let seller_coins: BTreeSet<OutPoint> = seller_inputs.iter().map(|(o, _)| *o).collect();
+    for (txin, input) in bogus_psbt
+        .unsigned_tx
+        .input
+        .iter()
+        .zip(&mut bogus_psbt.inputs)
+    {
+        if seller_coins.contains(&txin.previous_output) {
+            input.final_script_witness = Some(Witness::from_slice(&[[0_u8; 64]]));
+        }
+    }
+    let err = buyer
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(DepositPsbt {
+                deposit_psbt: bogus_psbt.serialize(),
+            }),
+        })
+        .await
+        .expect_err("the node must reject an invalid signature");
+    assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+    let buyer_utxos = buyer.utxos().await?;
+    for (coin, _) in &buyer_inputs {
+        assert!(
+            buyer_utxos
+                .iter()
+                .any(|u| u.is_locked && outpoint(u).is_ok_and(|o| o == *coin)),
+            "{coin} must stay unspent and reserved after a rejected deposit"
+        );
+    }
+
+    let mut buyer_stream = buyer
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(seller_deposit_psbt.clone()),
+        })
+        .await?
+        .into_inner();
+    let mut seller_stream = seller
+        .musig
+        .subscribe_tx_confirmation_status(SubscribeTxConfirmationStatusRequest {
+            trade_id: TRADE_ID.to_owned(),
+        })
+        .await?
+        .into_inner();
+
+    let rpc = env.bitcoin_core_rpc_client()?;
+    wait_for("deposit tx in the mempool", || {
+        let found = rpc.get_mempool_entry(&deposit_txid).is_ok();
+        async move { Ok(found.then_some(())) }
+    })
+    .await?;
+    let unconfirmed = next_status_with(&mut buyer_stream, 0).await?;
+    assert_eq!(
+        unconfirmed.num_confirmations, 0,
+        "deposit must first be reported unconfirmed"
+    );
+    assert_eq!(
+        consensus::deserialize::<Transaction>(&unconfirmed.tx)?.compute_txid(),
+        deposit_txid
+    );
+
+    env.mine_block()?;
+    let tip = u32::try_from(env.block_count()?)?;
+    for stream in [&mut buyer_stream, &mut seller_stream] {
+        let confirmed = next_status_with(stream, 1).await?;
+        assert_eq!(confirmed.num_confirmations, 1);
+        assert_eq!(
+            confirmed.current_block_height, tip,
+            "height must come from the chain"
+        );
+        assert_eq!(
+            consensus::deserialize::<Transaction>(&confirmed.tx)?.compute_txid(),
+            deposit_txid
+        );
+    }
+    // Each status is as of the block its confirmations were counted at.
+    env.mine_block()?;
+    env.mine_block()?;
+    let tip = u32::try_from(env.block_count()?)?;
+    for stream in [&mut buyer_stream, &mut seller_stream] {
+        let confirmed = next_status_with(stream, 3).await?;
+        assert_eq!(confirmed.num_confirmations, 3);
+        assert_eq!(confirmed.current_block_height, tip);
+    }
+    drop((buyer_stream, seller_stream));
+
+    // A retried publish, e.g. after a lost response, succeeds: the node reports the deposit as
+    // already in its UTXO set.
+    buyer
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(seller_deposit_psbt),
+        })
+        .await?;
+
+    // The deposit tx is in a block with the expected outputs.
+    let info = rpc.get_raw_transaction_info(&deposit_txid, None)?;
+    ensure!(info.blockhash.is_some(), "deposit tx must be in a block");
+    let deposit_tx: Transaction = consensus::deserialize(&info.hex)?;
+    let inputs: BTreeSet<OutPoint> = deposit_tx.input.iter().map(|i| i.previous_output).collect();
+    let expected_inputs: BTreeSet<OutPoint> = seller_inputs
+        .iter()
+        .chain(&buyer_inputs)
+        .map(|(o, _)| *o)
+        .collect();
+    assert_eq!(
+        inputs, expected_inputs,
+        "deposit tx must spend exactly the reserved coins"
+    );
+    assert_eq!(
+        deposit_tx.output.len(),
+        5,
+        "two payouts, the trade fee and one change output per trader"
+    );
+    let vout_with = |value: Amount| {
+        let mut vouts = deposit_tx
+            .output
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.value == value);
+        match (vouts.next(), vouts.next()) {
+            (Some((i, _)), None) => u32::try_from(i).ok(),
+            _ => None,
+        }
+    };
+    let buyer_payout_vout =
+        vout_with(TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).context("no unique buyer payout")?;
+    let seller_payout_vout =
+        vout_with(SELLERS_SECURITY_DEPOSIT).context("no unique seller payout")?;
+    let trade_fee_script = trade_fee_receiver
+        .address
+        .parse::<Address<NetworkUnchecked>>()?
+        .assume_checked()
+        .script_pubkey();
+    assert!(
+        deposit_tx
+            .output
+            .iter()
+            .any(|o| o.script_pubkey == trade_fee_script && o.value == TRADE_FEE),
+        "deposit tx must pay the trade fee receiver"
+    );
+    for vout in [buyer_payout_vout, seller_payout_vout] {
+        assert!(
+            deposit_tx.output[vout as usize].script_pubkey.is_p2tr(),
+            "payouts are taproot outputs"
+        );
+    }
+    let deposit_fee = tx_fee(&env, &deposit_tx)?;
+    // Each half rounds its share up by at most a few weight units.
+    assert!(
+        deposit_fee >= DEPOSIT_TX_FEE_RATE * deposit_tx.weight()
+            && deposit_fee <= DEPOSIT_TX_FEE_RATE * (deposit_tx.weight() + Weight::from_wu(8)),
+        "deposit fee {deposit_fee} does not match its weight {}",
+        deposit_tx.weight()
+    );
+
+    // Once spent, the reserved coins are no longer locked.
+    for daemon in [&mut seller, &mut buyer] {
+        wait_for("reserved coins to be spent", || {
+            let mut wallet = daemon.wallet.clone();
+            async move {
+                let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+                Ok((b.locked == 0).then_some(()))
+            }
+        })
+        .await?;
+    }
+    let (buyer_change, seller_change) = assert_deposit_fee_shares(
+        &mut buyer,
+        &mut seller,
+        &deposit_tx,
+        deposit_fee,
+        &trade_fee_script,
+    )
+    .await?;
+
+    // --- Cooperative close: messages E, F and G ---
+    let buyer_release = buyer
+        .musig
+        .get_partial_signatures(PartialSignaturesRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_nonce_shares: None,
+            redirection_receivers: vec![],
+            buyer_ready_to_release: true,
+        })
+        .await?
+        .into_inner();
+    let swap_sig = buyer_release
+        .swap_tx_input_partial_signature
+        .context("buyer must release swap sig")?;
+    seller
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: swap_sig,
+            seller_ready_to_release: false,
+        })
+        .await?;
+    let seller_release = seller
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: vec![],
+            seller_ready_to_release: true,
+        })
+        .await?
+        .into_inner();
+    let close_request = |peers_prv_key_share: Option<Vec<u8>>| CloseTradeRequest {
+        trade_id: TRADE_ID.to_owned(),
+        my_output_peers_prv_key_share: peers_prv_key_share,
+        swap_tx: None,
+        penalty_tx_fee_rate: None,
+    };
+    // A key share that does not match the peer's public one is refused, and the trade stays
+    // open for the real one.
+    let err = buyer
+        .musig
+        .close_trade(close_request(Some(vec![1; 32])))
+        .await
+        .expect_err("a wrong peer key share must be refused");
+    // The protocol error's text: its status code is INTERNAL, like every protocol error (RD-22).
+    assert!(err.message().contains("key mismatch"), "got: {err}");
+    let buyer_close = buyer
+        .musig
+        .close_trade(close_request(
+            seller_release.peer_output_prv_key_share.clone(),
+        ))
+        .await?
+        .into_inner();
+    // A retried close (say, after a lost response) finds the payout key already imported and
+    // answers the same.
+    let buyer_close_again = buyer
+        .musig
+        .close_trade(close_request(seller_release.peer_output_prv_key_share))
+        .await?
+        .into_inner();
+    assert_eq!(
+        buyer_close_again, buyer_close,
+        "a retried close must answer the same"
+    );
+    assert!(
+        buyer_close.swap_tx.is_none(),
+        "cooperative close must not hand out the swap tx"
+    );
+    let seller_close = seller
+        .musig
+        .close_trade(close_request(buyer_close.peer_output_prv_key_share))
+        .await?
+        .into_inner();
+    assert!(
+        seller_close.swap_tx.is_none(),
+        "cooperative close must not hand out the swap tx"
+    );
+
+    // --- Each trader's wallet now owns its payout and can spend it ---
+    let buyer_payout = OutPoint::new(deposit_txid, buyer_payout_vout);
+    let seller_payout = OutPoint::new(deposit_txid, seller_payout_vout);
+    let buyer_utxo = wait_for_utxo(&mut buyer, buyer_payout).await?;
+    let seller_utxo = wait_for_utxo(&mut seller, seller_payout).await?;
+    assert_eq!(
+        buyer_utxo.amount,
+        (TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).to_sat()
+    );
+    assert_eq!(seller_utxo.amount, SELLERS_SECURITY_DEPOSIT.to_sat());
+    // The payout counts in the other wallet views too, not just in the coin list.
+    for (daemon, holding, role) in [
+        (
+            &mut buyer,
+            buyer_change + TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT,
+            "buyer",
+        ),
+        (
+            &mut seller,
+            seller_change + SELLERS_SECURITY_DEPOSIT,
+            "seller",
+        ),
+    ] {
+        assert_eq!(
+            daemon.balance().await?.confirmed,
+            holding.to_sat(),
+            "{role}: the confirmed balance is the change plus the payout"
+        );
+        let listed = daemon
+            .wallet
+            .list_transactions(ListTransactionsRequest {})
+            .await?
+            .into_inner()
+            .transactions;
+        assert!(
+            listed.iter().any(|t| t.tx_id == deposit_txid.to_string()),
+            "{role}: the deposit must be in the transaction list"
+        );
+    }
+    assert!(
+        buyer
+            .utxos()
+            .await?
+            .iter()
+            .all(|u| outpoint(u).is_ok_and(|o| o != seller_payout)),
+        "the buyer must not own the seller's payout"
+    );
+    assert!(
+        seller
+            .utxos()
+            .await?
+            .iter()
+            .all(|u| outpoint(u).is_ok_and(|o| o != buyer_payout)),
+        "the seller must not own the buyer's payout"
+    );
+
+    claim_payout(
+        &mut env,
+        &mut buyer,
+        buyer_payout,
+        TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT,
+    )
+    .await?;
+    claim_payout(
+        &mut env,
+        &mut seller,
+        seller_payout,
+        SELLERS_SECURITY_DEPOSIT,
+    )
+    .await?;
+
+    seller.stop();
+    buyer.stop();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trade_rpcs_without_an_open_wallet_fail_precondition() -> anyhow::Result<()> {
+    let init = PubKeySharesRequest {
+        trade_id: TRADE_ID.to_owned(),
+        my_role: Role::BuyerAsTaker.into(),
+    };
+
+    // No trade wallet configured at all (musigd without --wallet-dir).
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(MusigServer::new(MusigImpl::default()))
+            .serve_with_incoming(TcpIncoming::from(listener)),
+    );
+    let mut client = MusigClient::connect(format!("http://{addr}")).await?;
+    let err = client
+        .init_trade(init.clone())
+        .await
+        .expect_err("no wallet, no trade");
+    assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+    server.abort();
+
+    // A wallet service whose wallet has not been opened yet.
+    let dir = tempfile::tempdir()?;
+    let service = Arc::new(BMPWalletServiceImpl::<CBFScanner>::new(
+        dir.path(),
+        Network::Regtest,
+    ));
+    let mut daemon = Daemon::start(service).await?;
+    let err = daemon
+        .musig
+        .init_trade(init.clone())
+        .await
+        .expect_err("wallet not open, no trade");
+    assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+
+    // Open, but with no chain to sync with, the wallet never learns the block height, so no
+    // trade can start on it. An empty trade id is refused before that.
+    daemon.open_wallet().await?;
+    let err = daemon
+        .musig
+        .init_trade(PubKeySharesRequest {
+            trade_id: String::new(),
+            ..init.clone()
+        })
+        .await
+        .expect_err("a trade needs an id");
+    assert_eq!(err.code(), Code::InvalidArgument, "got: {err}");
+    let err = daemon
+        .musig
+        .init_trade(init)
+        .await
+        .expect_err("no chain, no block height, no trade");
+    assert_eq!(err.code(), Code::Unavailable, "got: {err}");
+    daemon.stop();
+    Ok(())
+}
+
+/// Trade state is memory-only, so a restart after the deposit is published would strand it:
+/// until that changes, no real coins may enter a trade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trades_are_refused_on_mainnet_even_with_an_open_wallet() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = Arc::new(BMPWalletServiceImpl::<CBFScanner>::new(
+        dir.path(),
+        Network::Bitcoin,
+    ));
+    let mut daemon = Daemon::start(service).await?;
+    daemon.open_wallet().await?;
+
+    let err = daemon
+        .musig
+        .init_trade(PubKeySharesRequest {
+            trade_id: TRADE_ID.to_owned(),
+            my_role: Role::BuyerAsTaker.into(),
+        })
+        .await
+        .expect_err("no trades on mainnet");
+    assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+    assert!(
+        err.message().contains("disabled on bitcoin"),
+        "must not be mistaken for a closed wallet, got: {err}"
+    );
+    daemon.stop();
+    Ok(())
+}

@@ -1,20 +1,22 @@
 use std::fmt::{Display, Formatter};
-use std::future::Future;
+use std::future::{self, Future};
 use std::marker::{Send, Sync};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 
-use bdk_wallet::bitcoin::{Amount, FeeRate, consensus};
+use bdk_wallet::bitcoin::{Amount, FeeRate, Network, Psbt, Txid, consensus};
+use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::serde_json;
 use drop_stream::DropStreamExt as _;
-use futures_util::stream::{self, BoxStream, Stream, StreamExt as _, TryStream, TryStreamExt as _};
+use futures_util::stream::{BoxStream, Stream, StreamExt as _, TryStream, TryStreamExt as _};
 use protocol::state::ClosureType;
 use serde::Serialize;
-use tokio::time::{self, Duration};
 use tonic::{Request, Response, Result, Status};
-use tracing::{Span, debug, error, info, instrument, trace};
+use tracing::{Span, debug, error, instrument, trace, warn};
+use wallet::protocol_wallet_api::ProtocolWalletApi;
 
+use crate::bmp_wallet_service::status_from;
 use crate::pb::convert::{CheckInSignedRange as _, TryProtoInto};
 pub use crate::pb::musigrpc::musig_server::MusigServer;
 use crate::pb::musigrpc::{
@@ -30,35 +32,185 @@ use crate::pb::walletrpc::{
     ConfEvent, ConfRequest, ListUnspentRequest, ListUnspentResponse, NewAddressRequest,
     NewAddressResponse, WalletBalanceRequest, WalletBalanceResponse, wallet_server,
 };
-use crate::protocol::{ExchangedKeys, TRADE_MODELS, TradeModel, TradeModelStore as _};
-use crate::wallet::WalletService;
+use crate::protocol::{ExchangedKeys, TradeModel, TradeModelMemoryStore, TradeModelStore as _};
+use crate::trade_wallet::TradeWallet;
+use crate::wallet::{TxConfidence, WalletService};
 
-#[derive(Debug, Default)]
-pub struct MusigImpl {}
+/// The `Musig` trade-protocol service. Its trades are funded from, signed by and paid out to
+/// the trade wallet; without one (see [`Self::with_trade_wallet`]), or with one on a network
+/// where [`trades_allowed_on`] is false, every trade fails with `FAILED_PRECONDITION`.
+#[derive(Default)]
+pub struct MusigImpl {
+    trade_models: TradeModelMemoryStore,
+    trade_wallet: Option<Arc<dyn TradeWallet>>,
+}
 
-#[tonic::async_trait]
-impl musig_server::Musig for MusigImpl {
-    #[instrument(skip_all)]
-    async fn init_trade(&self, request: Request<PubKeySharesRequest>) -> Result<Response<PubKeySharesResponse>> {
+impl MusigImpl {
+    pub fn with_trade_wallet(trade_wallet: Arc<dyn TradeWallet>) -> Self {
+        Self {
+            trade_models: TradeModelMemoryStore::default(),
+            trade_wallet: Some(trade_wallet),
+        }
+    }
+
+    fn trade_wallet(&self) -> Result<&Arc<dyn TradeWallet>> {
+        let trade_wallet = self.trade_wallet.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "no trade wallet configured; start musigd with --wallet-dir",
+            )
+        })?;
+        let network = trade_wallet.network();
+        if !trades_allowed_on(network) {
+            return Err(Status::failed_precondition(format!(
+                "MuSig trades are disabled on {network}: open trades do not survive a restart yet"
+            )));
+        }
+        Ok(trade_wallet)
+    }
+
+    fn trade_model(&self, trade_id: &str) -> Result<Arc<Mutex<TradeModel>>> {
+        self.trade_models
+            .get_trade_model(trade_id)
+            .ok_or_else(|| Status::not_found(format!("missing trade with id: {trade_id}")))
+    }
+
+    fn handle_musig_request<Req, Res, F>(
+        &self,
+        request: Request<Req>,
+        handler: F,
+    ) -> Result<Response<Res>>
+    where
+        Req: MusigRequest,
+        Res: Serialize,
+        F: FnOnce(Req, &mut TradeModel) -> Result<Res>,
+    {
         handle_request(request, move |request| {
-            let mut trade_model = TradeModel::new(request.trade_id, request.my_role.try_proto_into()?);
-            trade_model.init_my_key_shares()?;
-            let my_key_shares = trade_model.my_key_shares()?;
-            let response = PubKeySharesResponse {
-                buyer_output_pub_key_share: my_key_shares.buyer_payout.serialize().into(),
-                seller_output_pub_key_share: my_key_shares.seller_payout.serialize().into(),
-                multisig_script_key: my_key_shares.multisig_script.serialize().into(),
-                current_block_height: 900_000,
-            };
-            TRADE_MODELS.add_trade_model(trade_model);
+            let trade_model = self.trade_model(request.trade_id())?;
+            let response = handler(request, &mut *lock_trade_model(&trade_model)?)?;
 
             Ok(response)
         })
     }
 
+    /// As [`Self::handle_musig_request`], for handlers that use the trade wallet. The wallet is
+    /// locked before the trade model and stays locked for the whole handler.
+    async fn handle_musig_wallet_request<Req, Res, F>(
+        &self,
+        request: Request<Req>,
+        handler: F,
+    ) -> Result<Response<Res>>
+    where
+        Req: MusigRequest + Send,
+        Res: Serialize,
+        F: FnOnce(Req, &mut TradeModel, &mut dyn ProtocolWalletApi) -> Result<Res> + Send,
+    {
+        handle_request_async(request, |request| async move {
+            let trade_wallet = self.trade_wallet()?;
+            // Looked up first, so that a request for an unknown trade fails without waiting
+            // for the wallet, which a sync may hold for long.
+            let trade_model = self.trade_model(request.trade_id())?;
+            let mut wallet = trade_wallet.lock().await.map_err(|e| status_from(&e))?;
+            let response = handler(request, &mut *lock_trade_model(&trade_model)?, &mut *wallet)?;
+
+            Ok(response)
+        })
+        .await
+    }
+}
+
+/// Locks a trade model. One whose lock was poisoned by a panicking handler may be half updated,
+/// so it is refused rather than used.
+fn lock_trade_model(trade_model: &Mutex<TradeModel>) -> Result<MutexGuard<'_, TradeModel>> {
+    trade_model
+        .lock()
+        .map_err(|_| Status::internal("trade state is unusable after an earlier failure"))
+}
+
+/// Whether trades may run on `network`. Only test networks: a restart after the deposit is
+/// published strands the deposit, so real coins must not get in yet.
+///
+/// Do not allow [`Network::Bitcoin`] until:
+/// - a trade's state survives a restart (RP-03);
+/// - the reserved coins of an aborted, abandoned or lost trade can be released, by the daemon or
+///   through an RPC (RP-04); no RPC unlocks a coin today;
+/// - a replaced or dropped deposit is noticed, reported to the client, and its wallet record and
+///   coin reservation released (RW-02);
+/// - forced and custom closes broadcast what they sign, or are refused (RD-19), and the
+///   client-supplied `swap_tx` of `CloseTrade` is no longer accepted in a release build (SR-21);
+/// - the gRPC port is authenticated (SR-23);
+/// - the daemon checks the deposit's confirmation before it releases a key share, or the protocol
+///   ADR records that the client owns that check (BT-01);
+/// - trade funding uses only confirmed coins and does not force in imported ones (RW-09), and trade
+///   addresses are never handed out twice (RW-03, RW-04);
+/// - the network of the Bitcoin Core node is checked against the wallet's.
+pub const fn trades_allowed_on(network: Network) -> bool {
+    matches!(
+        network,
+        Network::Regtest | Network::Signet | Network::Testnet | Network::Testnet4
+    )
+}
+
+#[tonic::async_trait]
+impl musig_server::Musig for MusigImpl {
     #[instrument(skip_all)]
-    async fn get_nonce_shares(&self, request: Request<NonceSharesRequest>) -> Result<Response<NonceSharesMessage>> {
-        handle_musig_request(request, move |request, trade_model| {
+    async fn init_trade(
+        &self,
+        request: Request<PubKeySharesRequest>,
+    ) -> Result<Response<PubKeySharesResponse>> {
+        handle_request_async(request, |request| async move {
+            let trade_wallet = self.trade_wallet()?;
+            // Checked before waiting for the wallet, and so before taking a key from it. (The
+            // store still rejects a concurrent init of the same trade below.)
+            if request.trade_id.is_empty() {
+                return Err(Status::invalid_argument("trade id must not be empty"));
+            }
+            if self
+                .trade_models
+                .get_trade_model(&request.trade_id)
+                .is_some()
+            {
+                return Err(Status::already_exists(format!(
+                    "trade already exists: {}",
+                    request.trade_id
+                )));
+            }
+            // TODO(RP-04): A concurrent init of the same id still takes a key before the store
+            //  refuses it, and nothing caps the number of trades or the id length.
+            let mut wallet = trade_wallet.lock().await.map_err(|e| status_from(&e))?;
+            let current_block_height = trade_wallet.tip_height().ok_or_else(|| {
+                Status::unavailable(
+                    "the trade wallet has not synced with the chain yet (musigd syncs it only \
+                     with a --wallet-peer)",
+                )
+            })?;
+            let mut trade_model = TradeModel::new(
+                request.trade_id,
+                request.my_role.try_proto_into()?,
+                trade_wallet.network(),
+            );
+            trade_model.init_my_key_shares(&mut *wallet)?;
+            let my_key_shares = trade_model.my_key_shares()?;
+            let response = PubKeySharesResponse {
+                buyer_output_pub_key_share: my_key_shares.buyer_payout.serialize().into(),
+                seller_output_pub_key_share: my_key_shares.seller_payout.serialize().into(),
+                multisig_script_key: my_key_shares.multisig_script.serialize().into(),
+                current_block_height,
+            };
+            if !self.trade_models.add_trade_model(trade_model) {
+                return Err(Status::already_exists("trade already exists"));
+            }
+
+            Ok(response)
+        })
+        .await
+    }
+
+    #[instrument(skip_all)]
+    async fn get_nonce_shares(
+        &self,
+        request: Request<NonceSharesRequest>,
+    ) -> Result<Response<NonceSharesMessage>> {
+        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             trade_model.set_peer_key_shares(&ExchangedKeys {
                 buyer_payout: request.buyer_output_peers_pub_key_share.try_proto_into()?,
                 seller_payout: request.seller_output_peers_pub_key_share.try_proto_into()?,
@@ -76,8 +228,8 @@ impl musig_server::Musig for MusigImpl {
             trade_model.set_prepared_tx_fee_rate(
                 FeeRate::from_sat_per_kwu(request.prepared_tx_fee_rate.check_in_signed_range()?));
             trade_model.set_trade_fee_receiver(request.trade_fee_receiver.try_proto_into()?)?;
-            trade_model.init_my_addresses()?;
-            trade_model.init_my_half_deposit_psbt()?;
+            trade_model.init_my_addresses(wallet)?;
+            trade_model.init_my_half_deposit_psbt(wallet)?;
             trade_model.init_my_nonce_shares()?;
 
             let redirection_amount_msat = trade_model.redirection_amount_msat()?
@@ -92,11 +244,15 @@ impl musig_server::Musig for MusigImpl {
                 ..(my_addresses, my_nonce_shares).into()
             })
         })
+        .await
     }
 
     #[instrument(skip_all)]
-    async fn get_partial_signatures(&self, request: Request<PartialSignaturesRequest>) -> Result<Response<PartialSignaturesMessage>> {
-        handle_musig_request(request, move |request, trade_model| {
+    async fn get_partial_signatures(
+        &self,
+        request: Request<PartialSignaturesRequest>,
+    ) -> Result<Response<PartialSignaturesMessage>> {
+        self.handle_musig_request(request, move |request, trade_model| {
             if request.buyer_ready_to_release {
                 trade_model.set_buyer_ready_to_release()?;
             } else {
@@ -120,8 +276,11 @@ impl musig_server::Musig for MusigImpl {
     }
 
     #[instrument(skip_all)]
-    async fn sign_deposit_tx(&self, request: Request<DepositTxSignatureRequest>) -> Result<Response<DepositPsbt>> {
-        handle_musig_request(request, move |request, trade_model| {
+    async fn sign_deposit_tx(
+        &self,
+        request: Request<DepositTxSignatureRequest>,
+    ) -> Result<Response<DepositPsbt>> {
+        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             let peers_partial_signatures = request.peers_partial_signatures
                 .ok_or_else(|| Status::not_found("missing request.peers_partial_signatures"))?;
             if trade_model.am_buyer() {
@@ -132,44 +291,73 @@ impl musig_server::Musig for MusigImpl {
             trade_model.set_peer_partial_signatures_on_my_txs(&peers_partial_signatures.try_proto_into()?);
             trade_model.aggregate_partial_signatures()?;
             trade_model.compute_my_signed_prepared_txs()?;
-            trade_model.sign_deposit_psbt()?;
+            trade_model.sign_deposit_psbt(wallet)?;
             let deposit_psbt = trade_model.deposit_psbt()?;
 
             Ok(DepositPsbt { deposit_psbt: deposit_psbt.serialize() })
-        })
+        }).await
     }
 
     type PublishDepositTxStream = TracedResultStream<TxConfirmationStatus>;
 
     #[instrument(skip_all)]
-    async fn publish_deposit_tx(&self, request: Request<PublishDepositTxRequest>) -> Result<Response<Self::PublishDepositTxStream>> {
-        handle_musig_request(request, move |request, trade_model| {
-            let peers_deposit_psbt = request.peers_deposit_psbt
-                .ok_or_else(|| Status::not_found("missing request.peers_deposit_psbt"))?;
-            trade_model.combine_deposit_psbts(peers_deposit_psbt.deposit_psbt.try_proto_into()?)?;
-            let deposit_tx = trade_model.signed_deposit_tx()?;
+    async fn publish_deposit_tx(
+        &self,
+        request: Request<PublishDepositTxRequest>,
+    ) -> Result<Response<Self::PublishDepositTxStream>> {
+        handle_request_async(request, |request| async move {
+            let trade_wallet = self.trade_wallet()?;
+            let trade_model = self.trade_model(&request.trade_id)?;
+            let peers_deposit_psbt: Psbt = request
+                .peers_deposit_psbt
+                .ok_or_else(|| Status::not_found("missing request.peers_deposit_psbt"))?
+                .deposit_psbt
+                .try_proto_into()?;
+            let deposit_tx = lock_trade_model(&trade_model)?
+                .signed_deposit_tx_with(peers_deposit_psbt.clone())?;
+            // Broadcast before returning, as the client need not consume the stream.
+            let txid = trade_wallet
+                .publish(&deposit_tx)
+                .await
+                .map_err(|e| status_from(&e))?;
+            // Only signatures the network accepted are kept.
+            lock_trade_model(&trade_model)?.combine_deposit_psbts(peers_deposit_psbt)?;
 
-            info!("*** BROADCAST DEPOSIT TX ***"); // TODO: Implement broadcast.
-
-            Ok(mock_tx_confirmation_status_stream(request.trade_id,
-                consensus::serialize(&deposit_tx)).box_traced())
+            Ok(
+                tx_confirmation_status_stream(Arc::clone(trade_wallet), request.trade_id, txid)
+                    .box_traced(),
+            )
         })
+        .await
     }
 
     type SubscribeTxConfirmationStatusStream = TracedResultStream<TxConfirmationStatus>;
 
     #[instrument(skip_all)]
-    async fn subscribe_tx_confirmation_status(&self, request: Request<SubscribeTxConfirmationStatusRequest>)
-                                              -> Result<Response<Self::SubscribeTxConfirmationStatusStream>> {
-        handle_musig_request(request, move |request, _trade_model| {
-            Ok(mock_tx_confirmation_status_stream(request.trade_id,
-                b"signed_deposit_tx".into()).box_traced())
+    async fn subscribe_tx_confirmation_status(
+        &self,
+        request: Request<SubscribeTxConfirmationStatusRequest>,
+    ) -> Result<Response<Self::SubscribeTxConfirmationStatusStream>> {
+        handle_request(request, move |request| {
+            // Checked before the trade, as no trade can exist without the wallet.
+            let trade_wallet = self.trade_wallet()?;
+            // Keyed on the txid: the maker never needs the fully signed tx, and its wallet picks
+            // the tx up from the chain.
+            let txid = lock_trade_model(&*self.trade_model(&request.trade_id)?)?.deposit_txid()?;
+
+            Ok(
+                tx_confirmation_status_stream(Arc::clone(trade_wallet), request.trade_id, txid)
+                    .box_traced(),
+            )
         })
     }
 
     #[instrument(skip_all)]
-    async fn sign_swap_tx(&self, request: Request<SwapTxSignatureRequest>) -> Result<Response<SwapTxSignatureResponse>> {
-        handle_musig_request(request, move |request, trade_model| {
+    async fn sign_swap_tx(
+        &self,
+        request: Request<SwapTxSignatureRequest>,
+    ) -> Result<Response<SwapTxSignatureResponse>> {
+        self.handle_musig_request(request, move |request, trade_model| {
             if trade_model.am_buyer() {
                 return Err(Status::failed_precondition("operation only available for seller"));
             }
@@ -191,8 +379,11 @@ impl musig_server::Musig for MusigImpl {
     }
 
     #[instrument(skip_all)]
-    async fn close_trade(&self, request: Request<CloseTradeRequest>) -> Result<Response<CloseTradeResponse>> {
-        handle_musig_request(request, move |request, trade_model| {
+    async fn close_trade(
+        &self,
+        request: Request<CloseTradeRequest>,
+    ) -> Result<Response<CloseTradeResponse>> {
+        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             let penalty_tx_fee_rate = request.penalty_tx_fee_rate.map(u64::check_in_signed_range).transpose()?;
             trade_model.set_penalty_tx_fee_rate(penalty_tx_fee_rate.map(FeeRate::from_sat_per_kwu))?;
             trade_model.compute_unsigned_penalty_tx()?;
@@ -201,20 +392,21 @@ impl musig_server::Musig for MusigImpl {
                 trade_model.set_peer_private_key_share_for_my_output(peer_prv_key_share)?;
                 trade_model.aggregate_private_keys_for_my_output()?;
                 trade_model.compute_signed_penalty_tx()?;
-                trade_model.close_trade(ClosureType::Cooperative)?;
+                trade_model.close_trade(ClosureType::Cooperative, wallet)?;
             } else if let Some(swap_tx) = request.swap_tx.try_proto_into()? {
                 // Buyer supplies a signed swap tx to the Rust server, to close our trade. (Mainly for
                 // testing -- normally the tx would be picked up from the bitcoin network by the server.)
                 trade_model.recover_seller_private_key_share_for_buyer_output(&swap_tx)?;
                 trade_model.aggregate_private_keys_for_my_output()?;
                 trade_model.compute_signed_penalty_tx()?;
-                trade_model.close_trade(ClosureType::Forced)?;
+                trade_model.close_trade(ClosureType::Forced, wallet)?;
             } else {
                 // Peer unresponsive -- force-close our trade by publishing the swap tx. For seller only.
-                trade_model.close_trade(ClosureType::Forced)?;
+                trade_model.close_trade(ClosureType::Forced, wallet)?;
                 trade_model.signed_swap_tx()?;
 
-                info!("*** BROADCAST SWAP TX ***"); // TODO: Implement broadcast.
+                // TODO: Implement broadcast (RD-19). Until then only the response carries the tx.
+                warn!("Forced close: the swap tx was NOT broadcast.");
             }
             let my_prv_key_share = trade_model.my_private_key_share_for_peer_output().ok();
             // We could use `oneof` in the proto for these fields, instead of a (wire-compatible)
@@ -227,18 +419,21 @@ impl musig_server::Musig for MusigImpl {
                 swap_tx: swap_tx.map(consensus::serialize),
                 penalty_tx: penalty_tx.map(consensus::serialize),
             })
-        })
+        }).await
     }
 
     #[instrument(skip_all)]
-    async fn sign_custom_payout_tx(&self, request: Request<CustomPayoutPsbtRequest>) -> Result<Response<CustomPayoutPsbt>> {
-        handle_musig_request(request, move |request, trade_model| {
+    async fn sign_custom_payout_tx(
+        &self,
+        request: Request<CustomPayoutPsbtRequest>,
+    ) -> Result<Response<CustomPayoutPsbt>> {
+        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             trade_model.set_sellers_custom_payout_amount_excluding_fee(
                 Amount::from_sat(request.sellers_payout_amount_excluding_fee.check_in_signed_range()?));
             trade_model.set_custom_payout_tx_fee_rate(
                 FeeRate::from_sat_per_kwu(request.fee_rate.check_in_signed_range()?));
             trade_model.compute_custom_payout_tx()?;
-            trade_model.sign_custom_payout_psbt()?;
+            trade_model.sign_custom_payout_psbt(wallet)?;
             let psbt = trade_model.custom_payout_psbt()?;
 
             Ok(CustomPayoutPsbt {
@@ -247,36 +442,72 @@ impl musig_server::Musig for MusigImpl {
                 buyers_payout_amount_including_fee: psbt.unsigned_tx.output[0].value.to_sat(),
                 sellers_payout_amount_including_fee: psbt.unsigned_tx.output[1].value.to_sat(),
             })
-        })
+        }).await
     }
 
     #[instrument(skip_all)]
-    async fn custom_close_trade(&self, request: Request<CustomCloseTradeRequest>) -> Result<Response<CustomCloseTradeResponse>> {
-        handle_musig_request(request, move |request, trade_model| {
+    async fn custom_close_trade(
+        &self,
+        request: Request<CustomCloseTradeRequest>,
+    ) -> Result<Response<CustomCloseTradeResponse>> {
+        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             let peers_psbt = request.peers_custom_payout_psbt.try_proto_into()?;
             trade_model.combine_custom_payout_psbts(peers_psbt)?;
             // Sign custom payout PSBT again to finalize it:
-            trade_model.sign_custom_payout_psbt()?;
-            trade_model.close_trade(ClosureType::Custom)?;
+            trade_model.sign_custom_payout_psbt(wallet)?;
+            trade_model.close_trade(ClosureType::Custom, wallet)?;
             let custom_payout_tx = trade_model.signed_custom_payout_tx()?;
 
-            info!("*** BROADCAST CUSTOM PAYOUT TX ***"); // TODO: Implement broadcast.
+            // TODO: Implement broadcast (RD-19). Until then only the response carries the tx.
+            warn!("Custom close: the custom payout tx was NOT broadcast.");
 
             Ok(CustomCloseTradeResponse { custom_payout_tx: consensus::serialize(&custom_payout_tx) })
-        })
+        }).await
     }
 }
 
-fn mock_tx_confirmation_status_stream(trade_id: String, tx: Vec<u8>) -> impl Stream<Item = Result<TxConfirmationStatus>> {
-    let confirmation_event = TxConfirmationStatus {
-        tx,
-        current_block_height: 900_001,
-        num_confirmations: 1,
+/// The trade wallet's view of `txid`, as a stream of statuses that ends only when the client
+/// drops it. Nothing is sent while the wallet doesn't know the tx.
+///
+/// TODO(RW-02): A reorg can take `num_confirmations` back to 0, and a tx the wallet drops (say,
+///  evicted or replaced) just stops producing events. Clients must not read silence as pending.
+fn tx_confirmation_status_stream(
+    trade_wallet: Arc<dyn TradeWallet>,
+    trade_id: String,
+    txid: Txid,
+) -> impl Stream<Item = Result<TxConfirmationStatus>> {
+    trade_wallet
+        .tx_confidence_stream(txid)
+        .filter_map(move |confidence| {
+            future::ready(
+                confidence
+                    .and_then(|confidence| {
+                        tx_confirmation_status(&confidence, trade_wallet.tip_height())
+                    })
+                    .map(Ok),
+            )
+        })
+        .on_drop(move || debug!(trade_id, %txid, "Tx confirmation status stream has been dropped."))
+}
+
+/// The status of a tx at the current block height: that of its confirming block plus any later
+/// blocks if confirmed, else the wallet's tip (`None` while unknown).
+fn tx_confirmation_status(
+    confidence: &TxConfidence,
+    tip_height: Option<u32>,
+) -> Option<TxConfirmationStatus> {
+    let current_block_height = match confidence.wallet_tx.chain_position {
+        ChainPosition::Confirmed { anchor, .. } => anchor
+            .block_id
+            .height
+            .checked_add(confidence.num_confirmations.checked_sub(1)?)?,
+        ChainPosition::Unconfirmed { .. } => tip_height?,
     };
-    stream::once(async {
-        time::sleep(Duration::from_secs(5)).await;
-        Ok(confirmation_event)
-    }).on_drop(move || debug!(trade_id, "Deposit tx confirmation status stream has been dropped."))
+    Some(TxConfirmationStatus {
+        tx: consensus::serialize(&*confidence.wallet_tx.tx),
+        current_block_height,
+        num_confirmations: confidence.num_confirmations,
+    })
 }
 
 pub struct WalletImpl {
@@ -400,21 +631,6 @@ impl_musig_req!(CloseTradeRequest);
 impl_musig_req!(CustomPayoutPsbtRequest);
 impl_musig_req!(CustomCloseTradeRequest);
 
-// TODO: These wrapper fns don't work with async handlers, and should eventually be changed to do so:
-
-fn handle_musig_request<Req, Res, F>(request: Request<Req>, handler: F) -> Result<Response<Res>>
-    where Req: MusigRequest,
-          Res: Serialize,
-          F: FnOnce(Req, &mut TradeModel) -> Result<Res> {
-    handle_request(request, move |request| {
-        let trade_model = TRADE_MODELS.get_trade_model(request.trade_id())
-            .ok_or_else(|| Status::not_found(format!("missing trade with id: {}", request.trade_id())))?;
-        let response = handler(request, &mut trade_model.lock().unwrap())?;
-
-        Ok(response)
-    })
-}
-
 fn handle_request<Req, Res, F>(request: Request<Req>, handler: F) -> Result<Response<Res>>
     where Req: Serialize,
           Res: Serialize,
@@ -452,4 +668,90 @@ where
     let message = LazyJson(&response);
     trace!(%message, "Sending response.");
     Ok(Response::new(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use bdk_wallet::bitcoin::absolute::LockTime;
+    use bdk_wallet::bitcoin::hashes::Hash as _;
+    use bdk_wallet::bitcoin::transaction::Version;
+    use bdk_wallet::bitcoin::{BlockHash, Transaction};
+    use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
+
+    use super::*;
+    use crate::protocol::Role;
+    use crate::wallet::WalletTx;
+
+    fn confidence(
+        chain_position: ChainPosition<ConfirmationBlockTime>,
+        num_confirmations: u32,
+    ) -> TxConfidence {
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        TxConfidence {
+            wallet_tx: WalletTx {
+                txid: tx.compute_txid(),
+                tx: Arc::new(tx),
+                chain_position,
+            },
+            num_confirmations,
+        }
+    }
+
+    fn confirmed_at(height: u32) -> ChainPosition<ConfirmationBlockTime> {
+        ChainPosition::Confirmed {
+            anchor: ConfirmationBlockTime {
+                block_id: BlockId {
+                    height,
+                    hash: BlockHash::all_zeros(),
+                },
+                confirmation_time: 0,
+            },
+            transitively: None,
+        }
+    }
+
+    #[test]
+    fn a_trade_model_poisoned_by_a_panicking_handler_is_refused() {
+        let trade_model = Mutex::new(TradeModel::new(
+            "poisoned".to_owned(),
+            Role::SellerAsMaker,
+            Network::Regtest,
+        ));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = trade_model.lock().unwrap();
+            panic!("a handler failed halfway through an update");
+        }));
+        assert!(panicked.is_err() && trade_model.is_poisoned());
+
+        let Err(status) = lock_trade_model(&trade_model) else {
+            panic!("a poisoned trade model must not be handed out");
+        };
+        assert_eq!(status.code(), tonic::Code::Internal);
+    }
+
+    #[test]
+    fn confirmation_status_reports_the_height_the_confirmations_were_counted_at() {
+        let unconfirmed = ChainPosition::Unconfirmed {
+            first_seen: Some(1),
+            last_seen: Some(1),
+        };
+        let height = |position, confirmations, tip| {
+            tx_confirmation_status(&confidence(position, confirmations), tip)
+                .map(|s| (s.current_block_height, s.num_confirmations))
+        };
+
+        // Unconfirmed: the wallet's tip, and nothing while the tip is unknown.
+        assert_eq!(height(unconfirmed, 0, Some(120)), Some((120, 0)));
+        assert_eq!(height(unconfirmed, 0, None), None);
+        // Confirmed: the confirming block plus the blocks on top of it, whatever the tip says.
+        assert_eq!(height(confirmed_at(100), 1, Some(150)), Some((100, 1)));
+        assert_eq!(height(confirmed_at(100), 3, None), Some((102, 3)));
+        // A confirmed tx without confirmations is inconsistent, so it is not reported.
+        assert_eq!(height(confirmed_at(100), 0, Some(100)), None);
+    }
 }

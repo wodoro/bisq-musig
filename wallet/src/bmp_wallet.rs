@@ -230,6 +230,12 @@ impl BMPWallet {
     /// Import an external private key (i.e. one not derived from the HD wallet) controlling a
     /// `tr(P, tap_tree)` output, `P` being the untweaked internal key of `pk`. `None` means a
     /// key-path-only `tr(P)` output. After importing, a rescan should be triggered.
+    ///
+    /// The key is persisted before this returns, since it may be the only way to spend its
+    /// output (e.g. a trade payout). If saving fails, the key stays imported in memory and the
+    /// next successful [`WalletApi::persist`] saves it. So does a retried import, which fails
+    /// with [`WalletErrorKind::DuplicateKey`] only once the wallet is saved, so a caller can take
+    /// that error to mean the key is on disk.
     pub fn import_private_key(
         &mut self,
         pk: Scalar,
@@ -237,6 +243,7 @@ impl BMPWallet {
     ) -> Result<()> {
         let key_to_import = ImportedKey::new(pk, tap_tree)?;
         if Self::is_duplicate_imported_key(&self.imported_keys, &key_to_import) {
+            <Self as WalletApi>::persist(self)?;
             return Err(WalletErrorKind::DuplicateKey);
         }
 
@@ -245,6 +252,7 @@ impl BMPWallet {
         self.imported_keys
             .insert(key_to_import.script_pubkey(), key_to_import);
         self.imported_wallets.push(imported_wallet);
+        <Self as WalletApi>::persist(self)?;
         Ok(())
     }
 
@@ -649,7 +657,18 @@ impl BMPWallet {
 
         <Self as WalletApi>::sign(self, &mut psbt, SignOptions::default())?;
         let tx = psbt.extract_tx()?;
+        self.record_unconfirmed_tx(&tx)?;
+        Ok(tx)
+    }
 
+    /// Records `tx` as unconfirmed in every graph (the HD wallet's and each imported key's) and
+    /// persists, so its inputs count as spent and its outputs as pending from now on.
+    ///
+    /// Call this for a transaction this wallet signed before handing it out for broadcast:
+    /// compact block filter sync never reports the mempool, so without it the spent coins would
+    /// look unspent until the transaction confirms (see [`Self::send_to_address`]). Graphs that
+    /// the transaction is irrelevant to ignore it.
+    pub fn record_unconfirmed_tx(&mut self, tx: &Transaction) -> Result<()> {
         let last_seen = UNIX_EPOCH
             .elapsed()
             .map_err(WalletErrorKind::generic)?
@@ -664,8 +683,7 @@ impl BMPWallet {
             wallet.apply_unconfirmed_txs([(Arc::clone(&tx_ref), last_seen)]);
         }
         <Self as WalletApi>::persist(self)?;
-
-        Ok(tx)
+        Ok(())
     }
 
     /// The HD wallet's graph, then each imported wallet's. They can hold different histories,
@@ -1179,7 +1197,11 @@ impl WalletApi for BMPWallet {
     fn sign(&mut self, psbt: &mut Psbt, sign_options: SignOptions) -> Result<()> {
         let secp = self.secp_ctx();
         for (input_index, input_details) in psbt.inputs.clone().iter().enumerate() {
-            let txout = input_details.witness_utxo.as_ref().unwrap();
+            // Callers pass PSBTs that carry a peer's inputs, so this must not panic.
+            let txout = input_details
+                .witness_utxo
+                .as_ref()
+                .ok_or(SignerError::MissingWitnessUtxo)?;
 
             if let Some(signing_key) = self.imported_keys.get(&txout.script_pubkey) {
                 let signer =

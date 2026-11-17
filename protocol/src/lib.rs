@@ -1,4 +1,6 @@
-pub mod mocks;
+// Fixture wallets with hard-coded keys, for unit tests only.
+#[cfg(test)]
+mod mocks;
 pub mod multisig;
 pub mod protocol_musig_adaptor;
 mod psbt;

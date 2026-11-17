@@ -424,6 +424,28 @@ mod tests {
     }
 
     #[test]
+    fn imported_key_is_persisted_without_an_explicit_persist() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut bmp_wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let (a, b) = (
+            derive_public_key(&new_private_key()),
+            derive_public_key(&new_private_key()),
+        );
+        bmp_wallet.import_private_key(new_private_key(), Some(sample_tap_tree(&a, &b)))?;
+
+        // A trade payout key must survive a crash right after the import.
+        let loaded_wallet =
+            BMPWallet::load_wallet(mem_storage.store, Network::Regtest, &test_password())?;
+        assert_eq!(loaded_wallet.imported_keys(), bmp_wallet.imported_keys());
+        assert_eq!(loaded_wallet.imported_keys().len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn load_rejects_duplicate_imported_internal_key() -> anyhow::Result<()> {
         let mem_storage = MemDbHandle::new()?;
         let mut wallet = BMPWallet::new(
@@ -566,6 +588,41 @@ mod tests {
             reloaded.derivation_index(KeychainKind::External),
             Some(address.index)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn retried_import_after_a_failed_save_persists_the_key() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        wallet.import_private_key(new_private_key(), None)?;
+        let db = mem_storage.store.open(BMPWallet::DB_NAME)?;
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_import BEFORE INSERT ON {} \
+             BEGIN SELECT RAISE(ABORT, 'imported key write failed'); END",
+            BMPWallet::IMPORTED_KEYS_TABLE_NAME
+        ))?;
+        let payout_key = new_private_key();
+        assert!(wallet.import_private_key(payout_key, None).is_err());
+        db.execute_batch("DROP TRIGGER fail_import")?;
+        drop(db);
+
+        // A trade close retried after the failed save sees the key as already imported...
+        let retry = wallet.import_private_key(payout_key, None);
+        assert!(
+            matches!(retry, Err(WalletErrorKind::DuplicateKey)),
+            "{retry:?}"
+        );
+        drop(wallet);
+
+        // ...and may rely on it being on disk.
+        let reloaded =
+            BMPWallet::load_wallet(mem_storage.store, Network::Regtest, &test_password())?;
+        assert_eq!(reloaded.imported_keys().len(), 2);
         Ok(())
     }
 
@@ -759,6 +816,33 @@ mod tests {
                 .all(|i| i.final_script_witness.is_some())
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn sign_refuses_an_input_without_its_witness_utxo() -> anyhow::Result<()> {
+        let mut bmp_wallet = BMPWallet::new(
+            MemDbHandle::new()?.store,
+            &test_password(),
+            Network::Regtest,
+        )?;
+        // As a peer's half of a deposit PSBT might arrive.
+        let mut psbt = psbt::Psbt::from_unsigned_tx(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn::default()],
+            output: vec![],
+        })?;
+
+        let result = bmp_wallet.sign(&mut psbt, SignOptions::default());
+
+        assert!(
+            matches!(
+                result,
+                Err(WalletErrorKind::Signer(SignerError::MissingWitnessUtxo))
+            ),
+            "{result:?}"
+        );
         Ok(())
     }
 

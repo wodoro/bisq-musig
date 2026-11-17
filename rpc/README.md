@@ -6,25 +6,32 @@ them by `build.rs` (into `src/pb`), the Java code by Maven. The server hosts the
 
 | Service                               | Proto                | Purpose                                                                                                                        |
 |---------------------------------------|----------------------|--------------------------------------------------------------------------------------------------------------------------------|
-| `musigrpc.Musig`                      | `rpc.proto`          | The original trade protocol mock-up (see below)                                                                                |
+| `musigrpc.Musig`                      | `rpc.proto`          | The trade protocol, run on the Bisq2-facing wallet (see below)                                                                 |
 | `bmp_protocol.BmpProtocolService`     | `bmp_protocol.proto` | Round-based (`Initialize`, `ExecuteRound1`…`5`) interface onto the `protocol` crate's `BMPProtocol`                            |
 | `walletrpc.Wallet`                    | `wallet.proto`       | Experimental wallet and chain notification API, used by `musig-cli`                                                            |
 | `wallet.Wallet`                       | `bmp_wallet.proto`   | Bisq2-facing wallet API backed by a persistent `BMPWallet`; derived from bisq2's own `wallet.proto` (see below)                 |
 
-`musigd` serves `Musig` and `walletrpc.Wallet` always, and `wallet.Wallet` when started with `--wallet-dir`.
+`musigd` serves `Musig` and `walletrpc.Wallet` always, and `wallet.Wallet` when started with `--wallet-dir`. Without `--wallet-dir`, `Musig` refuses every trade.
 `BmpProtocolService` is currently only served by the test daemon in [tests/test_bmp_service.rs](tests/test_bmp_service.rs)
 (see [Integration tests](#integration-tests-using-testenv-crate)).
 
-#### Trade protocol mock-up (`Musig` service)
+#### Trade protocol (`Musig` service)
 
 The Rust code uses the `musig2` crate to construct aggregated signatures for the traders' warning and redirect
 transactions, with pubkey & nonce shares and partial signatures exchanged with the Java client, to pass them back in as
 fields of the simulated peer's RPC requests, setting up the trade.
 
-The adaptor logic, multiparty signing and simulated steps for the whole of the trade (normal closure, custom payout and
-force-closure via the swap tx) are implemented for the mockup. The txs are built with the `protocol` crate's tx
-builders, but on top of mock trade wallets, and the tx confirmation status streams are mocked. None of the mediation or
-arbitration paths are implemented or mocked yet.
+Trades run on the same `BMPWallet` that serves `wallet.Wallet`, so `musigd` must be started with `--wallet-dir`, and the client must have opened the wallet with `OpenOrCreateWallet`. `InitTrade` reports the wallet's synced chain tip as the block height, so the wallet must sync with the chain (`--wallet-peer`). `GetNonceShares` selects the trader's funding coins from the wallet and locks them, `SignDepositTx` signs with the wallet, `PublishDepositTx` broadcasts the deposit through the Bitcoin Core RPC connection, both confirmation streams follow the wallet's view of the deposit, and a cooperative `CloseTrade` imports the payout key into the wallet, which can then spend the payout like any other coin.
+
+Trades are refused on every network but regtest, signet, testnet and testnet4. What still keeps them off mainnet is listed on `trades_allowed_on` in [src/server.rs](src/server.rs). In particular, trade state lives in memory only, so it does not survive a restart, and nothing releases the locked funding coins of a trade that is abandoned before its deposit is published. The forced and custom closes return the signed swap or custom payout tx but do not broadcast it. None of the mediation or arbitration paths are implemented yet.
+
+What a client sees from the trade RPCs:
+
+- Without `--wallet-dir`, with the wallet not open, or on a network where trades are refused, every RPC that needs the wallet returns `FAILED_PRECONDITION`. On a refused network the message says "MuSig trades are disabled on <network>".
+- `InitTrade` returns `INVALID_ARGUMENT` for an empty trade id, `ALREADY_EXISTS` for an id in use, and `UNAVAILABLE` while the wallet has not synced with the chain (always, without `--wallet-peer`).
+- `PublishDepositTx` returns `FAILED_PRECONDITION` when the node refuses the deposit (nothing is recorded, and a retry with valid signatures can succeed), `UNAVAILABLE` when the node is still starting up (nothing is recorded, retry later), and `INTERNAL` when the outcome is unknown or the wallet failed to record the deposit (it may be on the network, and publishing it again is safe). Each of these carries the deposit txid in the `x-broadcast-failed-txid` response metadata. A repeated publish of a published deposit succeeds.
+- The confirmation streams send nothing while the wallet does not know the deposit, and end only when the client drops them. A deposit that is replaced or dropped just stops producing events.
+- Private key shares are shown as `<redacted>` in the request and response logs.
 
 See [MuSig trade protocol messages](musig-trade-protocol-messages.txt) for my current (incomplete) picture of what the
 trade messages between the peers would look like, and thus the necessary data to exchange in an RPC interface between
@@ -106,11 +113,7 @@ cargo run -- wallet-balance
 
 The following Java clients are run from this directory (`rpc`):
 
-4. To build and run the Java gRPC test client to carry out a mock trade, run:
-
-```sh
-mvn install exec:java
-```
+4. The Java gRPC test client `TradeProtocolClient` (`mvn install exec:java`) does not work with the current `Musig` service. It plays both traders against one daemon without funding a wallet, so its trades fail at `InitTrade` or `GetNonceShares`, and it waits for confirmation streams that now only end when the client drops them. Until it is adapted, [tests/test_trade_e2e.rs](tests/test_trade_e2e.rs) shows how to drive a trade, with one daemon and one funded wallet per trader.
 
 5. To subsequently run the Java test client for the wallet gRPC interface, run:
 
@@ -133,6 +136,8 @@ mvn exec:java -Pbmp
 ```
 
 ### Integration tests using testenv crate
+
+The Rust integration test [tests/test_trade_e2e.rs](tests/test_trade_e2e.rs) runs a cooperative trade over gRPC between two in-process daemons with funded regtest wallets, syncing over Electrum or compact block filters, from `InitTrade` until each trader has spent their payout. It starts its own `bitcoind` and `electrs` through the testenv crate, like the other Rust tests (`cargo test -p rpc --test test_trade_e2e`).
 
 The Java integration tests (`mvn verify`) are:
 

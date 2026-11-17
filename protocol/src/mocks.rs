@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bdk_wallet::bitcoin::taproot::Signature;
 use bdk_wallet::bitcoin::transaction::Version;
@@ -24,6 +24,7 @@ struct MockTradeWallet<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Addres
     signature_map: BTreeMap<OutPoint, Signature>,
     internal_key: Option<XOnlyPublicKey>,
     script_sigs: BTreeMap<XOnlyPublicKey, Vec<Signature>>,
+    locked: BTreeSet<OutPoint>,
 }
 
 impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWalletApi
@@ -161,20 +162,23 @@ impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWallet
         unimplemented!("MockTradeWallet does not support importing private keys")
     }
 
-    fn lock_utxo(&mut self, _utxo: OutPoint) -> wallet::error::Result<()> {
-        unimplemented!("To be determined")
+    // The mock hands out each funding coin once, so the locks are mere bookkeeping:
+    fn lock_utxo(&mut self, utxo: OutPoint) -> wallet::error::Result<()> {
+        self.locked.insert(utxo);
+        Ok(())
     }
 
     fn list_locked_utxos(&self) -> Vec<OutPoint> {
-        unimplemented!("To be determined")
+        self.locked.iter().copied().collect()
     }
 
-    fn unlock_utxo(&mut self, _utxo: OutPoint) -> wallet::error::Result<()> {
-        unimplemented!("To be determined")
+    fn unlock_utxo(&mut self, utxo: OutPoint) -> wallet::error::Result<()> {
+        self.locked.remove(&utxo);
+        Ok(())
     }
 
-    fn is_utxo_locked(&self, _utxo: OutPoint) -> bool {
-        unimplemented!("To be determined")
+    fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
+        self.locked.contains(&utxo)
     }
 }
 
@@ -203,7 +207,14 @@ pub fn mock_buyer_trade_wallet() -> impl ProtocolWalletApi {
          eef114e89becb490a80cfdab946d2d91748ccea501ceb4f08655dcc2868c0463",
     ]);
 
-    MockTradeWallet { funding_coins, new_addresses, signature_map, internal_key, script_sigs }
+    MockTradeWallet {
+        funding_coins,
+        new_addresses,
+        signature_map,
+        internal_key,
+        script_sigs,
+        locked: BTreeSet::new(),
+    }
 }
 
 //noinspection SpellCheckingInspection
@@ -235,7 +246,14 @@ pub fn mock_seller_trade_wallet() -> impl ProtocolWalletApi {
          13d658a3334a4070ce585cb907a67604fc74578e84e714c38c6547377fac133e",
     ]);
 
-    MockTradeWallet { funding_coins, new_addresses, signature_map, internal_key, script_sigs }
+    MockTradeWallet {
+        funding_coins,
+        new_addresses,
+        signature_map,
+        internal_key,
+        script_sigs,
+        locked: BTreeSet::new(),
+    }
 }
 
 fn signature_vec(signatures: &[&'static str]) -> Vec<Signature> {

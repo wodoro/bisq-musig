@@ -12,4 +12,5 @@ mod observable;
 mod protocol;
 pub mod server;
 mod storage;
+pub mod trade_wallet;
 pub mod wallet;

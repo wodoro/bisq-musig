@@ -16,8 +16,9 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 // Leading `::` disambiguates the `wallet` *crate* from this crate's own `wallet` module.
 use ::wallet::bmp_wallet::{BMPWallet, WalletApi as _};
@@ -33,11 +34,11 @@ use chain::{ChainApi, ChainApiError};
 use futures_util::never::Never;
 use futures_util::stream::{BoxStream, StreamExt as _};
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, Duration, MissedTickBehavior};
 use tonic::{Request, Response, Result, Status};
-use tracing::{error, info, instrument, warn};
+use tracing::{debug, error, info, instrument, warn};
 use zeroize::Zeroizing;
 
 use crate::observable::ObservableHashMap;
@@ -53,6 +54,7 @@ use crate::pb::bmp_wallet::{
     SendToAddressResponse, wallet_server,
 };
 use crate::server::handle_request_async;
+use crate::trade_wallet::{TradeWallet, TradeWalletGuard};
 use crate::wallet::{Result as WalletResult, TxConfidence, tx_confidence_entries};
 
 /// How often the wallet is re-synced against the chain data source.
@@ -64,9 +66,6 @@ const WALLET_OPEN_POLL_PERIOD: Duration = Duration::from_millis(500);
 
 /// The smallest allowed configured polling period, ensuring retries never become a busy loop.
 const MIN_POLL_PERIOD: Duration = Duration::from_millis(1);
-
-/// Do not let repeated chain errors make the sync task retry in a tight loop forever.
-const MAX_SYNC_RETRY_PERIOD: Duration = Duration::from_secs(30);
 
 /// Fee rate used when the client doesn't specify one. 2 sat/vB == 500 sat/kwu.
 const DEFAULT_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(500);
@@ -208,6 +207,9 @@ pub struct BMPWalletServiceImpl<S> {
     /// can be read without waiting on the wallet lock, which a sync may hold for a long time.
     open: AtomicBool,
     ready: AtomicBool,
+    /// The wallet's chain tip height as of its last sync (or of opening it), readable without
+    /// the wallet lock.
+    tip_height: AtomicU32,
     poll_period: Duration,
 }
 
@@ -235,6 +237,7 @@ impl<S> BMPWalletServiceImpl<S> {
             tx_operation: AsyncMutex::new(()),
             open: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            tip_height: AtomicU32::new(0),
             poll_period: DEFAULT_POLL_PERIOD,
         }
     }
@@ -284,6 +287,9 @@ impl<S: ChainDataSource + Sync> BMPWalletServiceImpl<S> {
             return Ok(false);
         };
         wallet.sync_all(chain_data_source).await?;
+        // Before the confidence map, so that no observer sees a confirmation above the tip.
+        self.tip_height
+            .store(wallet.latest_checkpoint().height(), Ordering::Release);
 
         // TODO: Skip needless map updates if the wallet hasn't actually changed.
         self.tx_confidence_map
@@ -306,86 +312,50 @@ impl<S: ChainDataSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
     /// The wallet itself is opened by the `OpenOrCreateWallet` RPC, so syncing (and with it the
     /// ready flag) waits until that has happened.
     ///
-    /// Sync failures are logged and retried with bounded exponential backoff, so a transient
-    /// chain error cannot terminate the background task. The ready flag is set only after the
-    /// first successful sync.
+    /// A failed sync is logged and retried, never returned: the chain source failing for a while
+    /// (e.g. a peer dropping out mid-scan) must not freeze the wallet, and with it every trade's
+    /// confirmation stream, until musigd restarts.
+    ///
+    /// # Errors
+    /// Never returns.
     pub async fn connect(&self) -> WalletResult<Never> {
         let Some(chain_data_source) = self.chain_data_source.as_ref() else {
             info!("No chain data source configured; wallet will not sync.");
             // `open_or_create_wallet` flips the ready flag as soon as the wallet is open, since
             // everything that doesn't depend on chain state is available immediately.
-            return std::future::pending().await;
+            return Ok(std::future::pending().await);
         };
 
         info!("Waiting for the wallet to be opened, to perform the initial sync...");
-        let mut retry_period = WALLET_OPEN_POLL_PERIOD;
+        let mut failures = SyncFailures::default();
         loop {
             match self.sync_once(chain_data_source).await {
                 Ok(true) => break,
-                Ok(false) => {
-                    retry_period = WALLET_OPEN_POLL_PERIOD;
-                    time::sleep(WALLET_OPEN_POLL_PERIOD).await;
-                }
-                Err(error) => {
-                    let next_retry_period =
-                        (retry_period + retry_period).min(MAX_SYNC_RETRY_PERIOD);
-                    warn!(
-                        %error,
-                        retry_in = ?next_retry_period,
-                        "Initial wallet sync failed; retrying"
-                    );
-                    time::sleep(next_retry_period).await;
-                    retry_period = next_retry_period;
-                }
+                Ok(false) => {}
+                Err(e) => failures.log(&e),
             }
+            time::sleep(WALLET_OPEN_POLL_PERIOD).await;
         }
+        failures.record_success();
         self.ready.store(true, Ordering::Release);
         let total = self
             .wallet
             .lock()
             .await
             .as_ref()
-            .map_or_default(|wallet| wallet.full_balance().total());
+            .map(|wallet| wallet.full_balance().total())
+            .unwrap_or_default();
         info!(wallet_balance_total = %total, "Finished initial sync.");
 
         let mut interval = time::interval(self.poll_period);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         interval.tick().await;
-
-        let max_retry_period = self.poll_period.max(MAX_SYNC_RETRY_PERIOD);
-        retry_period = self.poll_period;
-        let mut retrying = false;
         loop {
-            let was_retrying = retrying;
-            if was_retrying {
-                time::sleep(retry_period).await;
-                retrying = false;
-            } else {
-                interval.tick().await;
-            }
-
+            interval.tick().await;
+            // The next sync picks up from wherever this one got to.
             match self.sync_once(chain_data_source).await {
-                Ok(true) => {
-                    retry_period = self.poll_period;
-                    if was_retrying {
-                        interval.reset();
-                    }
-                }
-                Ok(false) => {
-                    warn!("Wallet is no longer open; retrying sync");
-                    retry_period = WALLET_OPEN_POLL_PERIOD;
-                    retrying = true;
-                }
-                Err(error) => {
-                    let next_retry_period = (retry_period + retry_period).min(max_retry_period);
-                    warn!(
-                        %error,
-                        retry_in = ?next_retry_period,
-                        "Wallet sync failed; retrying"
-                    );
-                    retry_period = next_retry_period;
-                    retrying = true;
-                }
+                Ok(_) => failures.record_success(),
+                Err(e) => failures.log(&e),
             }
         }
     }
@@ -473,6 +443,8 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             .lock()
             .unwrap()
             .sync(tx_confidence_entries(&wallet));
+        self.tip_height
+            .store(wallet.latest_checkpoint().height(), Ordering::Release);
         *guard = Some(wallet);
         self.open.store(true, Ordering::Release);
 
@@ -636,6 +608,123 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         let mnemonic = wallet.get_seed_phrase(&password)?;
         Ok(mnemonic.words().map(ToOwned::to_owned).collect())
     }
+}
+
+/// The open wallet, if any, as the trade protocol sees it.
+fn trade_wallet_of(
+    wallet: &mut Option<BMPWallet>,
+) -> Option<&mut (dyn ::wallet::protocol_wallet_api::ProtocolWalletApi + Send + 'static)> {
+    wallet.as_mut().map(|wallet| wallet as _)
+}
+
+#[tonic::async_trait]
+impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServiceImpl<S> {
+    async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>> {
+        AsyncMutexGuard::try_map(self.wallet.lock().await, trade_wallet_of)
+            .map_err(|_| WalletNotOpen.into())
+    }
+
+    fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Never known without a chain data source: such a wallet is ready as soon as it is open,
+    /// but never syncs, so its stored checkpoint height says nothing about the chain.
+    fn tip_height(&self) -> Option<u32> {
+        (self.chain_data_source.is_some() && self.is_ready())
+            .then(|| self.tip_height.load(Ordering::Acquire))
+    }
+
+    async fn publish(&self, tx: &Transaction) -> anyhow::Result<Txid> {
+        let broadcaster = self.broadcaster.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("no chain backend configured for broadcasting transactions")
+        })?;
+        let mut guard = self.wallet.lock().await;
+        let wallet = require_open(&mut guard)?;
+
+        // Broadcast before recording, unlike `send_to_address`: the peer supplies half the
+        // signatures, so the node may reject the tx outright, and a rejected tx must not leave
+        // our coins counted as spent. Nothing else can select them meanwhile, as the trade has
+        // them locked.
+        let txid = tx.compute_txid();
+        let broadcast = task::block_in_place(|| broadcaster.transaction_broadcast(tx));
+        let unknown_outcome = match broadcast {
+            Ok(_) => {
+                info!(%txid, "Broadcast trade transaction.");
+                None
+            }
+            Err(e) if is_already_in_utxo_set(&e) => {
+                info!(%txid, "Trade transaction is already in the node's UTXO set.");
+                None
+            }
+            Err(source) if is_rejected_by_node(&source) => {
+                return Err(BroadcastRejected { txid, source }.into());
+            }
+            // It may have reached the node, so record it like an accepted tx.
+            Err(source) => Some(BroadcastFailed { txid, source }),
+        };
+
+        let recorded = wallet.record_unconfirmed_tx(tx);
+        self.tx_confidence_map
+            .lock()
+            .unwrap()
+            .sync(tx_confidence_entries(wallet));
+        // The node has the tx, or may have, so a failure to record it must still name it.
+        recorded.map_err(|source| RecordFailed { txid, source })?;
+        unknown_outcome.map_or(Ok(txid), |e| Err(e.into()))
+    }
+
+    fn tx_confidence_stream(&self, txid: Txid) -> BoxStream<'static, Option<TxConfidence>> {
+        self.get_tx_confidence_stream(txid)
+    }
+}
+
+/// A sync that keeps failing is logged at warn again once this long has passed since the last
+/// warning. Counting failures instead would warn every few seconds before the first sync, which
+/// is retried far more often than the periodic one.
+const SYNC_FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Logs a run of failed syncs: the first, and then one every [`SYNC_FAILURE_WARN_INTERVAL`], at
+/// warn with the time since the last good sync, the others at debug. A chain source that stays
+/// down neither floods the log at every poll nor goes quiet after one line.
+#[derive(Default)]
+struct SyncFailures {
+    count: u32,
+    last_success: Option<Instant>,
+    last_warning: Option<Instant>,
+}
+
+impl SyncFailures {
+    fn log(&mut self, error: &impl std::fmt::Display) {
+        self.count = self.count.saturating_add(1);
+        let now = Instant::now();
+        if is_sync_failure_warn_due(self.last_warning.map(|t| now.duration_since(t))) {
+            self.last_warning = Some(now);
+            let secs_since_last_sync = self.last_success.map(|t| now.duration_since(t).as_secs());
+            warn!(
+                failures = self.count,
+                ?secs_since_last_sync,
+                "Wallet sync failed; retrying: {error:#}"
+            );
+        } else {
+            debug!(failures = self.count, "Wallet sync failed again: {error:#}");
+        }
+    }
+
+    fn record_success(&mut self) {
+        if self.count > 0 {
+            info!(failures = self.count, "Wallet sync recovered.");
+            self.count = 0;
+            self.last_warning = None;
+        }
+        self.last_success = Some(Instant::now());
+    }
+}
+
+/// Whether a failed sync is logged at warn, given how long ago this run of failures was last
+/// warned about (`None` if not yet).
+fn is_sync_failure_warn_due(since_last_warning: Option<Duration>) -> bool {
+    since_last_warning.is_none_or(|elapsed| elapsed >= SYNC_FAILURE_WARN_INTERVAL)
 }
 
 /// Publishes transactions through a Bitcoin Core node.
@@ -919,7 +1008,7 @@ impl wallet_server::Wallet for BmpWalletImpl {
 /// wrong password is the caller's mistake (`PERMISSION_DENIED`), a new password breaking the
 /// password rules is a bad argument whose message tells the user how to fix it
 /// (`INVALID_ARGUMENT`), and everything else is a server fault (`INTERNAL`).
-fn status_from(error: &anyhow::Error) -> Status {
+pub(crate) fn status_from(error: &anyhow::Error) -> Status {
     // The alternate form includes the causes, e.g. "failed to open the existing wallet at …:
     // invalid wallet password", where `to_string()` would stop at the context.
     let message = format!("{error:#}");
@@ -940,17 +1029,18 @@ fn status_from(error: &anyhow::Error) -> Status {
         Status::already_exists(message)
     } else if let Some(failed) = error.downcast_ref::<BroadcastFailed>() {
         warn!(txid = %failed.txid, "{message}");
-        let mut status = Status::internal(message);
-        if let Ok(value) = failed
-            .txid
-            .to_string()
-            .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
-        {
-            status
-                .metadata_mut()
-                .insert("x-broadcast-failed-txid", value);
-        }
-        status
+        with_failed_txid(Status::internal(message), failed.txid)
+    } else if let Some(failed) = error.downcast_ref::<RecordFailed>() {
+        error!(txid = %failed.txid, "{message}");
+        with_failed_txid(Status::internal(message), failed.txid)
+    } else if let Some(rejected) = error.downcast_ref::<BroadcastRejected>() {
+        warn!(txid = %rejected.txid, "{message}");
+        let status = if rejected.is_node_warming_up() {
+            Status::unavailable(message)
+        } else {
+            Status::failed_precondition(message)
+        };
+        with_failed_txid(status, rejected.txid)
     } else if matches!(
         error.downcast_ref::<WalletErrorKind>(),
         Some(WalletErrorKind::TransactionNotFound(_))
@@ -972,6 +1062,19 @@ fn status_from(error: &anyhow::Error) -> Status {
         Status::internal(message)
     }
 }
+
+fn with_failed_txid(mut status: Status, txid: Txid) -> Status {
+    if let Ok(value) = txid
+        .to_string()
+        .parse::<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>()
+    {
+        status
+            .metadata_mut()
+            .insert("x-broadcast-failed-txid", value);
+    }
+    status
+}
+
 /// Whether `error` is a wrong wallet password, whichever layer caught it: the service, checking
 /// a password itself ([`InvalidPassword`]), or the wallet, when a load or re-key was refused
 /// ([`WalletErrorKind::InvalidPassword`], which wraps the same error).
@@ -997,6 +1100,38 @@ pub struct BroadcastFailed {
     pub source: ChainApiError,
 }
 
+/// The node did not take the transaction, so it was not recorded by the wallet and its inputs
+/// stay as they were. A retry can succeed once the cause is gone (a node still starting up, a
+/// fee floor, a parent the node does not know yet), but never for an invalid signature.
+#[derive(Debug, Error)]
+#[error("transaction {txid} was refused by the node and not recorded: {source}")]
+pub struct BroadcastRejected {
+    pub txid: Txid,
+    #[source]
+    pub source: ChainApiError,
+}
+
+impl BroadcastRejected {
+    /// Whether the node refused only because it is still starting up, so the same transaction
+    /// is worth retrying shortly.
+    pub fn is_node_warming_up(&self) -> bool {
+        rpc_error_code(&self.source) == Some(RPC_IN_WARMUP)
+    }
+}
+
+/// The node took a trade transaction, or may have, but the wallet failed to record it. It may
+/// be on the network. Publishing the same transaction again is safe and records it.
+#[derive(Debug, Error)]
+#[error(
+    "transaction {txid} was sent to the node, but the wallet failed to record it (it may be on \
+         the network; publishing it again is safe): {source}"
+)]
+pub struct RecordFailed {
+    pub txid: Txid,
+    #[source]
+    pub source: WalletErrorKind,
+}
+
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum RebroadcastError {
@@ -1015,18 +1150,52 @@ pub enum RebroadcastError {
     AlreadyInUtxoSet(Txid),
 }
 
-/// Bitcoin Core's `RPC_VERIFY_ALREADY_IN_UTXO_SET` (-27).
-fn is_already_in_utxo_set(error: &ChainApiError) -> bool {
+/// Bitcoin Core's `RPC_VERIFY_ALREADY_IN_UTXO_SET`.
+const RPC_VERIFY_ALREADY_IN_UTXO_SET: i32 = -27;
+/// Bitcoin Core's `RPC_IN_WARMUP`: the node is still loading and answers every call with it.
+const RPC_IN_WARMUP: i32 = -28;
+
+/// The JSON-RPC error code the node answered with, if it answered with one.
+fn rpc_error_code(error: &ChainApiError) -> Option<i32> {
     use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
     use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
 
     let ChainApiError::Backend(inner) = error else {
+        return None;
+    };
+    match inner.downcast_ref::<CoreError>() {
+        Some(CoreError::JsonRpc(JsonRpcError::Rpc(rpc))) => Some(rpc.code),
+        _ => None,
+    }
+}
+
+fn is_already_in_utxo_set(error: &ChainApiError) -> bool {
+    rpc_error_code(error) == Some(RPC_VERIFY_ALREADY_IN_UTXO_SET)
+}
+
+/// Whether the node definitely did not take the transaction: it answered with an RPC error, or
+/// refused the call for its credentials before reading it. After any other transport error the
+/// outcome is unknown. That includes a refused connection, as the RPC client resends a request
+/// on a fresh connection when reading the reply fails, so the node may have had the first one.
+fn is_rejected_by_node(error: &ChainApiError) -> bool {
+    use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
+    use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
+    use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::simple_http::Error as HttpError;
+
+    if rpc_error_code(error).is_some() {
+        return true;
+    }
+    let ChainApiError::Backend(inner) = error else {
         return false;
     };
-    matches!(
-        inner.downcast_ref::<CoreError>(),
-        Some(CoreError::JsonRpc(JsonRpcError::Rpc(rpc))) if rpc.code == -27
-    )
+    match inner.downcast_ref::<CoreError>() {
+        Some(CoreError::JsonRpc(JsonRpcError::Transport(transport))) => matches!(
+            transport.downcast_ref::<HttpError>(),
+            // Unauthorized or Forbidden: Bitcoin Core checks these before running the call.
+            Some(HttpError::HttpErrorCode(401 | 403))
+        ),
+        _ => false,
+    }
 }
 
 const ABANDON_WARNING: &str = "The transaction was abandoned in this wallet only. It was not \
@@ -2008,6 +2177,278 @@ mod tests {
                 ))),
                 Outcome::Rpc(code) => Err(rpc_error(code)),
             }
+        }
+    }
+
+    /// A funded wallet whose only coin is locked, as a trade's funding coin is, and a tx
+    /// spending that coin, published through a broadcaster answering with `outcome`.
+    async fn publish_trade_tx_with(
+        outcome: Outcome,
+    ) -> (
+        tempfile::TempDir,
+        BMPWalletServiceImpl<FundingChainDataSource>,
+        UtxoInfo,
+        anyhow::Result<Txid>,
+    ) {
+        let (dir, service, coin, tx) = trade_tx_with([outcome]).await;
+        let result = TradeWallet::publish(&service, &tx).await;
+        (dir, service, coin, result)
+    }
+
+    /// As [`publish_trade_tx_with`], but leaves publishing the tx to the caller, with a
+    /// broadcaster answering with `outcomes` in turn.
+    async fn trade_tx_with(
+        outcomes: impl IntoIterator<Item = Outcome>,
+    ) -> (
+        tempfile::TempDir,
+        BMPWalletServiceImpl<FundingChainDataSource>,
+        UtxoInfo,
+        Transaction,
+    ) {
+        use bdk_wallet::bitcoin::absolute::LockTime;
+        use bdk_wallet::bitcoin::transaction::Version;
+        use bdk_wallet::bitcoin::{OutPoint, TxIn, TxOut};
+
+        let (dir, service) = funded_service().await;
+        let service = service.with_broadcaster(ScriptedBroadcaster::new(outcomes));
+        let coin = service.utxos().await.unwrap().remove(0);
+        let outpoint = OutPoint::new(coin.tx_id, coin.vout);
+        TradeWallet::lock(&service)
+            .await
+            .unwrap()
+            .lock_utxo(outpoint)
+            .unwrap();
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: outpoint,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(90_000),
+                script_pubkey: address_info(REGTEST_ADDRESS).address.script_pubkey(),
+            }],
+        };
+        (dir, service, coin, tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_tx_the_node_rejects_is_not_recorded() {
+        // -26: e.g. a peer's invalid signature.
+        let (_dir, service, coin, result) = publish_trade_tx_with(Outcome::Rpc(-26)).await;
+
+        let err = result.unwrap_err();
+        let rejected = err
+            .downcast_ref::<BroadcastRejected>()
+            .unwrap_or_else(|| panic!("expected BroadcastRejected, got: {err}"));
+        let status = status_from(&err);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status
+                .metadata()
+                .get("x-broadcast-failed-txid")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            rejected.txid.to_string()
+        );
+        assert!(
+            !service
+                .transactions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.tx_id == rejected.txid),
+            "a rejected tx must not be recorded"
+        );
+        let utxos = service.utxos().await.unwrap();
+        assert!(
+            utxos
+                .iter()
+                .any(|u| u.tx_id == coin.tx_id && u.vout == coin.vout && u.is_locked),
+            "the coin must stay unspent and reserved, got: {utxos:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_tx_with_an_unknown_broadcast_outcome_is_recorded() {
+        let (_dir, service, _coin, result) = publish_trade_tx_with(Outcome::Fail).await;
+
+        let err = result.unwrap_err();
+        let failed = err
+            .downcast_ref::<BroadcastFailed>()
+            .unwrap_or_else(|| panic!("expected BroadcastFailed, got: {err}"));
+        assert_eq!(status_from(&err).code(), tonic::Code::Internal);
+        assert!(
+            service
+                .transactions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.tx_id == failed.txid),
+            "it may have reached the network, so it must stay recorded"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_accepted_trade_tx_is_recorded() {
+        for outcome in [Outcome::Accept, Outcome::Rpc(-27)] {
+            let (_dir, service, coin, result) = publish_trade_tx_with(outcome).await;
+
+            let txid = result.unwrap();
+            assert!(
+                service
+                    .transactions()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.tx_id == txid)
+            );
+            assert!(
+                !service
+                    .utxos()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|u| u.tx_id == coin.tx_id && u.vout == coin.vout),
+                "the spent coin must be gone"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sync_failure_that_lasts_is_warned_about_again() {
+        assert!(is_sync_failure_warn_due(None), "the first failure");
+        assert!(!is_sync_failure_warn_due(Some(Duration::from_secs(10))));
+        assert!(!is_sync_failure_warn_due(Some(Duration::from_secs(599))));
+        assert!(is_sync_failure_warn_due(Some(SYNC_FAILURE_WARN_INTERVAL)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_tx_the_wallet_fails_to_record_is_reported_with_its_txid() {
+        // The node takes the tx both times; the second time it is already in its mempool.
+        let (dir, service, _coin, tx) = trade_tx_with([Outcome::Accept, Outcome::Accept]).await;
+        let txid = tx.compute_txid();
+        let storage = DBStorage::File(dir.path().to_path_buf());
+        let salt = storage.load_salt(BMPWallet::DB_NAME).unwrap();
+        let db = storage.open(BMPWallet::DB_NAME).unwrap();
+        let key = derive_key_from_password(&PASSWORD.parse().unwrap(), &salt).unwrap();
+        db.pragma_update(None, "key", key.as_str()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_record BEFORE INSERT ON bdk_txs \
+             BEGIN SELECT RAISE(ABORT, 'tx write failed'); END",
+        )
+        .unwrap();
+
+        let err = TradeWallet::publish(&service, &tx).await.unwrap_err();
+        let failed = err
+            .downcast_ref::<RecordFailed>()
+            .unwrap_or_else(|| panic!("expected RecordFailed, got: {err}"));
+        assert_eq!(failed.txid, txid);
+        let status = status_from(&err);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(
+            status
+                .metadata()
+                .get("x-broadcast-failed-txid")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            txid.to_string()
+        );
+
+        // Publishing again once the database works records the tx for good.
+        db.execute_batch("DROP TRIGGER fail_record").unwrap();
+        drop(db);
+        assert_eq!(TradeWallet::publish(&service, &tx).await.unwrap(), txid);
+        drop(service);
+        let reloaded =
+            BMPWalletServiceImpl::<NoopChainDataSource>::new(dir.path(), Network::Regtest);
+        reloaded.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert!(
+            reloaded
+                .transactions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.tx_id == txid)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_tx_refused_by_a_node_still_starting_up_is_retryable() {
+        let (_dir, service, _coin, result) = publish_trade_tx_with(Outcome::Rpc(-28)).await;
+
+        let err = result.unwrap_err();
+        let rejected = err
+            .downcast_ref::<BroadcastRejected>()
+            .unwrap_or_else(|| panic!("expected BroadcastRejected, got: {err}"));
+        let status = status_from(&err);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(status.metadata().get("x-broadcast-failed-txid").is_some());
+        assert!(
+            !service
+                .transactions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.tx_id == rejected.txid),
+            "the node did not take it, so it must not be recorded"
+        );
+    }
+
+    #[test]
+    fn broadcast_errors_are_classified_by_what_the_node_answered() {
+        use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
+        use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
+        use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::simple_http::Error as HttpError;
+
+        let transport = |error: HttpError| {
+            ChainApiError::backend(CoreError::JsonRpc(JsonRpcError::Transport(Box::new(error))))
+        };
+        let refused = |error: ChainApiError| BroadcastRejected {
+            txid: Txid::all_zeros(),
+            source: error,
+        };
+        // (error, rejected by the node, already in its UTXO set, worth retrying shortly)
+        let cases = [
+            // Invalid or non-standard, e.g. a bad peer signature, or a fee below the floor.
+            (rpc_error(-26), true, false, false),
+            // Inputs missing or spent.
+            (rpc_error(-25), true, false, false),
+            // `publish` checks this one first: the tx is already confirmed.
+            (rpc_error(-27), true, true, false),
+            (rpc_error(-28), true, false, true),
+            (transport(HttpError::HttpErrorCode(401)), true, false, false),
+            (transport(HttpError::HttpErrorCode(403)), true, false, false),
+            // The node may have run the call: the client may have resent it before failing.
+            (
+                transport(HttpError::HttpErrorCode(500)),
+                false,
+                false,
+                false,
+            ),
+            (
+                transport(HttpError::SocketError(
+                    std::io::ErrorKind::ConnectionRefused.into(),
+                )),
+                false,
+                false,
+                false,
+            ),
+            (
+                ChainApiError::backend(std::io::Error::other("connection reset")),
+                false,
+                false,
+                false,
+            ),
+        ];
+        for (error, rejected, in_utxo_set, warming_up) in cases {
+            let what = error.to_string();
+            assert_eq!(is_rejected_by_node(&error), rejected, "{what}");
+            assert_eq!(is_already_in_utxo_set(&error), in_utxo_set, "{what}");
+            assert_eq!(refused(error).is_node_warming_up(), warming_up, "{what}");
         }
     }
 

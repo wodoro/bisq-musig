@@ -40,6 +40,21 @@ pub(crate) mod redact {
     pub fn string_vec<S: Serializer>(value: &[String], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(value.iter().map(|_| PLACEHOLDER))
     }
+
+    /// For private key shares, which are as sensitive as a password.
+    #[expect(
+        clippy::ref_option,
+        reason = "serde's `serialize_with` passes the field by reference"
+    )]
+    pub fn opt_bytes<S: Serializer>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(_) => serializer.serialize_some(PLACEHOLDER),
+            None => serializer.serialize_none(),
+        }
+    }
 }
 
 pub(crate) mod hex {
@@ -329,7 +344,36 @@ impl From<ProtocolErrorKind> for Status {
 
 #[cfg(test)]
 mod tests {
+    use bdk_wallet::serde_json;
+
+    use crate::pb::musigrpc::{CloseTradeRequest, CloseTradeResponse, SwapTxSignatureResponse};
     use crate::pb::walletrpc::{ConfEvent, ConfidenceType};
+
+    #[test]
+    fn private_key_shares_are_redacted_in_the_request_log() {
+        // Base64 of these bytes would be "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".
+        let share = || Some((0..32).collect::<Vec<u8>>());
+        let logged = [
+            serde_json::to_string(&CloseTradeRequest {
+                my_output_peers_prv_key_share: share(),
+                ..Default::default()
+            }),
+            serde_json::to_string(&CloseTradeResponse {
+                peer_output_prv_key_share: share(),
+                ..Default::default()
+            }),
+            serde_json::to_string(&SwapTxSignatureResponse {
+                peer_output_prv_key_share: share(),
+            }),
+        ];
+        for json in logged {
+            let json = json.unwrap();
+            assert!(json.contains("<redacted>"), "{json}");
+            assert!(!json.contains("AAECAwQF"), "a key share leaked: {json}");
+        }
+        let absent = serde_json::to_string(&CloseTradeRequest::default()).unwrap();
+        assert!(!absent.contains("<redacted>"), "{absent}");
+    }
 
     #[test]
     fn conf_event_default() {

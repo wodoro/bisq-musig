@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Auth, Client as BitcoinCoreClient};
 use bdk_wallet::bitcoin::Network;
-use bmp_tracing::tracing::{info, warn};
+use bmp_tracing::tracing::{error, info, warn};
 use chain::CBFScanner;
 use clap::Parser;
 use rpc::bmp_wallet_service::{
     BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, BmpWalletServer,
 };
-use rpc::server::{MusigImpl, MusigServer, WalletImpl, WalletServer};
+use rpc::server::{MusigImpl, MusigServer, WalletImpl, WalletServer, trades_allowed_on};
 use rpc::wallet::WalletServiceImpl;
 use tonic::transport::Server;
 
@@ -76,7 +76,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let addr = format!("127.0.0.1:{}", cli.port).parse()?;
-    let musig = MusigImpl::default();
     let wallet = WalletImpl {
         wallet_service: Arc::new(WalletServiceImpl::new()),
     };
@@ -85,13 +84,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .clone()
         .spawn_connection(Arc::clone(&rpc_client));
 
-    let mut server = Server::builder()
-        .add_service(MusigServer::new(musig))
-        .add_service(WalletServer::new(wallet));
-
     // The bisq2-facing wallet service is optional: without --wallet-dir there is no BMPWallet to
-    // serve, and musigd behaves exactly as before.
-    let bmp_wallet = if let Some(dir) = &cli.wallet_dir {
+    // serve, and so no wallet to fund trades from either.
+    let (bmp_wallet, wallet_sync) = if let Some(dir) = &cli.wallet_dir {
         let mut service = BMPWalletServiceImpl::new(dir.clone(), cli.wallet_network)
             .with_broadcaster(Arc::new(BitcoinCoreChainApi::new(Arc::clone(&rpc_client))));
 
@@ -111,11 +106,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
 
         let service = Arc::new(service);
-        Arc::clone(&service).spawn_connection();
-        Some(service)
+        let wallet_sync = Arc::clone(&service).spawn_connection();
+        (Some(service), Some(wallet_sync))
     } else {
-        None
+        (None, None)
     };
+
+    // Trades are funded from, signed by and paid out to the same BMPWallet the user sees.
+    let musig = if let Some(service) = &bmp_wallet {
+        if !trades_allowed_on(cli.wallet_network) {
+            warn!(
+                network = %cli.wallet_network,
+                "MuSig trades are disabled on this network until open trades survive a restart."
+            );
+        }
+        // SR-23: loopback only, but no authentication yet.
+        warn!("Any local process that can reach the gRPC port can trade with the wallet's funds.");
+        MusigImpl::with_trade_wallet(Arc::clone(service) as _)
+    } else {
+        warn!("No --wallet-dir given: the MuSig trade service will refuse every trade.");
+        MusigImpl::default()
+    };
+
+    let mut server = Server::builder()
+        .add_service(MusigServer::new(musig))
+        .add_service(WalletServer::new(wallet));
 
     if let Some(service) = bmp_wallet {
         server = server.add_service(BmpWalletServer::new(BmpWalletImpl {
@@ -124,7 +139,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     info!(port = cli.port, "Starting gRPC server.");
-    server.serve(addr).await?;
+    let serve = server.serve(addr);
+    if let Some(wallet_sync) = wallet_sync {
+        // Trades and their confirmation streams rely on the wallet seeing the chain, so the
+        // daemon stops rather than serve on with a wallet that has silently stopped syncing.
+        tokio::select! {
+            result = serve => result?,
+            ended = wallet_sync => {
+                let reason = match ended {
+                    Ok(Ok(never)) => match never {},
+                    Ok(Err(e)) => e.to_string(),
+                    Err(e) => e.to_string(),
+                };
+                error!("The BMP wallet sync task ended ({reason}); stopping.");
+                return Err(format!("the BMP wallet sync task ended: {reason}").into());
+            }
+        }
+    } else {
+        serve.await?;
+    }
 
     Ok(())
 }

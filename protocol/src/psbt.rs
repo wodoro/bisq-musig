@@ -9,6 +9,7 @@ use bdk_wallet::bitcoin::{
 };
 use rand::{RngCore, SeedableRng as _};
 use rand_chacha::ChaCha20Rng;
+use tracing::warn;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::receiver::Receiver;
@@ -35,6 +36,9 @@ pub fn create_half_deposit_psbt(
     recipients.extend(trade_fee_receivers.iter()
         .map(|r| (r.address.script_pubkey(), r.amount)));
 
+    // TODO(RW-09): The BMP wallet selects with `AlwaysSpendImportedFirst`, so every unlocked
+    //  imported coin (such as an earlier trade's payout) becomes a required input, and
+    //  unconfirmed coins are not excluded. Trade funding needs its own policy.
     let mut psbt = wallet.create_psbt(recipients, fee_rate)?;
 
     // Calculate tx fee overpay unconditionally, as this performs additional checks on the PSBT:
@@ -101,6 +105,35 @@ fn half_deposit_placeholder_spk<R: RngCore + ?Sized>(rng: &mut R) -> ScriptBuf {
         .push_opcode(OP_RETURN)
         .push_slice(data)
         .into_script()
+}
+
+/// Locks every coin `psbt` spends in `wallet`, so that no other trade or wallet payment selects
+/// them while the trade that owns `psbt` is open. Either all coins end up locked or, on error,
+/// none of those this call locked stay locked. Call it under the same wallet borrow as the coin
+/// selection that produced `psbt`, so nothing can select the coins in between.
+///
+/// TODO(RP-04): Nothing releases the locks of a trade that never spends its coins: one that is
+///  aborted, abandoned or lost on a restart, or closed cooperatively before its deposit was
+///  published. No RPC unlocks a coin either, so such coins stay locked in the wallet database.
+pub fn reserve_inputs(wallet: &mut (impl ProtocolWalletApi + ?Sized), psbt: &Psbt) -> Result<()> {
+    let mut locked = Vec::new();
+    for outpoint in prevout_set(psbt) {
+        // Locking a locked coin succeeds, and a rollback must not release another holder's lock.
+        if wallet.is_utxo_locked(outpoint) {
+            continue;
+        }
+        if let Err(e) = wallet.lock_utxo(outpoint) {
+            for outpoint in locked {
+                // Best effort: the error being returned matters more than a failed unlock.
+                if let Err(unlock_error) = wallet.unlock_utxo(outpoint) {
+                    warn!(%outpoint, "Coin stays locked after a failed reservation: {unlock_error}");
+                }
+            }
+            return Err(TransactionErrorKind::Wallet(e));
+        }
+        locked.push(outpoint);
+    }
+    Ok(())
 }
 
 pub fn prevout_set(psbt: &Psbt) -> BTreeSet<OutPoint> {
@@ -328,6 +361,145 @@ mod tests {
         let ideal_weight = actual_weight - Weight::from_wu(1);
         assert!(fee_rate * actual_weight > fee_amount);
         assert_eq!(fee_rate * ideal_weight, fee_amount);
+        Ok(())
+    }
+
+    /// A wallet that must spend both of its coins to fund a 60k sat deposit.
+    fn two_coin_wallet() -> bdk_wallet::Wallet {
+        let descriptor = test_utils::get_test_tr_single_sig_xprv();
+        let mut wallet = test_utils::get_funded_wallet_single(descriptor).0;
+        test_utils::receive_output_in_latest_block(&mut wallet, Amount::from_sat(30_000));
+        wallet
+    }
+
+    fn two_coin_half_psbt(wallet: &mut (impl ProtocolWalletApi + ?Sized)) -> Result<Psbt> {
+        let psbt = create_half_deposit_psbt(
+            wallet,
+            Amount::from_sat(60_000),
+            FeeRate::from_sat_per_vb_u32(2),
+            &[],
+            &mut rand::rng(),
+        )?;
+        assert_eq!(2, psbt.unsigned_tx.input.len());
+        Ok(psbt)
+    }
+
+    #[test]
+    fn reserved_half_deposit_psbt_inputs_are_locked_and_not_reselected() -> Result<()> {
+        let mut wallet = two_coin_wallet();
+        let psbt = two_coin_half_psbt(&mut wallet)?;
+
+        reserve_inputs(&mut wallet, &psbt)?;
+
+        let locked: BTreeSet<OutPoint> = wallet.list_locked_utxos().into_iter().collect();
+        assert_eq!(prevout_set(&psbt), locked);
+        assert!(
+            create_half_deposit_psbt(
+                &mut wallet,
+                Amount::from_sat(1_000),
+                FeeRate::from_sat_per_vb_u32(2),
+                &[],
+                &mut rand::rng()
+            )
+            .is_err(),
+            "reserved coins must not be selected again"
+        );
+        Ok(())
+    }
+
+    /// Delegates to a BDK wallet, but fails to lock `fails_on`.
+    struct FailingLock {
+        wallet: bdk_wallet::Wallet,
+        fails_on: OutPoint,
+    }
+
+    impl FailingLock {
+        /// A two-coin wallet that fails to lock the second coin of `psbt` (in the order
+        /// [`reserve_inputs`] locks them), returned with `psbt`.
+        fn for_second_coin() -> Result<(Self, Psbt)> {
+            let mut wallet = two_coin_wallet();
+            let psbt = two_coin_half_psbt(&mut wallet)?;
+            let fails_on = *prevout_set(&psbt).last().expect("two coins");
+            Ok((Self { wallet, fails_on }, psbt))
+        }
+    }
+
+    impl ProtocolWalletApi for FailingLock {
+        fn network(&self) -> Network {
+            self.wallet.network()
+        }
+        fn new_address(&mut self) -> wallet::error::Result<Address> {
+            self.wallet.new_address()
+        }
+        fn new_internal_key(
+            &mut self,
+        ) -> wallet::error::Result<bdk_wallet::bitcoin::XOnlyPublicKey> {
+            self.wallet.new_internal_key()
+        }
+        fn create_psbt(
+            &mut self,
+            recipients: Vec<(ScriptBuf, Amount)>,
+            fee_rate: FeeRate,
+        ) -> wallet::error::Result<Psbt> {
+            self.wallet.create_psbt(recipients, fee_rate)
+        }
+        fn sign_selected_inputs(
+            &mut self,
+            psbt: &mut Psbt,
+            is_selected: &dyn Fn(&OutPoint) -> bool,
+        ) -> wallet::error::Result<()> {
+            self.wallet.sign_selected_inputs(psbt, is_selected)
+        }
+        fn import_private_key(
+            &mut self,
+            pk: musig2::secp::Scalar,
+            tap_tree: Option<
+                bdk_wallet::miniscript::descriptor::TapTree<bdk_wallet::bitcoin::XOnlyPublicKey>,
+            >,
+        ) -> wallet::error::Result<()> {
+            self.wallet.import_private_key(pk, tap_tree)
+        }
+        fn lock_utxo(&mut self, utxo: OutPoint) -> wallet::error::Result<()> {
+            if utxo == self.fails_on {
+                return Err(wallet::error::WalletErrorKind::InvalidUTXO);
+            }
+            self.wallet.lock_utxo(utxo)
+        }
+        fn list_locked_utxos(&self) -> Vec<OutPoint> {
+            self.wallet.list_locked_utxos()
+        }
+        fn unlock_utxo(&mut self, utxo: OutPoint) -> wallet::error::Result<()> {
+            self.wallet.unlock_utxo(utxo)
+        }
+        fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
+            self.wallet.is_utxo_locked(utxo)
+        }
+    }
+
+    #[test]
+    fn failed_reservation_leaves_no_coin_locked() -> Result<()> {
+        let (mut wallet, psbt) = FailingLock::for_second_coin()?;
+
+        assert!(reserve_inputs(&mut wallet, &psbt).is_err());
+        assert!(
+            wallet.list_locked_utxos().is_empty(),
+            "a failed reservation must be rolled back"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reservation_keeps_a_lock_it_did_not_take() -> Result<()> {
+        let (mut wallet, psbt) = FailingLock::for_second_coin()?;
+        let held_elsewhere = *prevout_set(&psbt).first().expect("two coins");
+        wallet.lock_utxo(held_elsewhere)?;
+
+        assert!(reserve_inputs(&mut wallet, &psbt).is_err());
+        assert_eq!(
+            wallet.list_locked_utxos(),
+            [held_elsewhere],
+            "the rollback must not release a coin another holder locked"
+        );
         Ok(())
     }
 
