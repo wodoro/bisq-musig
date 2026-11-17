@@ -966,7 +966,11 @@ impl BMPWallet {
             ChainPosition::Confirmed { anchor, .. } => {
                 (Some(anchor.block_id.height), Some(anchor.confirmation_time))
             }
-            ChainPosition::Unconfirmed { .. } => (None, None),
+            // When the wallet first saw it, not 0 (shown as 1970, RW-17).
+            ChainPosition::Unconfirmed {
+                first_seen,
+                last_seen,
+            } => (None, first_seen.or(*last_seen)),
         };
 
         TxInfo {

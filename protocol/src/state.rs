@@ -308,8 +308,9 @@ mod tests {
 
     /// The cases of INV-0001-21 (b) and (d) that the state machine does not allow yet. Each is a
     /// missing transition for ADR-0004 to add; remove its entry when it does.
-    // TODO(INV-0001-21): open, owned by ADR-0004. The chain watcher (WP-06) must not answer a
-    //  peer's Warning Tx while this list is not empty; `trades_allowed_on` lists it.
+    // TODO(INV-0001-21): open, owned by ADR-0004. The chain watcher must not answer a peer's
+    //  Warning Tx while this list is not empty (`chain_watch::ANSWERS_PEER_WARNINGS`, pinned by
+    //  the test below); `trades_allowed_on` lists it.
     const KNOWN_GAPS: [&str; 5] = [
         "buyer from BuyersWarning to TradeClosed(BuyersRedirect)",
         "buyer from TradeClosed(Forced) to TradeClosed(BuyersPenaltyTx)",
@@ -377,6 +378,15 @@ mod tests {
         assert_eq!(
             gaps, KNOWN_GAPS,
             "INV-0001-21 (b)(d): a gap closed or opened; update KNOWN_GAPS and ADR-0004"
+        );
+    }
+
+    #[test]
+    fn peer_warnings_are_answered_only_once_no_gap_is_known() {
+        assert_eq!(
+            crate::chain_watch::ANSWERS_PEER_WARNINGS,
+            KNOWN_GAPS.is_empty(),
+            "INV-0001-21: the daemon must not answer a peer's Warning Tx while a gap is known"
         );
     }
 

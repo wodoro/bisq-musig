@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail, ensure};
 use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
 use bdk_wallet::bitcoin::address::NetworkUnchecked;
+use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, OutPoint, Psbt, Script, Transaction, Txid, Weight, Witness,
     consensus,
@@ -25,6 +26,8 @@ use protocol::receiver::Receiver;
 use rpc::bmp_wallet_service::{
     BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, BmpWalletServer,
 };
+use rpc::chain_backend::CoreRpcChain;
+use rpc::chain_engine::{ChainEngine, MemoryOutbox};
 use rpc::pb::bmp_wallet::wallet_client::WalletClient;
 use rpc::pb::bmp_wallet::{
     GetBalanceRequest, GetBalanceResponse, GetUnusedAddressRequest, ListTransactionsRequest,
@@ -32,10 +35,12 @@ use rpc::pb::bmp_wallet::{
 };
 use rpc::pb::musigrpc::musig_client::MusigClient;
 use rpc::pb::musigrpc::{
-    CloseTradeRequest, DepositPsbt, DepositTxSignatureRequest, NonceSharesMessage,
-    NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest, PubKeySharesRequest,
-    PubKeySharesResponse, PublishDepositTxRequest, ReceiverAddressAndAmount, Role,
-    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, TxConfirmationStatus,
+    CloseTradeRequest, CustomCloseTradeRequest, CustomPayoutPsbt, CustomPayoutPsbtRequest,
+    DepositPsbt, DepositTxSignatureRequest, NonceSharesMessage, NonceSharesRequest,
+    PartialSignaturesMessage, PartialSignaturesRequest, PubKeySharesRequest, PubKeySharesResponse,
+    PublishDepositTxRequest, ReceiverAddressAndAmount, Role, SubscribeTradeChainStatusRequest,
+    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, TradeChainStatus,
+    TradeOutputSpend, TxConfirmationStatus,
 };
 use rpc::server::{MusigImpl, MusigServer};
 use testenv::TestEnv;
@@ -77,6 +82,50 @@ fn wait_timeout() -> Duration {
     })
 }
 
+/// A chain engine on the regtest node's RPC (ADR-0005 D3 (d)), scanning from the current tip.
+fn chain_engine(env: &TestEnv) -> anyhow::Result<Arc<ChainEngine>> {
+    let core = Arc::new(CoreRpcChain::new(Arc::new(env.bitcoin_core_rpc_client()?)));
+    let base_height = u32::try_from(env.block_count()?)?;
+    Ok(Arc::new(ChainEngine::new(
+        Arc::clone(&core) as _,
+        core,
+        Arc::new(MemoryOutbox::default()),
+        base_height,
+    )))
+}
+
+/// Waits for a chain status that passes `check`.
+async fn next_chain_status_with(
+    stream: &mut Streaming<TradeChainStatus>,
+    what: &str,
+    check: impl Fn(&TradeChainStatus) -> bool,
+) -> anyhow::Result<TradeChainStatus> {
+    let next = async {
+        while let Some(status) = stream.message().await? {
+            if check(&status) {
+                return Ok(status);
+            }
+        }
+        bail!("the chain status stream ended before {what}")
+    };
+    tokio::time::timeout(wait_timeout(), next)
+        .await
+        .with_context(|| format!("timed out waiting for {what}"))?
+}
+
+/// How the trade ends, and whether the daemons run the chain engine for it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Ending {
+    /// Messages E, F and G; no chain engine, as in WP-01.
+    Cooperative,
+    /// The seller force-closes and its daemon broadcasts the Swap Tx; the buyer's chain engine
+    /// sees it, extracts the seller's key share and closes the buyer's trade.
+    SwapOnChain,
+    /// Both traders sign a Custom Payout Tx instead, which the seller's daemon broadcasts when it
+    /// closes; the buyer's chain engine classifies it.
+    CustomPayout,
+}
+
 /// Where the daemons' wallets sync from.
 #[derive(Clone, Copy)]
 enum ChainSource {
@@ -98,15 +147,28 @@ impl Daemon {
     where
         S: ChainDataSource + Send + Sync + 'static,
     {
+        Self::start_with(wallet_service, None).await
+    }
+
+    /// As [`Self::start`], with the daemon's chain engine if `engine` is given.
+    async fn start_with<S>(
+        wallet_service: Arc<BMPWalletServiceImpl<S>>,
+        engine: Option<Arc<ChainEngine>>,
+    ) -> anyhow::Result<Self>
+    where
+        S: ChainDataSource + Send + Sync + 'static,
+    {
         let sync = Arc::clone(&wallet_service).spawn_connection();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
+        let mut musig = MusigImpl::with_trade_wallet(Arc::clone(&wallet_service) as _);
+        if let Some(engine) = engine {
+            // The driver runs until the test's runtime ends.
+            musig = musig.with_chain_engine(engine, WALLET_POLL_PERIOD).0;
+        }
         let server = tokio::spawn(
             tonic::transport::Server::builder()
-                .add_service(MusigServer::new(MusigImpl::with_trade_wallet(Arc::clone(
-                    &wallet_service,
-                )
-                    as _)))
+                .add_service(MusigServer::new(musig))
                 .add_service(BmpWalletServer::new(BmpWalletImpl { wallet_service }))
                 .serve_with_incoming(TcpIncoming::from(listener)),
         );
@@ -123,18 +185,27 @@ impl Daemon {
         env: &TestEnv,
         source: ChainSource,
         wallet_dir: &Path,
+        with_engine: bool,
     ) -> anyhow::Result<Self> {
+        let engine = with_engine.then(|| chain_engine(env)).transpose()?;
         match source {
-            ChainSource::Electrum => Self::start_on(env, env.new_testchain()?, wallet_dir).await,
+            ChainSource::Electrum => {
+                Self::start_on(env, env.new_testchain()?, wallet_dir, engine).await
+            }
             ChainSource::Cbf => {
                 let peer = env.p2p_socket_addr().context("bitcoind has no P2P port")?;
                 let cbf = CBFScanner::from_hostnames(&[peer.to_string()]);
-                Self::start_on(env, cbf, wallet_dir).await
+                Self::start_on(env, cbf, wallet_dir, engine).await
             }
         }
     }
 
-    async fn start_on<S>(env: &TestEnv, chain: S, wallet_dir: &Path) -> anyhow::Result<Self>
+    async fn start_on<S>(
+        env: &TestEnv,
+        chain: S,
+        wallet_dir: &Path,
+        engine: Option<Arc<ChainEngine>>,
+    ) -> anyhow::Result<Self>
     where
         S: ChainDataSource + Send + Sync + 'static,
     {
@@ -143,7 +214,7 @@ impl Daemon {
             .with_chain_data_source(chain)
             .with_broadcaster(Arc::new(broadcaster))
             .with_poll_period(WALLET_POLL_PERIOD);
-        Self::start(Arc::new(service)).await
+        Self::start_with(Arc::new(service), engine).await
     }
 
     async fn open_wallet(&mut self) -> anyhow::Result<()> {
@@ -472,25 +543,43 @@ async fn claim_payout(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cooperative_trade_over_grpc_with_real_wallets() -> anyhow::Result<()> {
-    cooperative_trade(ChainSource::Electrum).await
+    trade(ChainSource::Electrum, Ending::Cooperative).await
+}
+
+/// The chain engine on regtest: the deposit's chain status stream, a reorg of the confirmed
+/// deposit, the seller's forced close broadcasting the Swap Tx, and the buyer's daemon closing
+/// the trade from the Swap Tx it sees on chain (adaptor extraction, payout key imported).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_tx_on_chain_closes_the_buyers_trade_through_the_chain_engine() -> anyhow::Result<()>
+{
+    trade(ChainSource::Cbf, Ending::SwapOnChain).await
 }
 
 /// As above, on the production chain source. In particular, the payout keys are imported long
 /// after the deposit confirmed, so this checks that the wallet still finds the payouts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cooperative_trade_over_grpc_with_real_wallets_on_cbf() -> anyhow::Result<()> {
-    cooperative_trade(ChainSource::Cbf).await
+    trade(ChainSource::Cbf, Ending::Cooperative).await
+}
+
+/// The Custom Payout Tx broadcast by `CustomCloseTrade`, a retried close on the closed trade, and
+/// the buyer's chain engine classifying the tx on both payouts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custom_payout_is_broadcast_on_close_and_recognised_by_the_chain_engine()
+-> anyhow::Result<()> {
+    trade(ChainSource::Electrum, Ending::CustomPayout).await
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "one end-to-end scenario, best read top to bottom"
 )]
-async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
+async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
     let mut env = TestEnv::new()?;
     let (seller_dir, buyer_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    let mut seller = Daemon::start_on_chain(&env, source, seller_dir.path()).await?;
-    let mut buyer = Daemon::start_on_chain(&env, source, buyer_dir.path()).await?;
+    let with_engine = ending != Ending::Cooperative;
+    let mut seller = Daemon::start_on_chain(&env, source, seller_dir.path(), with_engine).await?;
+    let mut buyer = Daemon::start_on_chain(&env, source, buyer_dir.path(), with_engine).await?;
 
     // --- Fund both wallets ---
     seller.open_wallet().await?;
@@ -618,7 +707,7 @@ async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
             })
             .await;
         let err = spend.expect_err("a wallet payment must not spend reserved coins");
-        // The wallet's own error text: its status code is INTERNAL (RW-17), which says nothing.
+        assert_eq!(err.code(), Code::FailedPrecondition, "{role}: {err}");
         assert!(
             err.message().contains("Insufficient funds"),
             "{role}: only the reservation may stop the payment, got: {err}"
@@ -885,6 +974,9 @@ async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
         assert_eq!(confirmed.current_block_height, tip);
     }
     drop((buyer_stream, seller_stream));
+    if with_engine {
+        deposit_status_follows_a_reorg(&mut env, &mut seller, deposit_txid).await?;
+    }
 
     // A retried publish, e.g. after a lost response, succeeds: the node reports the deposit as
     // already in its UTXO set.
@@ -977,6 +1069,10 @@ async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
     )
     .await?;
 
+    if ending == Ending::CustomPayout {
+        return custom_payout(&mut env, &mut seller, &mut buyer).await;
+    }
+
     // --- Cooperative close: messages E, F and G ---
     let buyer_release = buyer
         .musig
@@ -1014,6 +1110,17 @@ async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
         swap_tx: None,
         penalty_tx_fee_rate: None,
     };
+    if ending == Ending::SwapOnChain {
+        let buyer_payout = OutPoint::new(deposit_txid, buyer_payout_vout);
+        return swap_on_chain(
+            &mut env,
+            &mut seller,
+            &mut buyer,
+            close_request(None),
+            buyer_payout,
+        )
+        .await;
+    }
     // A key share that does not match the peer's public one is refused, and the trade stays
     // open for the real one.
     let err = buyer
@@ -1216,5 +1323,262 @@ async fn trades_are_refused_on_mainnet_even_with_an_open_wallet() -> anyhow::Res
         "must not be mistaken for a closed wallet, got: {err}"
     );
     daemon.stop();
+    Ok(())
+}
+
+/// The deposit's chain status (ADR-0005 D5) counts the confirmations of the scanned chain, drops
+/// to 0 when the deposit's block is invalidated, and comes back when it is reconsidered.
+async fn deposit_status_follows_a_reorg(
+    env: &mut TestEnv,
+    daemon: &mut Daemon,
+    deposit_txid: Txid,
+) -> anyhow::Result<()> {
+    let request = SubscribeTradeChainStatusRequest {
+        trade_id: TRADE_ID.to_owned(),
+    };
+    let mut stream = daemon
+        .musig
+        .subscribe_trade_chain_status(request)
+        .await?
+        .into_inner();
+    let status = next_chain_status_with(&mut stream, "3 confirmations", |s| {
+        s.deposit_confirmations == 3
+    })
+    .await?;
+    assert_eq!(status.deposit_tx_id, deposit_txid.to_byte_array());
+    assert_eq!(u64::from(status.tip_height), env.block_count()?);
+    assert!(status.alerts.is_empty(), "{:?}", status.alerts);
+
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let block = rpc
+        .get_raw_transaction_info(&deposit_txid, None)?
+        .blockhash
+        .context("the deposit is confirmed")?;
+    rpc.invalidate_block(&block)?;
+    next_chain_status_with(&mut stream, "the deposit unconfirmed by the reorg", |s| {
+        s.deposit_confirmations == 0
+    })
+    .await?;
+    rpc.reconsider_block(&block)?;
+    next_chain_status_with(&mut stream, "the deposit confirmed again", |s| {
+        s.deposit_confirmations == 3
+    })
+    .await?;
+    Ok(())
+}
+
+/// Both traders sign a Custom Payout Tx and close on it; the seller's daemon broadcasts it, and
+/// the buyer's chain engine classifies it.
+async fn custom_payout(
+    env: &mut TestEnv,
+    seller: &mut Daemon,
+    buyer: &mut Daemon,
+) -> anyhow::Result<()> {
+    let mut buyer_status = buyer
+        .musig
+        .subscribe_trade_chain_status(SubscribeTradeChainStatusRequest {
+            trade_id: TRADE_ID.to_owned(),
+        })
+        .await?
+        .into_inner();
+    let request = CustomPayoutPsbtRequest {
+        trade_id: TRADE_ID.to_owned(),
+        sellers_payout_amount_excluding_fee: (SELLERS_SECURITY_DEPOSIT + TRADE_AMOUNT).to_sat(),
+        fee_rate: PREPARED_TX_FEE_RATE.to_sat_per_kwu(),
+    };
+    let sellers = seller
+        .musig
+        .sign_custom_payout_tx(request.clone())
+        .await?
+        .into_inner();
+    let buyers = buyer
+        .musig
+        .sign_custom_payout_tx(request)
+        .await?
+        .into_inner();
+    assert_eq!(
+        sellers.tx_id, buyers.tx_id,
+        "both traders built the same tx"
+    );
+    let close = |peers: &CustomPayoutPsbt| CustomCloseTradeRequest {
+        trade_id: TRADE_ID.to_owned(),
+        peers_custom_payout_psbt: peers.psbt.clone(),
+    };
+    let closed = seller
+        .musig
+        .custom_close_trade(close(&buyers))
+        .await?
+        .into_inner();
+    // A retried close (say, after a lost response or a failed broadcast) on the closed trade
+    // answers the same tx and broadcasts it again.
+    let retried = seller
+        .musig
+        .custom_close_trade(close(&buyers))
+        .await?
+        .into_inner();
+    assert_eq!(retried, closed);
+    let custom_payout_tx: Transaction = consensus::deserialize(&closed.custom_payout_tx)?;
+    let txid = custom_payout_tx.compute_txid();
+    assert_eq!(txid.to_string(), sellers.tx_id);
+    env.bitcoin_core_rpc_client()?
+        .get_mempool_entry(&txid)
+        .context("the seller's daemon broadcasts the Custom Payout Tx")?;
+    // The buyer closes as well; that the tx is in the mempool already is no error.
+    let buyer_closed = buyer
+        .musig
+        .custom_close_trade(close(&sellers))
+        .await?
+        .into_inner();
+    assert_eq!(buyer_closed, closed);
+    env.mine_block()?;
+
+    let is_custom_payout = |spend: &&TradeOutputSpend| spend.spend_class == "CustomPayout";
+    let status = next_chain_status_with(&mut buyer_status, "the Custom Payout Tx", |s| {
+        s.spends.iter().filter(is_custom_payout).count() == 2
+    })
+    .await?;
+    let watched: BTreeSet<&str> = status
+        .spends
+        .iter()
+        .filter(is_custom_payout)
+        .inspect(|spend| assert_eq!(spend.tx_id, txid.to_byte_array()))
+        .map(|spend| spend.watched_output.as_str())
+        .collect();
+    assert_eq!(watched, BTreeSet::from(["BuyerPayout", "SellerPayout"]));
+    assert!(status.alerts.is_empty(), "{:?}", status.alerts);
+    Ok(())
+}
+
+/// The seller force-closes: its daemon broadcasts the Swap Tx (RD-19). The buyer's chain engine
+/// sees it in a block, classifies it as the Swap Tx, and closes the buyer's trade with the
+/// seller's key share revealed by the adaptor signature, so the buyer's wallet owns its payout.
+async fn swap_on_chain(
+    env: &mut TestEnv,
+    seller: &mut Daemon,
+    buyer: &mut Daemon,
+    forced_close: CloseTradeRequest,
+    buyer_payout: OutPoint,
+) -> anyhow::Result<()> {
+    let mut buyer_status = buyer
+        .musig
+        .subscribe_trade_chain_status(SubscribeTradeChainStatusRequest {
+            trade_id: TRADE_ID.to_owned(),
+        })
+        .await?
+        .into_inner();
+    let forced = seller
+        .musig
+        .close_trade(forced_close.clone())
+        .await?
+        .into_inner();
+    // A retried close (say, after a lost response or a failed broadcast) answers the same and
+    // broadcasts again.
+    let retried = seller.musig.close_trade(forced_close).await?.into_inner();
+    assert_eq!(retried.swap_tx, forced.swap_tx);
+    let swap_tx: Transaction = consensus::deserialize(
+        &forced
+            .swap_tx
+            .context("a forced close returns the Swap Tx")?,
+    )?;
+    let swap_txid = swap_tx.compute_txid();
+    env.bitcoin_core_rpc_client()?
+        .get_mempool_entry(&swap_txid)
+        .context("the seller's daemon broadcasts the Swap Tx")?;
+    let swap_block = env.mine_block()?;
+
+    let status = next_chain_status_with(&mut buyer_status, "the Swap Tx", |s| {
+        s.spends.iter().any(|spend| spend.spend_class == "Swap")
+    })
+    .await?;
+    let swap = status
+        .spends
+        .iter()
+        .find(|spend| spend.spend_class == "Swap")
+        .context("found above")?;
+    assert_eq!(swap.watched_output, "SellerPayout");
+    assert_eq!(swap.tx_id, swap_txid.to_byte_array(), "the exact Swap Tx");
+
+    let utxo = wait_for_utxo(buyer, buyer_payout).await?;
+    assert_eq!(
+        utxo.amount,
+        (TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).to_sat(),
+        "the payout key was imported from the extracted share"
+    );
+
+    // A reorg of the Swap Tx after the buyer closed on it: the spend leaves the status, the
+    // closed trade stays closed, and the Swap Tx back in a block is handled again without harm.
+    let confirmed = |mut wallet: WalletClient<Channel>| async move {
+        anyhow::Ok(
+            wallet
+                .get_balance(GetBalanceRequest {})
+                .await?
+                .into_inner()
+                .confirmed,
+        )
+    };
+    let balance = confirmed(buyer.wallet.clone()).await?;
+    let client = env.bitcoin_core_rpc_client()?;
+    let has_swap = |s: &TradeChainStatus| s.spends.iter().any(|x| x.tx_id == swap.tx_id);
+    client.invalidate_block(&swap_block)?;
+    next_chain_status_with(&mut buyer_status, "the Swap Tx reorged out", |s| {
+        !has_swap(s)
+    })
+    .await?;
+    client.reconsider_block(&swap_block)?;
+    next_chain_status_with(&mut buyer_status, "the Swap Tx back", has_swap).await?;
+    // The driver ran on the restored Swap Tx and is still syncing: it reports a later tip, and
+    // the buyer's balance is what it was, the payout counted once.
+    env.mine_block()?;
+    let tip = u32::try_from(env.block_count()?)?;
+    next_chain_status_with(&mut buyer_status, "a tip after the reorg", |s| {
+        s.tip_height == tip
+    })
+    .await?;
+    wait_for("the buyer's balance as before the reorg", || {
+        let wallet = buyer.wallet.clone();
+        async move { Ok((confirmed(wallet).await? == balance).then_some(())) }
+    })
+    .await?;
+    let utxo = wait_for_utxo(buyer, buyer_payout).await?;
+    assert_eq!(
+        utxo.amount,
+        (TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).to_sat()
+    );
+    Ok(())
+}
+
+/// RW-17: the compact-filter wallet must follow a batch of 101 blocks mined at once, with a
+/// payment to it in the first, after it synced. This shape never reproduced the reported halt,
+/// and a halt that heals within the wait passes; the shape that halts (the wallet down while the
+/// batch is mined) is open with WP-08.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cbf_wallet_follows_a_batch_of_101_blocks() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    let dir = tempfile::tempdir()?;
+    let mut daemon = Daemon::start_on_chain(&env, ChainSource::Cbf, dir.path(), false).await?;
+    daemon.open_wallet().await?;
+    let address = daemon.new_address().await?;
+    env.fund_address(&address, FUNDING)?;
+    env.mine_block()?;
+    wait_for("the first payment to confirm", || {
+        let mut wallet = daemon.wallet.clone();
+        async move {
+            let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+            Ok((b.confirmed == FUNDING.to_sat()).then_some(()))
+        }
+    })
+    .await?;
+
+    let address = daemon.new_address().await?;
+    env.fund_address(&address, FUNDING)?;
+    env.mine_blocks(101)?;
+    wait_for("the payment in the batch to confirm", || {
+        let mut wallet = daemon.wallet.clone();
+        async move {
+            let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+            Ok((b.confirmed == 2 * FUNDING.to_sat()).then_some(()))
+        }
+    })
+    .await?;
     Ok(())
 }

@@ -7,12 +7,16 @@ use bdk_bitcoind_rpc::bitcoincore_rpc::{Auth, Client as BitcoinCoreClient};
 use bdk_wallet::bitcoin::Network;
 use bmp_tracing::tracing::{error, info, warn};
 use chain::CBFScanner;
+use chain::observe::ChainSource as _;
 use clap::Parser;
 use rpc::bmp_wallet_service::{
     BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, BmpWalletServer,
 };
+use rpc::chain_backend::CoreRpcChain;
+use rpc::chain_engine::{ChainEngine, MemoryOutbox};
 use rpc::server::{MusigImpl, MusigServer, WalletImpl, WalletServer, trades_allowed_on};
 use rpc::wallet::WalletServiceImpl;
+use tokio::task::JoinHandle;
 use tonic::transport::Server;
 
 #[derive(Debug, Parser)]
@@ -58,6 +62,80 @@ struct Cli {
     /// wait out the default.
     #[arg(long)]
     wallet_poll_secs: Option<u64>,
+
+    /// Run the daemon's chain engine on the Bitcoin Core RPC node (ADR-0005 D3 (d)): it watches
+    /// every trade's deposit and outputs, resubmits the trade txs it broadcast until they are
+    /// final, closes the buyer's trade from a Swap Tx on chain, and serves
+    /// SubscribeTradeChainStatus. Needs --wallet-dir. The node is trusted with every watched
+    /// output, so it should be the user's own and local; this mode has none of the privacy of
+    /// compact block filters, whose backend is not written yet. Without this flag nothing watches
+    /// the chain for open trades. musigd exits at start if the node gives no tip or is on another
+    /// network than the wallet. Syncs every --wallet-poll-secs (default 10, at least 1).
+    #[arg(long)]
+    chain_watch: bool,
+}
+
+const DEFAULT_CHAIN_WATCH_SECS: u64 = 10;
+
+/// The chain engine on the Bitcoin Core RPC node, scanning from its tip. Fails rather than
+/// scanning the whole chain from genesis when the node gives no tip, and rather than watching
+/// another chain than the wallet's.
+async fn core_rpc_chain_engine(
+    rpc_client: &Arc<BitcoinCoreClient>,
+    network: Network,
+) -> Result<Arc<ChainEngine>, Box<dyn Error>> {
+    let core = Arc::new(CoreRpcChain::new(Arc::clone(rpc_client)));
+    let node_network = core.network().await?;
+    if node_network != network {
+        return Err(format!(
+            "--chain-watch: the Bitcoin Core node is on {node_network}, the wallet on {network}"
+        )
+        .into());
+    }
+    let base_height = core.tip().await?.height;
+    info!(
+        base_height,
+        "Chain engine on Bitcoin Core RPC; its outbox is not persisted."
+    );
+    Ok(Arc::new(ChainEngine::new(
+        Arc::clone(&core) as _,
+        core,
+        Arc::new(MemoryOutbox::default()),
+        base_height,
+    )))
+}
+
+/// `musig` with the chain engine and its task if `--chain-watch` is given, else as it is, with a
+/// warning when trades run unwatched.
+async fn with_chain_watch(
+    musig: MusigImpl,
+    cli: &Cli,
+    rpc_client: &Arc<BitcoinCoreClient>,
+) -> Result<(MusigImpl, Option<JoinHandle<()>>), Box<dyn Error>> {
+    if !cli.chain_watch {
+        if trades_allowed_on(cli.wallet_network) {
+            warn!(
+                "No --chain-watch: nothing watches the chain for open trades. A peer's Warning \
+                 Tx, a Swap Tx and a conflicting spend of a deposit input go unseen."
+            );
+        }
+        return Ok((musig, None));
+    }
+    let secs = cli.wallet_poll_secs.unwrap_or(DEFAULT_CHAIN_WATCH_SECS);
+    if secs == 0 {
+        return Err("--chain-watch needs a --wallet-poll-secs of at least 1".into());
+    }
+    let engine = core_rpc_chain_engine(rpc_client, cli.wallet_network).await?;
+    let (musig, driver) = musig.with_chain_engine(engine, Duration::from_secs(secs));
+    Ok((musig, Some(driver)))
+}
+
+/// Waits for `task`, if there is one, to end, and says why; without a task it never returns.
+async fn ended<T>(task: Option<JoinHandle<T>>, why: impl FnOnce(T) -> String) -> String {
+    match task {
+        Some(task) => task.await.map_or_else(|e| e.to_string(), why),
+        None => std::future::pending().await,
+    }
 }
 
 #[tokio::main]
@@ -113,7 +191,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     // Trades are funded from, signed by and paid out to the same BMPWallet the user sees.
-    let musig = if let Some(service) = &bmp_wallet {
+    let (musig, chain_driver) = if let Some(service) = &bmp_wallet {
         if !trades_allowed_on(cli.wallet_network) {
             warn!(
                 network = %cli.wallet_network,
@@ -122,10 +200,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         // SR-23: loopback only, but no authentication yet.
         warn!("Any local process that can reach the gRPC port can trade with the wallet's funds.");
-        MusigImpl::with_trade_wallet(Arc::clone(service) as _)
+        let musig = MusigImpl::with_trade_wallet(Arc::clone(service) as _);
+        with_chain_watch(musig, &cli, &rpc_client).await?
     } else {
         warn!("No --wallet-dir given: the MuSig trade service will refuse every trade.");
-        MusigImpl::default()
+        if cli.chain_watch {
+            warn!("--chain-watch needs --wallet-dir; no chain engine runs.");
+        }
+        (MusigImpl::default(), None)
     };
 
     let mut server = Server::builder()
@@ -140,23 +222,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     info!(port = cli.port, "Starting gRPC server.");
     let serve = server.serve(addr);
-    if let Some(wallet_sync) = wallet_sync {
-        // Trades and their confirmation streams rely on the wallet seeing the chain, so the
-        // daemon stops rather than serve on with a wallet that has silently stopped syncing.
-        tokio::select! {
-            result = serve => result?,
-            ended = wallet_sync => {
-                let reason = match ended {
-                    Ok(Ok(never)) => match never {},
-                    Ok(Err(e)) => e.to_string(),
-                    Err(e) => e.to_string(),
-                };
-                error!("The BMP wallet sync task ended ({reason}); stopping.");
-                return Err(format!("the BMP wallet sync task ended: {reason}").into());
-            }
+    // Trades and their confirmation streams rely on the wallet seeing the chain, and open trades
+    // on the chain engine watching it, so the daemon stops rather than serve on with either task
+    // silently gone.
+    let wallet_sync = ended(wallet_sync, |result| match result {
+        Ok(never) => match never {},
+        Err(e) => e.to_string(),
+    });
+    let chain_driver = ended(chain_driver, |()| "it returned".to_owned());
+    tokio::select! {
+        result = serve => result?,
+        reason = wallet_sync => {
+            error!("The BMP wallet sync task ended ({reason}); stopping.");
+            return Err(format!("the BMP wallet sync task ended: {reason}").into());
         }
-    } else {
-        serve.await?;
+        reason = chain_driver => {
+            error!("The chain engine task ended ({reason}); stopping.");
+            return Err(format!("the chain engine task ended: {reason}").into());
+        }
     }
 
     Ok(())

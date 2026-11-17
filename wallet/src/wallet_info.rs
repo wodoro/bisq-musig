@@ -42,7 +42,8 @@ pub struct TxInfo {
     pub lock_time: u32,
     /// Height of the confirming block, or `None` while the tx is still unconfirmed.
     pub block_height: Option<u32>,
-    /// Unix timestamp (**seconds**) of the confirming block; `None` while unconfirmed.
+    /// Unix timestamp (**seconds**) of the confirming block, or while unconfirmed of when the
+    /// wallet first saw the tx; `None` for an unconfirmed tx never seen in a mempool.
     pub timestamp: Option<u64>,
     /// `0` while unconfirmed, otherwise `tip_height + 1 - confirmation_height`.
     pub num_confirmations: u32,

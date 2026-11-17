@@ -31,6 +31,7 @@ use bdk_bitcoind_rpc::bitcoincore_rpc::{Client, RpcApi as _};
 use bdk_wallet::Balance;
 use bdk_wallet::bitcoin::address::{NetworkUnchecked, ParseError};
 use bdk_wallet::bitcoin::{Address, Amount, FeeRate, Network, OutPoint, Transaction, Txid};
+use bdk_wallet::error::CreateTxError;
 use bdk_wallet::keys::bip39::{Error as Bip39Error, Mnemonic};
 use chain::{ChainApi, ChainApiError};
 use futures_util::future;
@@ -1231,7 +1232,8 @@ impl From<WalletChange> for bmp_wallet::WalletEvent {
 /// wallet before opening it is a state error the caller can fix (`FAILED_PRECONDITION`), a
 /// wrong password is the caller's mistake (`PERMISSION_DENIED`), a new password breaking the
 /// password rules is a bad argument whose message tells the user how to fix it
-/// (`INVALID_ARGUMENT`), and everything else is a server fault (`INTERNAL`).
+/// (`INVALID_ARGUMENT`), too few spendable coins is a state the user can change
+/// (`FAILED_PRECONDITION`), and everything else is a server fault (`INTERNAL`).
 pub(crate) fn status_from(error: &anyhow::Error) -> Status {
     // The alternate form includes the causes, e.g. "failed to open the existing wallet at …:
     // invalid wallet password", where `to_string()` would stop at the context.
@@ -1268,6 +1270,12 @@ pub(crate) fn status_from(error: &anyhow::Error) -> Status {
             Status::failed_precondition(message)
         };
         with_failed_txid(status, rejected.txid)
+    } else if matches!(
+        error.downcast_ref::<WalletErrorKind>(),
+        Some(WalletErrorKind::CreateTx(CreateTxError::CoinSelection(_)))
+    ) {
+        // Too few spendable coins (RW-17): the user can fund the wallet or ask for less.
+        Status::failed_precondition(message)
     } else if matches!(
         error.downcast_ref::<WalletErrorKind>(),
         Some(WalletErrorKind::TransactionNotFound(_))
@@ -1404,6 +1412,11 @@ fn is_already_in_utxo_set(error: &ChainApiError) -> bool {
 /// refused the call for its credentials before reading it. After any other transport error the
 /// outcome is unknown. That includes a refused connection, as the RPC client resends a request
 /// on a fresh connection when reading the reply fails, so the node may have had the first one.
+///
+/// This is broader than the chain engine's `Invalid`, which is consensus failures only: a policy
+/// refusal (a fee below the mempool minimum, a too long chain) counts here, so `PublishDepositTx`
+/// forgets such a deposit and the client retries, while the engine keeps resubmitting a tx it
+/// queued itself.
 fn is_rejected_by_node(error: &ChainApiError) -> bool {
     use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
     use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
@@ -2427,6 +2440,19 @@ mod tests {
         );
         assert_eq!(
             code(WalletErrorKind::TransactionNotPending(txid).into()),
+            tonic::Code::FailedPrecondition
+        );
+    }
+
+    #[test]
+    fn insufficient_funds_is_a_failed_precondition_not_internal() {
+        let short = bdk_wallet::coin_selection::InsufficientFunds {
+            needed: Amount::from_sat(2),
+            available: Amount::from_sat(1),
+        };
+        let error = WalletErrorKind::CreateTx(CreateTxError::CoinSelection(short));
+        assert_eq!(
+            status_from(&error.into()).code(),
             tonic::Code::FailedPrecondition
         );
     }

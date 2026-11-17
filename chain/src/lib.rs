@@ -13,6 +13,12 @@ use bdk_wallet::chain::spk_client::{FullScanRequest, FullScanResponse};
 use thiserror::Error;
 use tokio::select;
 
+/// An in-memory chain for tests of this workspace's crates, not for production use. It ships in
+/// this crate only because gating it needs a Cargo feature.
+#[doc(hidden)]
+pub mod mock;
+pub mod observe;
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SyncError {

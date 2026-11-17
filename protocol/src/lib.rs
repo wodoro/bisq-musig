@@ -1,4 +1,5 @@
 // Fixture wallets with hard-coded keys, for unit tests only.
+pub mod chain_watch;
 #[cfg(test)]
 mod mocks;
 pub mod multisig;

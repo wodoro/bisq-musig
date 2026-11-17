@@ -4,6 +4,7 @@ use bdk_wallet::bitcoin::{
     Address, Amount, Psbt, TapSighash, Transaction, Txid, XOnlyPublicKey, consensus,
 };
 use bdk_wallet::chain::ChainPosition;
+use bdk_wallet::error::CreateTxError;
 use bdk_wallet::{Balance, LocalOutput};
 use musig2::PubNonce;
 use musig2::secp::{MaybeScalar, Point, Scalar};
@@ -359,6 +360,7 @@ impl From<ProtocolErrorKind> for Status {
         use ProtocolErrorKind as P;
         use protocol::multisig::MultisigErrorKind as M;
         use protocol::transaction::TransactionErrorKind as T;
+        use wallet::error::WalletErrorKind as W;
         let message = value.to_string();
         match value {
             P::OutOfBounds(_)
@@ -373,6 +375,11 @@ impl From<ProtocolErrorKind> for Status {
             P::ConflictingValue(_)
             | P::Multisig(M::ConflictingValue)
             | P::Transaction(T::ConflictingValue(_)) => Self::failed_precondition(message),
+            // Too few spendable coins to fund the trade (RW-17): the user can fund the wallet.
+            P::Wallet(W::CreateTx(CreateTxError::CoinSelection(_)))
+            | P::Transaction(T::Wallet(W::CreateTx(CreateTxError::CoinSelection(_)))) => {
+                Self::failed_precondition(message)
+            }
             _ => Self::internal(message),
         }
     }
@@ -380,6 +387,9 @@ impl From<ProtocolErrorKind> for Status {
 
 #[cfg(test)]
 mod tests {
+    use bdk_wallet::bitcoin::Amount;
+    use bdk_wallet::coin_selection::InsufficientFunds;
+    use bdk_wallet::error::CreateTxError;
     use bdk_wallet::serde_json;
 
     use crate::pb::musigrpc::{CloseTradeRequest, CloseTradeResponse, SwapTxSignatureResponse};
@@ -525,6 +535,20 @@ mod tests {
         ] {
             assert_eq!(code(e), Code::FailedPrecondition);
         }
+        let short = || {
+            wallet::error::WalletErrorKind::CreateTx(CreateTxError::CoinSelection(
+                InsufficientFunds {
+                    needed: Amount::from_sat(2),
+                    available: Amount::from_sat(1),
+                },
+            ))
+        };
+        // Funding a trade from too few coins, as the half deposit PSBT does (RW-17).
+        assert_eq!(code(P::Wallet(short())), Code::FailedPrecondition);
+        assert_eq!(
+            code(P::Transaction(TransactionErrorKind::Wallet(short()))),
+            Code::FailedPrecondition
+        );
         assert_eq!(code(P::MiswiredSigningContext), Code::Internal);
         assert_eq!(code(P::AccessDenied), Code::Internal);
         let status = Status::from(P::OutOfBounds("fee rate"));

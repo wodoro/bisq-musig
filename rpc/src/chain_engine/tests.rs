@@ -1,0 +1,987 @@
+//! The engine on the mock chain (TC-01): the deposit status across reorgs, a conflicted deposit,
+//! peer Warning and Swap spends reported with their tx, and the outbox with its fallbacks.
+
+use bdk_wallet::bitcoin::absolute::LockTime;
+use bdk_wallet::bitcoin::hashes::Hash as _;
+use bdk_wallet::bitcoin::transaction::Version;
+use bdk_wallet::bitcoin::{Amount, Sequence, TxIn, TxOut, Witness};
+use chain::mock::MockChain;
+use chain::observe::{BlockRef, BoxFuture, HeaderRef};
+
+use super::*;
+
+const TRADE: &str = "trade";
+
+fn tx(spends: &[OutPoint], marker: u64, key_path: bool) -> Transaction {
+    let witness = if key_path {
+        Witness::from_slice(&[[7u8; 64]])
+    } else {
+        Witness::new()
+    };
+    Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: spends
+            .iter()
+            .map(|&previous_output| TxIn {
+                previous_output,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::MAX,
+                witness: witness.clone(),
+            })
+            .collect(),
+        output: vec![
+            TxOut {
+                value: Amount::from_sat(marker),
+                script_pubkey: ScriptBuf::new(),
+            },
+            TxOut {
+                value: Amount::from_sat(marker + 1),
+                script_pubkey: ScriptBuf::new(),
+            },
+        ],
+    }
+}
+
+struct Fixture {
+    chain: Arc<MockChain>,
+    engine: ChainEngine,
+    outbox: Arc<MemoryOutbox>,
+    deposit: Transaction,
+    deposit_input: OutPoint,
+    trade: TrackedTrade,
+}
+
+fn fixture(me: Party) -> Fixture {
+    let chain = Arc::new(MockChain::new());
+    let funding = tx(
+        &[OutPoint::new(Txid::from_byte_array([1; 32]), 0)],
+        1,
+        false,
+    );
+    chain.mine_with(vec![funding.clone()]);
+    let deposit_input = OutPoint::new(funding.compute_txid(), 0);
+    let deposit = tx(&[deposit_input], 100, false);
+    let deposit_txid = deposit.compute_txid();
+    let id = |n: u8| Txid::from_byte_array([n; 32]);
+    let trade = TrackedTrade {
+        me,
+        txids: TradeTxids {
+            deposit: deposit_txid,
+            warning: [id(10), id(11)],
+            redirect: [id(20), id(21)],
+            claim: [id(30), id(31)],
+            custom_payout: None,
+        },
+        deposit_inputs: vec![deposit_input],
+        buyer_payout: OutPoint::new(deposit_txid, 0),
+        seller_payout: OutPoint::new(deposit_txid, 1),
+        start_height: chain.tip().height,
+        scripts: BTreeMap::new(),
+    };
+    let outbox = Arc::new(MemoryOutbox::default());
+    let engine = ChainEngine::new(
+        Arc::clone(&chain) as Arc<dyn ChainSource>,
+        Arc::clone(&chain) as Arc<dyn Broadcaster>,
+        Arc::clone(&outbox) as Arc<dyn Outbox>,
+        0,
+    );
+    Fixture {
+        chain,
+        engine,
+        outbox,
+        deposit,
+        deposit_input,
+        trade,
+    }
+}
+
+struct Oracle {
+    holds_key: bool,
+    reveals: bool,
+}
+
+impl TradeOracle for Oracle {
+    fn holds_seller_payout_key(&self, _: &str) -> bool {
+        self.holds_key
+    }
+
+    fn reveals_sellers_share(&self, _: &str, _: &Transaction) -> bool {
+        self.reveals
+    }
+}
+
+const NO_KEYS: Oracle = Oracle {
+    holds_key: false,
+    reveals: false,
+};
+
+/// The events of a sync, but for the deposit's own spends of its inputs.
+async fn trade_events(f: &Fixture, oracle: &Oracle) -> Vec<TradeEvent> {
+    let mut events = f.engine.sync(oracle).await.expect("the mock never fails");
+    events.retain(|e| e.spend.class != SpendClass::Deposit);
+    events
+}
+
+async fn status(f: &Fixture) -> TradeChainStatus {
+    f.engine.sync(&NO_KEYS).await.expect("the mock never fails");
+    f.engine
+        .subscribe(TRADE)
+        .borrow()
+        .clone()
+        .expect("published at the sync")
+}
+
+#[tokio::test]
+async fn the_deposit_status_counts_confirmations_and_falls_back_on_a_reorg() {
+    let f = fixture(Party::Buyer);
+    f.engine.track(TRADE, f.trade.clone());
+    assert_eq!(*f.engine.subscribe(TRADE).borrow(), None);
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    assert_eq!(
+        f.engine.broadcast(entry).await.unwrap(),
+        BroadcastOutcome::Accepted
+    );
+    let s = status(&f).await;
+    assert_eq!(
+        (s.deposit.confirmations, s.deposit.block_height),
+        (0, None),
+        "in the mempool is not confirmed"
+    );
+
+    let block = f.chain.mine();
+    assert_eq!(status(&f).await.deposit.block_height, Some(block.height));
+    f.chain.mine_blocks(2);
+    assert_eq!(status(&f).await.deposit.confirmations, 3);
+    // A reorg of two blocks: the deposit stays, with fewer confirmations.
+    f.chain.disconnect(2);
+    let s = status(&f).await;
+    assert_eq!((s.deposit.confirmations, s.tip_height), (1, block.height));
+    // A reorg of the deposit's block: unconfirmed again, and the outbox resubmits it.
+    f.chain.disconnect(1);
+    f.chain.evict(f.deposit.compute_txid());
+    assert_eq!(status(&f).await.deposit.confirmations, 0);
+    assert!(f.chain.in_mempool(f.deposit.compute_txid()), "resubmitted");
+    f.chain.mine_blocks(FINAL_DEPTH);
+    assert_eq!(status(&f).await.deposit.confirmations, FINAL_DEPTH);
+    assert_eq!(
+        f.outbox.entries(),
+        vec![],
+        "final: nothing left to resubmit"
+    );
+}
+
+#[tokio::test]
+async fn a_conflicting_spend_of_a_deposit_input_is_an_alert() {
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let conflicting = tx(&[f.deposit_input], 5, false);
+    f.chain.mine_with(vec![conflicting.clone()]);
+    let s = status(&f).await;
+    let spend = s.spend(SpendClass::DepositConflicted).expect("classified");
+    assert_eq!(spend.txid, conflicting.compute_txid());
+    assert_eq!(s.alerts.len(), 1, "{:?}", s.alerts);
+    assert_eq!(s.deposit.confirmations, 0);
+}
+
+#[tokio::test]
+async fn a_peer_warning_is_reported_once_with_its_tx_and_again_after_a_reorg() {
+    let mut f = fixture(Party::Buyer);
+    let warning = tx(&[f.trade.buyer_payout, f.trade.seller_payout], 50, false);
+    f.trade.txids.warning[1] = warning.compute_txid();
+    f.engine.track(TRADE, f.trade.clone());
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.mine_with(vec![warning.clone()]);
+
+    let events = trade_events(&f, &NO_KEYS).await;
+    let classes: Vec<_> = events.iter().map(|e| e.spend.class).collect();
+    // Both payouts are spent by the one Warning Tx.
+    assert_eq!(classes, vec![SpendClass::Warning(Party::Seller); 2]);
+    assert_eq!(*events[0].spend.tx, warning, "the spending tx is delivered");
+    assert_eq!(trade_events(&f, &NO_KEYS).await, vec![]);
+
+    f.chain.disconnect(1);
+    assert_eq!(trade_events(&f, &NO_KEYS).await, vec![]);
+    let spends = status(&f).await.spends;
+    assert_eq!(
+        spends.iter().map(|s| s.class).collect::<Vec<_>>(),
+        vec![SpendClass::Deposit]
+    );
+    f.chain.mine();
+    assert_eq!(trade_events(&f, &NO_KEYS).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_key_path_spend_of_the_sellers_payout_is_the_swap_for_the_buyer_it_reveals_to() {
+    let f = fixture(Party::Buyer);
+    f.engine.track(TRADE, f.trade.clone());
+    let swap = tx(&[f.trade.seller_payout], 60, true);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.mine_with(vec![swap.clone()]);
+    let swap_oracle = Oracle {
+        holds_key: false,
+        reveals: true,
+    };
+    let events = trade_events(&f, &swap_oracle).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].spend.class, SpendClass::Swap);
+    assert_eq!(events[0].spend.watched, WatchedOutput::SellerPayout);
+    assert_eq!(*events[0].spend.tx, swap);
+}
+
+#[tokio::test]
+async fn a_tx_is_in_the_outbox_before_it_is_submitted() {
+    let f = fixture(Party::Seller);
+    f.chain
+        .script_outcome(Some(BroadcastOutcome::Unknown("timeout".to_owned())));
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    let outcome = f.engine.broadcast(entry.clone()).await.unwrap();
+    assert_eq!(outcome, BroadcastOutcome::Unknown("timeout".to_owned()));
+    assert_eq!(
+        f.outbox.entries(),
+        vec![entry.clone()],
+        "kept for resubmission"
+    );
+    f.chain.script_outcome(None);
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert!(f.chain.in_mempool(f.deposit.compute_txid()));
+    // Broadcasting it again is idempotent.
+    assert!(f.engine.broadcast(entry).await.unwrap().reached_network());
+    assert_eq!(f.outbox.entries().len(), 1);
+}
+
+#[tokio::test]
+async fn an_invalid_tx_leaves_the_outbox() {
+    let f = fixture(Party::Seller);
+    f.chain
+        .script_outcome(Some(BroadcastOutcome::Invalid("bad sig".to_owned())));
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    f.engine.broadcast(entry).await.unwrap();
+    assert_eq!(f.outbox.entries(), vec![]);
+}
+
+#[tokio::test]
+async fn a_low_fee_parent_goes_out_in_a_package() {
+    let f = fixture(Party::Seller);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    let parent = tx(&[f.trade.seller_payout], 70, false);
+    let child = tx(&[OutPoint::new(parent.compute_txid(), 1)], 71, false);
+    f.chain.set_below_floor(parent.compute_txid());
+    let package = Submission::Package {
+        parent: parent.clone(),
+        child: child.clone(),
+    };
+    let low = Some(FeeRate::from_sat_per_vb_u32(1));
+    let outcome = submit_with_fallback(&*f.chain, &package, low).await;
+    assert_eq!(outcome, BroadcastOutcome::Accepted);
+    assert!(f.chain.in_mempool(parent.compute_txid()));
+    assert!(f.chain.in_mempool(child.compute_txid()));
+}
+
+#[tokio::test]
+async fn without_package_relay_a_parent_below_the_floor_is_not_sent_alone() {
+    let f = fixture(Party::Seller);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.set_refuse_packages(true);
+    f.chain
+        .set_relay_floor(Some(FeeRate::from_sat_per_vb_u32(2)));
+    let parent = tx(&[f.trade.seller_payout], 70, false);
+    let child = tx(&[OutPoint::new(parent.compute_txid(), 1)], 71, false);
+    let package = Submission::Package {
+        parent: parent.clone(),
+        child: child.clone(),
+    };
+    let low = Some(FeeRate::from_sat_per_vb_u32(1));
+    assert_eq!(
+        submit_with_fallback(&*f.chain, &package, low).await,
+        BroadcastOutcome::FeeTooLow
+    );
+    assert_eq!(
+        f.chain.submissions(),
+        vec![],
+        "nothing sent: only a rebuild helps"
+    );
+
+    // At the floor, the parent goes first and the child after it.
+    let at_floor = Some(FeeRate::from_sat_per_vb_u32(2));
+    assert_eq!(
+        submit_with_fallback(&*f.chain, &package, at_floor).await,
+        BroadcastOutcome::Accepted
+    );
+    assert_eq!(
+        f.chain.submissions(),
+        vec![Submission::Single(parent), Submission::Single(child)]
+    );
+}
+
+#[tokio::test]
+async fn an_outbox_entry_whose_input_another_tx_spent_for_good_is_dropped() {
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    f.engine.enqueue(&entry).unwrap();
+    assert_eq!(f.chain.submissions(), vec![], "enqueued, not submitted");
+    let conflicting = tx(&[f.deposit_input], 5, false);
+    f.chain.mine_with(vec![conflicting]);
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(
+        f.outbox.entries().len(),
+        1,
+        "resubmitted while the conflict is not final"
+    );
+    f.chain.mine_blocks(FINAL_DEPTH);
+    let alerts = status(&f).await.alerts;
+    assert_eq!(f.outbox.entries(), vec![]);
+    let lost = format!("tx {} will not be mined", f.deposit.compute_txid());
+    assert!(alerts.iter().any(|a| a.starts_with(&lost)), "{alerts:?}");
+}
+
+#[tokio::test]
+async fn a_dropped_tx_is_alerted_once_and_no_more_once_a_block_holds_it() {
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    f.chain
+        .script_outcome(Some(BroadcastOutcome::Invalid("bad sig".to_owned())));
+    // The client retries the refused tx.
+    for _ in 0..2 {
+        f.engine.broadcast(entry.clone()).await.unwrap();
+    }
+    let invalid = |s: &TradeChainStatus| s.alerts.iter().filter(|a| a.contains("invalid")).count();
+    assert_eq!(invalid(&status(&f).await), 1);
+    // A version with good witnesses, which has the same txid, is mined.
+    f.chain.script_outcome(None);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    assert_eq!(invalid(&status(&f).await), 0);
+}
+
+#[tokio::test]
+async fn a_queued_tx_the_peer_got_mined_before_leaves_the_outbox_unsubmitted() {
+    // The peer broadcast the shared Custom Payout Tx and it is final; this side queues the same
+    // tx later, so the tx's own watch starts above its block.
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let custom_payout = tx(&[f.trade.buyer_payout, f.trade.seller_payout], 40, false);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.mine_with(vec![custom_payout.clone()]);
+    f.chain.mine_blocks(FINAL_DEPTH + 1);
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(custom_payout),
+        parent_fee_rate: None,
+    };
+    f.engine.enqueue(&entry).unwrap();
+    f.chain.mine();
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(f.chain.submissions(), vec![], "never submitted again");
+    assert_eq!(f.outbox.entries(), vec![], "final: done");
+}
+
+#[tokio::test]
+async fn a_tx_queued_at_a_tip_that_a_reorg_replaced_is_seen_in_the_block_below_it() {
+    // A 2 block reorg puts the queued deposit at the old tip minus one.
+    let f = fixture(Party::Seller);
+    f.chain.mine_blocks(10);
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    let queued_at = f.chain.tip().height;
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    f.engine.enqueue(&entry).unwrap();
+    f.chain.disconnect(2);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.mine();
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(
+        f.chain.confirmation_height(f.deposit.compute_txid()),
+        Some(queued_at - 1)
+    );
+    let fact = f
+        .engine
+        .scan
+        .lock()
+        .await
+        .watcher
+        .fact(&WatchKey::Txid(f.deposit.compute_txid()));
+    assert!(matches!(fact, Some(WatchFact::Seen(_))), "{fact:?}");
+    assert_eq!(
+        f.chain.submissions(),
+        vec![],
+        "seen in its block: not resubmitted"
+    );
+}
+
+#[test]
+fn watches_start_final_depth_blocks_deep_but_never_below_the_base() {
+    let chain = Arc::new(MockChain::new());
+    let engine = ChainEngine::new(
+        Arc::clone(&chain) as Arc<dyn ChainSource>,
+        chain,
+        Arc::new(MemoryOutbox::default()),
+        100,
+    );
+    assert_eq!(engine.watch_start(200), 200 - (FINAL_DEPTH - 1));
+    assert_eq!(engine.watch_start(102), 100);
+    assert_eq!(engine.watch_start(0), 100);
+}
+
+/// A chain source that records the lowest height it was asked a header for.
+struct Recording {
+    chain: Arc<MockChain>,
+    lowest_header: Mutex<Option<u32>>,
+}
+
+impl ChainSource for Recording {
+    fn tip(&self) -> BoxFuture<'_, Result<BlockRef, ChainApiError>> {
+        ChainSource::tip(&*self.chain)
+    }
+
+    fn header(&self, height: u32) -> BoxFuture<'_, Result<Option<HeaderRef>, ChainApiError>> {
+        let mut lowest = self.lowest_header.lock().unwrap();
+        *lowest = Some(lowest.map_or(height, |h| h.min(height)));
+        self.chain.header(height)
+    }
+
+    fn block_txs<'a>(
+        &'a self,
+        block: BlockRef,
+        scripts: &'a [ScriptBuf],
+    ) -> BoxFuture<'a, Result<Vec<Transaction>, ChainApiError>> {
+        self.chain.block_txs(block, scripts)
+    }
+}
+
+#[tokio::test]
+async fn a_tx_queued_before_the_first_sync_is_not_scanned_for_below_the_base_height() {
+    let f = fixture(Party::Seller);
+    f.chain.mine_blocks(20);
+    let base_height = f.chain.tip().height;
+    let source = Arc::new(Recording {
+        chain: Arc::clone(&f.chain),
+        lowest_header: Mutex::new(None),
+    });
+    let engine = ChainEngine::new(
+        Arc::clone(&source) as Arc<dyn ChainSource>,
+        Arc::clone(&f.chain) as Arc<dyn Broadcaster>,
+        Arc::new(MemoryOutbox::default()),
+        base_height,
+    );
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    engine.enqueue(&entry).unwrap();
+    engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(
+        *source.lowest_header.lock().unwrap(),
+        Some(base_height),
+        "no scan from genesis"
+    );
+}
+
+/// A broadcaster that checks, at every submission, that the tx is in the outbox already.
+struct WriteAheadCheck {
+    chain: Arc<MockChain>,
+    outbox: Arc<MemoryOutbox>,
+    submissions: Mutex<u32>,
+}
+
+impl Broadcaster for WriteAheadCheck {
+    fn submit<'a>(&'a self, submission: &'a Submission) -> BoxFuture<'a, BroadcastOutcome> {
+        let txid = submission.main_tx().compute_txid();
+        assert!(
+            self.outbox.entries().iter().any(|e| e.txid() == txid),
+            "{txid} submitted before it was in the outbox"
+        );
+        *self.submissions.lock().unwrap() += 1;
+        self.chain.submit(submission)
+    }
+
+    fn supports_packages(&self) -> bool {
+        self.chain.supports_packages()
+    }
+
+    fn relay_floor(&self) -> BoxFuture<'_, Option<FeeRate>> {
+        self.chain.relay_floor()
+    }
+}
+
+#[tokio::test]
+async fn every_submission_finds_its_tx_in_the_outbox_and_each_block_gets_one() {
+    // INV-0005-11, and INV-0005-15's once per block.
+    let f = fixture(Party::Seller);
+    let broadcaster = Arc::new(WriteAheadCheck {
+        chain: Arc::clone(&f.chain),
+        outbox: Arc::clone(&f.outbox),
+        submissions: Mutex::new(0),
+    });
+    let engine = ChainEngine::new(
+        Arc::clone(&f.chain) as Arc<dyn ChainSource>,
+        Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+        Arc::clone(&f.outbox) as Arc<dyn Outbox>,
+        0,
+    );
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    engine.broadcast(entry).await.unwrap();
+    let submissions = || *broadcaster.submissions.lock().unwrap();
+    assert_eq!(submissions(), 1);
+    engine.sync(&NO_KEYS).await.unwrap();
+    engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(submissions(), 2, "one resubmission at this tip");
+    f.chain.evict(f.deposit.compute_txid());
+    f.chain.mine();
+    engine.sync(&NO_KEYS).await.unwrap();
+    engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(submissions(), 3, "one more for the new block");
+    assert!(f.chain.in_mempool(f.deposit.compute_txid()));
+}
+
+/// A broadcaster whose submissions never end.
+struct Hanging;
+
+impl Broadcaster for Hanging {
+    fn submit<'a>(&'a self, _: &'a Submission) -> BoxFuture<'a, BroadcastOutcome> {
+        Box::pin(std::future::pending())
+    }
+
+    fn supports_packages(&self) -> bool {
+        true
+    }
+
+    fn relay_floor(&self) -> BoxFuture<'_, Option<FeeRate>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn a_broadcaster_that_never_answers_ends_as_unknown_and_the_next_block_is_processed() {
+    // INV-0005-30, the broadcaster part.
+    let f = fixture(Party::Seller);
+    let engine = ChainEngine::new(
+        Arc::clone(&f.chain) as Arc<dyn ChainSource>,
+        Arc::new(Hanging),
+        Arc::clone(&f.outbox) as Arc<dyn Outbox>,
+        0,
+    )
+    .with_call_timeout(Duration::from_millis(50));
+    engine.track(TRADE, f.trade.clone());
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    assert_eq!(
+        engine.broadcast(entry.clone()).await.unwrap(),
+        BroadcastOutcome::Unknown("timeout".to_owned())
+    );
+    assert_eq!(
+        f.outbox.entries(),
+        vec![entry],
+        "may be on the network: kept"
+    );
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    engine.sync(&NO_KEYS).await.unwrap();
+    let status = engine.subscribe(TRADE).borrow().clone().unwrap();
+    assert_eq!(status.deposit.confirmations, 1);
+}
+
+/// A broadcaster whose submissions wait until they are let through.
+struct Stalled {
+    chain: Arc<MockChain>,
+    release: tokio::sync::Notify,
+}
+
+impl Broadcaster for Stalled {
+    fn submit<'a>(&'a self, submission: &'a Submission) -> BoxFuture<'a, BroadcastOutcome> {
+        Box::pin(async move {
+            self.release.notified().await;
+            self.chain.submit(submission).await
+        })
+    }
+
+    fn supports_packages(&self) -> bool {
+        self.chain.supports_packages()
+    }
+
+    fn relay_floor(&self) -> BoxFuture<'_, Option<FeeRate>> {
+        self.chain.relay_floor()
+    }
+}
+
+#[tokio::test]
+async fn the_status_is_published_before_a_slow_resubmission() {
+    let f = fixture(Party::Seller);
+    let broadcaster = Arc::new(Stalled {
+        chain: Arc::clone(&f.chain),
+        release: tokio::sync::Notify::new(),
+    });
+    let engine = Arc::new(ChainEngine::new(
+        Arc::clone(&f.chain) as Arc<dyn ChainSource>,
+        Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+        Arc::clone(&f.outbox) as Arc<dyn Outbox>,
+        0,
+    ));
+    engine.track(TRADE, f.trade.clone());
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    engine.enqueue(&entry).unwrap();
+    let mut statuses = engine.subscribe(TRADE);
+    let sync = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.sync(&NO_KEYS).await.map(drop) }
+    });
+    time::timeout(Duration::from_secs(10), statuses.changed())
+        .await
+        .expect("published while the resubmission waits")
+        .unwrap();
+    assert!(!sync.is_finished(), "the resubmission still waits");
+    broadcaster.release.notify_one();
+    sync.await.unwrap().unwrap();
+    assert!(f.chain.in_mempool(f.deposit.compute_txid()));
+}
+
+/// A chain source that, while `hang` is set, never answers.
+struct Hangable {
+    chain: Arc<MockChain>,
+    hang: std::sync::atomic::AtomicBool,
+}
+
+impl Hangable {
+    fn call<'a, T: Send + 'a>(&self, call: BoxFuture<'a, T>) -> BoxFuture<'a, T> {
+        if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
+            Box::pin(std::future::pending())
+        } else {
+            call
+        }
+    }
+}
+
+impl ChainSource for Hangable {
+    fn tip(&self) -> BoxFuture<'_, Result<BlockRef, ChainApiError>> {
+        self.call(ChainSource::tip(&*self.chain))
+    }
+
+    fn header(&self, height: u32) -> BoxFuture<'_, Result<Option<HeaderRef>, ChainApiError>> {
+        self.call(self.chain.header(height))
+    }
+
+    fn block_txs<'a>(
+        &'a self,
+        block: BlockRef,
+        scripts: &'a [ScriptBuf],
+    ) -> BoxFuture<'a, Result<Vec<Transaction>, ChainApiError>> {
+        self.call(self.chain.block_txs(block, scripts))
+    }
+}
+
+#[tokio::test]
+async fn a_chain_source_that_never_answers_fails_the_sync_and_the_status_says_it_is_stale() {
+    // INV-0005-30, the chain source part, and the driver's stale alert.
+    use crate::chain_driver::{ChainDriver, STALE_AFTER_FAILED_SYNCS};
+    let f = fixture(Party::Seller);
+    let source = Arc::new(Hangable {
+        chain: Arc::clone(&f.chain),
+        hang: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Arc::new(
+        ChainEngine::new(
+            Arc::clone(&source) as Arc<dyn ChainSource>,
+            Arc::clone(&f.chain) as Arc<dyn Broadcaster>,
+            Arc::clone(&f.outbox) as Arc<dyn Outbox>,
+            0,
+        )
+        .with_call_timeout(Duration::from_millis(50)),
+    );
+    engine.track(TRADE, f.trade.clone());
+    let driver = ChainDriver {
+        engine: Arc::clone(&engine),
+        trade_models: Arc::default(),
+        trade_wallet: None,
+    };
+    let status = || engine.subscribe(TRADE).borrow().clone().unwrap();
+    let stale = |s: &TradeChainStatus| s.alerts.iter().any(|a| a == STALE_ALERT);
+    let mut failed_syncs = 0;
+    driver.tick(&mut failed_syncs).await;
+    assert_eq!(failed_syncs, 0);
+
+    source.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    assert!(engine.sync(&NO_KEYS).await.is_err(), "timed out");
+    for _ in 1..STALE_AFTER_FAILED_SYNCS {
+        driver.tick(&mut failed_syncs).await;
+        assert!(!stale(&status()));
+    }
+    driver.tick(&mut failed_syncs).await;
+    assert!(stale(&status()), "{:?}", status().alerts);
+
+    source
+        .hang
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    driver.tick(&mut failed_syncs).await;
+    let s = status();
+    assert!(!stale(&s), "{:?}", s.alerts);
+    assert_eq!(s.deposit.confirmations, 1, "up to date again");
+}
+
+#[tokio::test]
+async fn a_resubmission_the_network_calls_invalid_is_dropped_with_a_lasting_alert() {
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    f.engine.enqueue(&entry).unwrap();
+    f.chain
+        .script_outcome(Some(BroadcastOutcome::Invalid("bad sig".to_owned())));
+    let alerts = status(&f).await.alerts;
+    assert_eq!(f.outbox.entries(), vec![]);
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.contains("invalid") && a.contains("bad sig")),
+        "{alerts:?}"
+    );
+    f.chain.mine();
+    assert_eq!(status(&f).await.alerts, alerts, "still there a block later");
+}
+
+#[tokio::test]
+async fn a_tx_refused_block_after_block_is_alerted_until_the_node_takes_it() {
+    // ADR-0005 D5, at-risk: a refusal that no block cures (a policy the tx breaks, say).
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    f.engine.enqueue(&entry).unwrap();
+    let refused = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains("was refused"));
+    f.chain
+        .script_outcome(Some(BroadcastOutcome::Unknown("-26: tx-size".to_owned())));
+    for _ in 1..FINAL_DEPTH {
+        assert!(!refused(&status(&f).await));
+        f.chain.mine();
+    }
+    let s = status(&f).await;
+    assert!(refused(&s), "{:?}", s.alerts);
+    assert_eq!(f.outbox.entries(), vec![entry.clone()], "still queued");
+    f.chain.script_outcome(None);
+    f.chain.mine();
+    assert!(!refused(&status(&f).await), "taken at the next block");
+
+    // A timelocked tx waits for its lock without an alert.
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    f.engine.enqueue(&entry).unwrap();
+    f.chain
+        .script_outcome(Some(BroadcastOutcome::NotYetValid { retry_at_tip: None }));
+    for _ in 0..=FINAL_DEPTH {
+        f.chain.mine();
+        assert!(!refused(&status(&f).await));
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_spend_is_an_alert_with_its_txid() {
+    // INV-0005-27, first part.
+    let f = fixture(Party::Buyer);
+    f.engine.track(TRADE, f.trade.clone());
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    let stranger = tx(&[f.trade.buyer_payout], 80, false);
+    f.chain.mine_with(vec![stranger.clone()]);
+    let s = status(&f).await;
+    assert_eq!(
+        s.spend(SpendClass::UnknownSpend).map(|s| s.txid),
+        Some(stranger.compute_txid())
+    );
+    let txid = stranger.compute_txid().to_string();
+    assert!(s.alerts.iter().any(|a| a.contains(&txid)), "{:?}", s.alerts);
+}
+
+#[tokio::test]
+async fn a_reorg_that_undoes_a_final_spend_is_alerted_until_the_spend_is_final_again() {
+    // INV-0005-27, second part: the alert is in every snapshot while its cause lasts.
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.mine_blocks(FINAL_DEPTH);
+    assert_eq!(status(&f).await.alerts, Vec::<String>::new());
+    f.chain.disconnect(FINAL_DEPTH + 1);
+    let reorged = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains("reorg deeper"));
+    assert!(reorged(&status(&f).await));
+    f.chain.mine();
+    assert!(reorged(&status(&f).await), "the next snapshot keeps it");
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.mine_blocks(FINAL_DEPTH);
+    assert!(!reorged(&status(&f).await), "final again");
+}
+
+#[tokio::test]
+async fn a_peer_warning_is_alerted_as_unanswered_while_its_escrow_is_unspent() {
+    let mut f = fixture(Party::Buyer);
+    let warning = tx(&[f.trade.buyer_payout, f.trade.seller_payout], 50, false);
+    f.trade.txids.warning[1] = warning.compute_txid();
+    f.engine.track(TRADE, f.trade.clone());
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.mine_with(vec![warning.clone()]);
+    let unanswered = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains("does not answer"));
+    assert!(unanswered(&status(&f).await));
+    // The peer's Claim (or an answer) spends the escrow: nothing is due any more.
+    let claim = tx(&[OutPoint::new(warning.compute_txid(), 0)], 90, false);
+    f.chain.mine_with(vec![claim]);
+    assert!(!unanswered(&status(&f).await));
+
+    // The own Warning Tx raises no such alert.
+    let mut f = fixture(Party::Seller);
+    f.trade.txids.warning[1] = warning.compute_txid();
+    f.engine.track(TRADE, f.trade.clone());
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    f.chain.mine_with(vec![warning]);
+    assert!(!unanswered(&status(&f).await));
+}
+
+/// The alerts after the deposit and then each of `txs` are mined, in a block each.
+async fn alerts_after(f: &Fixture, txs: Vec<Transaction>) -> Vec<String> {
+    f.engine.track(TRADE, f.trade.clone());
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    for tx in txs {
+        f.chain.mine_with(vec![tx]);
+    }
+    status(f).await.alerts
+}
+
+#[tokio::test]
+async fn an_escrow_the_peer_takes_is_an_alert_and_the_answer_is_none() {
+    // The buyer's view. Its own Warning Tx is the first of the trade's, the peer's the second.
+    let mut f = fixture(Party::Buyer);
+    let warning = tx(&[f.trade.buyer_payout, f.trade.seller_payout], 50, false);
+    let escrow = OutPoint::new(warning.compute_txid(), 0);
+
+    // The peer's Warning Tx is not answered, and its Claim Tx takes the escrow.
+    f.trade.txids.warning[1] = warning.compute_txid();
+    let claim = tx(&[escrow], 90, false);
+    f.trade.txids.claim[1] = claim.compute_txid();
+    let alerts = alerts_after(&f, vec![warning.clone(), claim.clone()]).await;
+    let claimed = format!("Claim Tx {}", claim.compute_txid());
+    assert!(alerts.iter().any(|a| a.contains(&claimed)), "{alerts:?}");
+    assert!(
+        !alerts.iter().any(|a| a.contains("does not answer")),
+        "no answer is due any more: {alerts:?}"
+    );
+
+    // The Redirect Tx answers it: nothing to alert on.
+    let mut f = fixture(Party::Buyer);
+    f.trade.txids.warning[1] = warning.compute_txid();
+    let redirect = tx(&[escrow], 92, false);
+    f.trade.txids.redirect[0] = redirect.compute_txid();
+    let alerts = alerts_after(&f, vec![warning.clone(), redirect]).await;
+    assert_eq!(alerts, Vec::<String>::new());
+
+    // The own Warning Tx, whose escrow the peer takes on the key path.
+    let mut f = fixture(Party::Buyer);
+    f.trade.txids.warning[0] = warning.compute_txid();
+    let penalty = tx(&[escrow], 91, true);
+    let alerts = alerts_after(&f, vec![warning, penalty.clone()]).await;
+    let taken = format!("Penalty Tx {}", penalty.compute_txid());
+    assert!(alerts.iter().any(|a| a.contains(&taken)), "{alerts:?}");
+}
+
+#[tokio::test]
+async fn a_sync_that_changes_nothing_sends_no_snapshot() {
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let mut statuses = f.engine.subscribe(TRADE);
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    let first = statuses.borrow_and_update().clone().unwrap();
+    assert_eq!(first.revision, 1);
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert!(!statuses.has_changed().unwrap(), "same chain, no message");
+    f.chain.mine();
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert!(statuses.has_changed().unwrap());
+    assert_eq!(statuses.borrow().as_ref().unwrap().revision, 2);
+}
+
+#[tokio::test]
+async fn only_an_invalid_outcome_takes_an_entry_out_of_the_outbox() {
+    // ADR-0005 D6: every other outcome may change with the mempool, the policy or the tip.
+    use BroadcastOutcome as O;
+    for outcome in [
+        O::NotYetValid { retry_at_tip: None },
+        O::FeeTooLow,
+        O::Conflict,
+        O::MissingInputs,
+        O::PackagesUnsupported,
+        O::Unknown("timeout".to_owned()),
+    ] {
+        let f = fixture(Party::Seller);
+        f.chain.script_outcome(Some(outcome.clone()));
+        let entry = OutboxEntry {
+            trade_id: TRADE.to_owned(),
+            submission: Submission::Single(f.deposit.clone()),
+            parent_fee_rate: None,
+        };
+        f.engine.broadcast(entry.clone()).await.unwrap();
+        f.chain.mine();
+        f.engine.sync(&NO_KEYS).await.unwrap();
+        assert_eq!(f.outbox.entries(), vec![entry], "{outcome:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_subscriber_that_never_reads_holds_nothing_up_and_a_new_one_gets_the_latest() {
+    // INV-0005-09: snapshots, not a queue.
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let _never_read = f.engine.subscribe(TRADE);
+    for _ in 0..3 {
+        f.chain.mine();
+        f.engine.sync(&NO_KEYS).await.unwrap();
+    }
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    assert!(f.engine.broadcast(entry).await.unwrap().reached_network());
+    let late = f.engine.subscribe(TRADE);
+    let latest = late.borrow().clone().unwrap();
+    assert_eq!(
+        (latest.revision, latest.tip_height),
+        (3, f.chain.tip().height)
+    );
+}

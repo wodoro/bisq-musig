@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 use bdk_wallet::bitcoin::address::{NetworkChecked, NetworkUnchecked, NetworkValidation};
 use bdk_wallet::bitcoin::hashes::sha256;
 use bdk_wallet::bitcoin::{
-    Address, Amount, FeeRate, Network, Psbt, Script, ScriptBuf, TapSighash, Transaction, Txid,
-    XOnlyPublicKey,
+    Address, Amount, FeeRate, Network, OutPoint, Psbt, Script, ScriptBuf, TapSighash, Transaction,
+    Txid, XOnlyPublicKey,
 };
 use musig2::secp::{MaybeScalar, Point, Scalar};
 use musig2::{PartialSignature, PubNonce};
+use protocol::chain_watch::{ESCROW_VOUT, Party, TradeTxids};
 use protocol::multisig::{KeyCtx, KeyPair, PointExt as _, SigCtx};
 use protocol::receiver::{REDIRECT_TX_EXTRA_OUTPUTS, Receiver, ReceiverList};
 use protocol::script_paths;
@@ -24,6 +25,7 @@ use tracing::{info, instrument, warn};
 use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
+use crate::chain_engine::TrackedTrade;
 use crate::storage::{ByRef, ByVal, Storage};
 
 pub trait TradeModelStore {
@@ -184,13 +186,6 @@ pub struct ExchangedSigs<'a, S: Storage> {
     pub contractual_txids: Option<ContractualTxids>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the chain watcher that calls it (WP-06) is not written yet"
-    )
-)]
 #[derive(Debug, Eq, PartialEq)]
 pub enum PeerWarningTxResponse {
     Penalty(Transaction),
@@ -1050,6 +1045,120 @@ impl TradeModel {
         Ok(self.swap_tx.builder.signed_tx()?)
     }
 
+    /// Whether `tx` reveals the seller's key share for the buyer's payout through the adaptor
+    /// signature of its key-path spend of SP, which makes it the Swap Tx. Always false for the
+    /// seller. Reads only, so the chain engine can ask it of any spend.
+    pub fn reveals_sellers_share(&self, tx: &Transaction) -> bool {
+        let reveal = || -> Result<bool> {
+            let input_signature =
+                tx.find_key_spend_signature(self.deposit_tx.builder.seller_payout()?)?;
+            let secret = self
+                .swap_tx
+                .input_sig_ctx
+                .reveal_adaptor_secret(input_signature)?;
+            Ok(secret.base_point_mul() == *self.keys.buyer_payout_ctx.peers_key_share()?.pub_key())
+        };
+        self.am_buyer() && reveal().unwrap_or(false)
+    }
+
+    /// Whether the buyer holds the seller's key share for its payout, received in a cooperative
+    /// close or extracted from the Swap Tx. Always false for the seller.
+    pub fn has_sellers_share_for_my_output(&self) -> bool {
+        self.am_buyer()
+            && self
+                .keys
+                .buyer_payout_ctx
+                .peers_key_share()
+                .and_then(KeyPair::prv_key)
+                .is_ok()
+    }
+
+    /// The buyer's close from the seller's Swap Tx on chain (ADR-0001 D3 (c)): the share the
+    /// adaptor signature reveals completes the key of BP, which is imported into the wallet, and
+    /// the trade closes `Forced`. Safe to call again after a failure at any step: the share is
+    /// set at most once, and a Penalty Tx fee rate set earlier through `CloseTrade` is kept.
+    pub fn close_on_swap_tx(
+        &mut self,
+        swap_tx: &Transaction,
+        wallet: &mut dyn ProtocolWalletApi,
+    ) -> Result<()> {
+        if self.penalty_tx.builder.fee_rate().is_err() {
+            self.set_penalty_tx_fee_rate(None)?;
+        }
+        self.compute_unsigned_penalty_tx()?;
+        self.recover_seller_private_key_share_for_buyer_output(swap_tx)?;
+        self.aggregate_private_keys_for_my_output()?;
+        self.compute_signed_penalty_tx()?;
+        self.close_trade(ClosureType::Forced, wallet)?;
+        Ok(())
+    }
+
+    pub const fn is_closed(&self) -> bool {
+        matches!(self.state, TradeState::TradeClosed(_))
+    }
+
+    /// The chain engine's view of the trade (ADR-0005 D2): its txids, and the outpoints to watch
+    /// with their scripts. Available once the prepared txs and the deposit are built.
+    pub fn tracked_trade(&self, start_height: u32) -> Result<TrackedTrade> {
+        let deposit = self.deposit_tx.builder.psbt()?;
+        let buyer_payout = self.deposit_tx.builder.buyer_payout()?;
+        let seller_payout = self.deposit_tx.builder.seller_payout()?;
+        let mut scripts = BTreeMap::new();
+        let mut deposit_inputs = vec![];
+        for (txin, input) in deposit.unsigned_tx.input.iter().zip(&deposit.inputs) {
+            deposit_inputs.push(txin.previous_output);
+            if let Some(utxo) = &input.witness_utxo {
+                scripts.insert(txin.previous_output, utxo.script_pubkey.clone());
+            }
+        }
+        for payout in [buyer_payout, seller_payout] {
+            scripts.insert(payout.outpoint, payout.prevout.script_pubkey.clone());
+        }
+        let warnings = [
+            self.buyer_txs.warning.builder.unsigned_tx()?,
+            self.seller_txs.warning.builder.unsigned_tx()?,
+        ];
+        let warning = warnings.map(Transaction::compute_txid);
+        for (tx, txid) in warnings.iter().zip(warning) {
+            if let Some(escrow) = tx.output.get(ESCROW_VOUT as usize) {
+                scripts.insert(
+                    OutPoint::new(txid, ESCROW_VOUT),
+                    escrow.script_pubkey.clone(),
+                );
+            }
+        }
+        Ok(TrackedTrade {
+            me: if self.am_buyer() {
+                Party::Buyer
+            } else {
+                Party::Seller
+            },
+            txids: TradeTxids {
+                deposit: deposit.unsigned_tx.compute_txid(),
+                warning,
+                redirect: [
+                    *self.buyer_txs.redirect.builder.txid()?,
+                    *self.seller_txs.redirect.builder.txid()?,
+                ],
+                claim: [
+                    self.buyer_txs.claim.builder.unsigned_tx()?.compute_txid(),
+                    self.seller_txs.claim.builder.unsigned_tx()?.compute_txid(),
+                ],
+                custom_payout: self
+                    .custom_payout_tx
+                    .builder
+                    .psbt()
+                    .ok()
+                    .map(|p| p.unsigned_tx.compute_txid()),
+            },
+            deposit_inputs,
+            buyer_payout: buyer_payout.outpoint,
+            seller_payout: seller_payout.outpoint,
+            start_height,
+            scripts,
+        })
+    }
+
     pub fn recover_seller_private_key_share_for_buyer_output(&mut self, swap_tx: &Transaction) -> Result<()> {
         if self.am_buyer() {
             let swap_tx_input = self.deposit_tx.builder.seller_payout()?;
@@ -1109,13 +1218,6 @@ impl TradeModel {
     /// on the model as it is now, so call it again on every new block until a spend of the escrow
     /// confirms: a key share that arrives after the Warning Tx confirmed turns the answer into the
     /// Penalty Tx, which then replaces a Redirect Tx still in the mempool.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the chain watcher that calls it (WP-06) is not written yet"
-        )
-    )]
     pub fn response_to_peers_warning_tx(
         &self,
         penalty_fee_rate: FeeRate,
@@ -1139,6 +1241,11 @@ impl TradeModel {
         Ok(PeerWarningTxResponse::Redirect(
             my_txs.redirect.builder.signed_tx()?.clone(),
         ))
+    }
+
+    /// As [`Self::response_to_peers_warning_tx`], with the Penalty Tx at the prepared fee rate.
+    pub fn prepared_response_to_peers_warning_tx(&self) -> Result<PeerWarningTxResponse> {
+        self.response_to_peers_warning_tx(self.prepared_tx_fee_rate()?)
     }
 
     pub fn set_buyer_ready_to_release(&mut self) -> Result<bool> {
@@ -1180,11 +1287,11 @@ impl TradeModel {
                 self.import_my_payout_key(prv_key, wallet)?;
             }
             ClosureType::Forced => {
-                // TODO: As in the cooperative close, import the private key into the wallet,
-                //  not just check we've got it:
-                self.keys.my_payout_ctx_mut().aggregated_key()?.prv_key()?;
+                // The buyer, with the seller's share from the Swap Tx. As in the cooperative
+                // close, the key is imported first, so a failed import leaves the trade open.
+                let prv_key = *self.keys.my_payout_ctx_mut().aggregated_key()?.prv_key()?;
                 self.signed_penalty_tx()?;
-                // TODO: If forced closure, make sure we've seen the Swap Tx on the network.
+                self.import_my_payout_key(prv_key, wallet)?;
             }
             ClosureType::Custom => {
                 self.custom_payout_tx.builder.signed_tx()?;
@@ -1484,7 +1591,7 @@ pub enum ProtocolErrorKind {
 }
 
 #[cfg(test)]
-mod trade_tests;
+pub(crate) mod trade_tests;
 
 #[cfg(test)]
 mod tests {

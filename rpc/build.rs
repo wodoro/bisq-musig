@@ -73,6 +73,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serde_serialized_type("TxConfirmationStatus", &[
             hex("tx")
         ])
+        .serde_serialized_types(&["SubscribeTradeChainStatusRequest"])
+        .serde_serialized_type("TradeChainStatus", &[
+            rev_hex("depositTxId")
+        ])
+        .serde_serialized_type("TradeOutputSpend", &[
+            rev_hex("txId")
+        ])
         .serde_serialized_type("SwapTxSignatureResponse", &[
             redacted_opt_bytes("peerOutputPrvKeyShare")
         ])

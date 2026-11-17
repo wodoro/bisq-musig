@@ -4,19 +4,27 @@ use std::marker::{Send, Sync};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use bdk_wallet::bitcoin::{Amount, FeeRate, Network, Psbt, Txid, consensus};
+use bdk_wallet::bitcoin::hashes::Hash as _;
+use bdk_wallet::bitcoin::{Amount, FeeRate, Network, Psbt, Transaction, Txid, consensus};
 use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::serde_json;
+use chain::observe::Submission;
 use drop_stream::DropStreamExt as _;
-use futures_util::stream::{BoxStream, Stream, StreamExt as _, TryStream, TryStreamExt as _};
+use futures_util::stream::{self, BoxStream, Stream, StreamExt as _, TryStream, TryStreamExt as _};
+use protocol::chain_watch::{Party, SpendClass, WatchedOutput};
 use protocol::state::ClosureType;
 use serde::Serialize;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tonic::{Request, Response, Result, Status};
-use tracing::{Span, debug, error, instrument, trace, warn};
+use tracing::{Span, debug, error, instrument, trace};
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
-use crate::bmp_wallet_service::status_from;
+use crate::bmp_wallet_service::{BroadcastRejected, status_from};
+use crate::chain_driver::ChainDriver;
+use crate::chain_engine::{ChainEngine, OutboxEntry, TradeChainStatus};
 use crate::pb::convert::{CheckInSignedRange as _, SentNonceShares, TryProtoInto};
 pub use crate::pb::musigrpc::musig_server::MusigServer;
 use crate::pb::musigrpc::{
@@ -24,7 +32,8 @@ use crate::pb::musigrpc::{
     CustomPayoutPsbt, CustomPayoutPsbtRequest, DepositPsbt, DepositTxSignatureRequest,
     NonceSharesMessage, NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest,
     PubKeySharesRequest, PubKeySharesResponse, PublishDepositTxRequest,
-    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, SwapTxSignatureResponse,
+    SubscribeTradeChainStatusRequest, SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest,
+    SwapTxSignatureResponse, TradeChainStatus as TradeChainStatusProto, TradeOutputSpend,
     TxConfirmationStatus, musig_server,
 };
 pub use crate::pb::walletrpc::wallet_server::WalletServer;
@@ -41,16 +50,156 @@ use crate::wallet::{TxConfidence, WalletService};
 /// where [`trades_allowed_on`] is false, every trade fails with `FAILED_PRECONDITION`.
 #[derive(Default)]
 pub struct MusigImpl {
-    trade_models: TradeModelMemoryStore,
+    trade_models: Arc<TradeModelMemoryStore>,
     trade_wallet: Option<Arc<dyn TradeWallet>>,
+    chain_engine: Option<Arc<ChainEngine>>,
 }
 
 impl MusigImpl {
     pub fn with_trade_wallet(trade_wallet: Arc<dyn TradeWallet>) -> Self {
         Self {
-            trade_models: TradeModelMemoryStore::default(),
+            trade_models: Arc::default(),
             trade_wallet: Some(trade_wallet),
+            chain_engine: None,
         }
+    }
+
+    /// Adds the daemon's chain engine (ADR-0005): trades are tracked from `SignDepositTx`, the
+    /// txs the daemon broadcasts go through its outbox first, and a task syncs the engine every
+    /// `interval` and acts on what it sees. Must be called inside a multi-threaded Tokio runtime,
+    /// as the task's key import blocks, like the trade wallet's publish. The task runs
+    /// until the runtime ends, so its handle ends only if it panicked: a daemon should stop then,
+    /// rather than serve trades that nothing watches.
+    pub fn with_chain_engine(
+        mut self,
+        engine: Arc<ChainEngine>,
+        interval: Duration,
+    ) -> (Self, JoinHandle<()>) {
+        let driver = ChainDriver {
+            engine: Arc::clone(&engine),
+            trade_models: Arc::clone(&self.trade_models),
+            trade_wallet: self.trade_wallet.clone(),
+        };
+        let task = tokio::spawn(driver.run(interval));
+        self.chain_engine = Some(engine);
+        (self, task)
+    }
+
+    /// Has the engine, if any, watch a trade that `SignDepositTx` did not track, from the
+    /// engine's base height: the deposit may be in a block already, and no tx of a trade of this
+    /// run is below the base. Idempotent. `FAILED_PRECONDITION` before the trade has its txs.
+    fn track_trade(&self, trade_id: &str) -> Result<()> {
+        let Some(engine) = &self.chain_engine else {
+            return Ok(());
+        };
+        let trade_model = self.trade_model(trade_id)?;
+        if engine.is_tracking(trade_id) {
+            return Ok(());
+        }
+        let tracked = lock_trade_model(&trade_model)?
+            .tracked_trade(engine.base_height())
+            .map_err(|e| {
+                Status::failed_precondition(format!("the trade has no deposit to watch yet: {e}"))
+            })?;
+        engine.track(trade_id, tracked);
+        Ok(())
+    }
+
+    /// The tip to track a trade from at `SignDepositTx`: `None` without an engine or if the trade
+    /// is tracked already, `UNAVAILABLE` if the chain backend gives no tip.
+    async fn tracking_tip(&self, trade_id: &str) -> Result<Option<u32>> {
+        let Some(engine) = &self.chain_engine else {
+            return Ok(None);
+        };
+        if engine.is_tracking(trade_id) {
+            return Ok(None);
+        }
+        let tip = engine
+            .tip_height()
+            .await
+            .map_err(|e| Status::unavailable(format!("chain backend unavailable: {e}")))?;
+        Ok(Some(tip))
+    }
+
+    fn track_trade_from(&self, trade_id: &str, tip: u32) -> Result<()> {
+        let Some(engine) = &self.chain_engine else {
+            return Ok(());
+        };
+        let tracked = lock_trade_model(&*self.trade_model(trade_id)?)?
+            .tracked_trade(engine.watch_start(tip))?;
+        engine.track(trade_id, tracked);
+        Ok(())
+    }
+
+    /// Broadcasts a signed trade tx: into the engine's outbox first if there is an engine
+    /// (write-ahead, ADR-0005 D8), then through the trade wallet, which records it. The error
+    /// goes to the client, which may retry. A tx the node refused
+    /// ([`BroadcastRejected`]) leaves the outbox again only if `forget_if_refused`: the deposit,
+    /// whose peer signatures may be bad. Any other error leaves it queued, as the tx may be on the
+    /// network. A closing tx always stays queued, as the trade is already closed and the engine
+    /// must keep submitting it.
+    async fn broadcast_trade_tx(
+        &self,
+        trade_id: &str,
+        tx: &Transaction,
+        forget_if_refused: bool,
+    ) -> Result<Txid> {
+        let trade_wallet = self.trade_wallet()?;
+        let entry = OutboxEntry {
+            trade_id: trade_id.to_owned(),
+            submission: Submission::Single(tx.clone()),
+            parent_fee_rate: None,
+        };
+        // A tx already queued stays as it is until the network takes a version of it: a retry
+        // with other witnesses has the same txid, and must neither replace nor, if refused,
+        // remove the entry of the one that may have gone out.
+        let engine = match &self.chain_engine {
+            Some(engine) if !engine.is_queued(entry.txid()) => Some(engine),
+            _ => None,
+        };
+        if let Some(engine) = engine {
+            engine
+                .enqueue(&entry)
+                .map_err(|e| Status::internal(format!("outbox: {e}")))?;
+        }
+        let published = trade_wallet.publish(tx).await;
+        let refused =
+            matches!(&published, Err(e) if e.downcast_ref::<BroadcastRejected>().is_some());
+        if let (true, Some(engine), true) = (refused, engine, forget_if_refused) {
+            engine.forget(entry.txid());
+        }
+        if let (Ok(txid), Some(engine)) = (&published, &self.chain_engine) {
+            // The version to resubmit is the one the node took, not a first one whose
+            // broadcast had an unknown outcome and whose witnesses may be bad.
+            if let Err(e) = engine.requeue(&entry) {
+                error!(trade_id, %txid, error = %e, "The accepted tx could not be requeued.");
+            }
+        }
+        published.map_err(|e| status_from(&e))
+    }
+
+    /// Puts a closing tx into the engine's outbox, if there is an engine and it is not queued
+    /// yet. Called in the step that closes the trade, under its lock: a request cancelled after
+    /// that step must not leave a closed trade whose tx nothing resubmits (ADR-0005 D8).
+    fn queue_closing_tx(
+        engine: Option<&ChainEngine>,
+        trade_id: &str,
+        tx: &Transaction,
+    ) -> Result<()> {
+        let Some(engine) = engine else {
+            return Ok(());
+        };
+        let entry = OutboxEntry {
+            trade_id: trade_id.to_owned(),
+            submission: Submission::Single(tx.clone()),
+            parent_fee_rate: None,
+        };
+        if engine.is_queued(entry.txid()) {
+            return Ok(());
+        }
+        engine
+            .enqueue(&entry)
+            .map_err(|e| Status::internal(format!("outbox: {e}")))
     }
 
     fn trade_wallet(&self) -> Result<&Arc<dyn TradeWallet>> {
@@ -135,8 +284,8 @@ fn lock_trade_model(trade_model: &Mutex<TradeModel>) -> Result<MutexGuard<'_, Tr
 ///   through an RPC (RP-04); no RPC unlocks a coin today;
 /// - a replaced or dropped deposit is noticed, reported to the client, and its wallet record and
 ///   coin reservation released (RW-02);
-/// - forced and custom closes broadcast what they sign, or are refused (RD-19), and the
-///   client-supplied `swap_tx` of `CloseTrade` is no longer accepted in a release build (SR-21);
+/// - the client-supplied `swap_tx` of `CloseTrade` is no longer accepted in a release build
+///   (SR-21);
 /// - the gRPC port is authenticated (SR-23);
 /// - the daemon checks the deposit's confirmation before it releases a key share, or the protocol
 ///   ADR records that the client owns that check (BT-01);
@@ -147,6 +296,10 @@ fn lock_trade_model(trade_model: &Mutex<TradeModel>) -> Result<MutexGuard<'_, Tr
 ///   fee-bumping child of the Redirect Tx anchor is built as a TRUC child (version 3, at most 1000
 ///   vB), and the daemon checks at runtime that its node relays TRUC txs (Bitcoin Core 28+) and the
 ///   prepared tx fee floor (`MIN_FEE_RATE`);
+/// - a chain engine watches every open trade on the default compact-filter backend (ADR-0005 D3
+///   (a)), not only behind `--chain-watch` on a Bitcoin Core node, and its outbox survives a
+///   restart (D8, WP-03);
+/// - the Warning Tx can be fee-bumped by a CPFP child from a reserved coin (RW-31, ADR-0003);
 /// - a peer's confirmed Warning Tx is answered by the chain watcher (WP-06) from every state, so
 ///   the known gaps of INV-0001-21 (b)(d) in `protocol::state` are closed (ADR-0004);
 /// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8, WP-10), without
@@ -286,7 +439,13 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<DepositTxSignatureRequest>,
     ) -> Result<Response<DepositPsbt>> {
-        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+        let trade_id = request.get_ref().trade_id.clone();
+        // The tip is read before the trade changes, so a chain backend without one fails the
+        // call with nothing done. The trade is tracked from it once signed, on both sides, before
+        // the client can publish the deposit (the side that does not publish never calls
+        // PublishDepositTx, and a later tip would miss the deposit's block).
+        let tracking_tip = self.tracking_tip(&trade_id).await?;
+        let response = self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             let peers_partial_signatures = request.peers_partial_signatures
                 .ok_or_else(|| Status::not_found("missing request.peers_partial_signatures"))?;
             if trade_model.am_buyer() {
@@ -303,7 +462,16 @@ impl musig_server::Musig for MusigImpl {
             let deposit_psbt = trade_model.deposit_psbt()?;
 
             Ok(DepositPsbt { deposit_psbt: deposit_psbt.serialize() })
-        }).await
+        }).await?;
+        if let Some(tip) = tracking_tip {
+            // The trade is signed, so the response must reach the client. A failure here is a
+            // bug; PublishDepositTx and SubscribeTradeChainStatus track the trade from the
+            // engine's base height instead.
+            if let Err(e) = self.track_trade_from(&trade_id, tip) {
+                error!(trade_id, error = %e, "The signed trade could not be tracked.");
+            }
+        }
+        Ok(response)
     }
 
     type PublishDepositTxStream = TracedResultStream<TxConfirmationStatus>;
@@ -324,10 +492,10 @@ impl musig_server::Musig for MusigImpl {
             let deposit_tx = lock_trade_model(&trade_model)?
                 .signed_deposit_tx_with(peers_deposit_psbt.clone())?;
             // Broadcast before returning, as the client need not consume the stream.
-            let txid = trade_wallet
-                .publish(&deposit_tx)
-                .await
-                .map_err(|e| status_from(&e))?;
+            self.track_trade(&request.trade_id)?;
+            let txid = self
+                .broadcast_trade_tx(&request.trade_id, &deposit_tx, true)
+                .await?;
             // Only signatures the network accepted are kept.
             lock_trade_model(&trade_model)?.combine_deposit_psbts(peers_deposit_psbt)?;
 
@@ -358,6 +526,30 @@ impl musig_server::Musig for MusigImpl {
                     .box_traced(),
             )
         })
+    }
+
+    type SubscribeTradeChainStatusStream = TracedResultStream<TradeChainStatusProto>;
+
+    #[instrument(skip_all)]
+    async fn subscribe_trade_chain_status(
+        &self,
+        request: Request<SubscribeTradeChainStatusRequest>,
+    ) -> Result<Response<Self::SubscribeTradeChainStatusStream>> {
+        handle_request_async(request, |request| async move {
+            let engine = self.chain_engine.as_ref().ok_or_else(|| {
+                Status::failed_precondition(
+                    "no chain engine configured; start musigd with --chain-watch",
+                )
+            })?;
+            self.track_trade(&request.trade_id)?;
+            let statuses = engine.subscribe(&request.trade_id);
+            let trade_id = request.trade_id;
+
+            Ok(chain_status_stream(statuses)
+                .on_drop(move || debug!(trade_id, "Trade chain status stream has been dropped."))
+                .box_traced())
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -391,7 +583,9 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<CloseTradeRequest>,
     ) -> Result<Response<CloseTradeResponse>> {
-        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+        let trade_id = request.get_ref().trade_id.clone();
+        let engine = self.chain_engine.clone();
+        let response = self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             let penalty_tx_fee_rate = request.penalty_tx_fee_rate.map(u64::check_in_signed_range).transpose()?;
             trade_model.set_penalty_tx_fee_rate(penalty_tx_fee_rate.map(FeeRate::from_sat_per_kwu))?;
             trade_model.compute_unsigned_penalty_tx()?;
@@ -411,10 +605,7 @@ impl musig_server::Musig for MusigImpl {
             } else {
                 // Peer unresponsive -- force-close our trade by publishing the swap tx. For seller only.
                 trade_model.close_trade(ClosureType::Forced, wallet)?;
-                trade_model.signed_swap_tx()?;
-
-                // TODO: Implement broadcast (RD-19). Until then only the response carries the tx.
-                warn!("Forced close: the swap tx was NOT broadcast.");
+                Self::queue_closing_tx(engine.as_deref(), &request.trade_id, trade_model.signed_swap_tx()?)?;
             }
             let my_prv_key_share = trade_model.my_private_key_share_for_peer_output().ok();
             // We could use `oneof` in the proto for these fields, instead of a (wire-compatible)
@@ -427,7 +618,17 @@ impl musig_server::Musig for MusigImpl {
                 swap_tx: swap_tx.map(consensus::serialize),
                 penalty_tx: penalty_tx.map(consensus::serialize),
             })
-        }).await
+        }).await?;
+        if response.get_ref().swap_tx.is_some() {
+            // The seller's forced close: the Swap Tx, queued as the trade closed, goes out now,
+            // after the wallet lock is released, as publishing takes it. A retry of the close
+            // broadcasts it again.
+            let swap_tx = lock_trade_model(&*self.trade_model(&trade_id)?)?
+                .signed_swap_tx()?
+                .clone();
+            self.broadcast_trade_tx(&trade_id, &swap_tx, false).await?;
+        }
+        Ok(response)
     }
 
     #[instrument(skip_all)]
@@ -458,19 +659,101 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<CustomCloseTradeRequest>,
     ) -> Result<Response<CustomCloseTradeResponse>> {
-        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+        let trade_id = request.get_ref().trade_id.clone();
+        let engine = self.chain_engine.clone();
+        let response = self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             let peers_psbt = request.peers_custom_payout_psbt.try_proto_into()?;
             trade_model.combine_custom_payout_psbts(peers_psbt)?;
             // Sign custom payout PSBT again to finalize it:
             trade_model.sign_custom_payout_psbt(wallet)?;
             trade_model.close_trade(ClosureType::Custom, wallet)?;
             let custom_payout_tx = trade_model.signed_custom_payout_tx()?;
-
-            // TODO: Implement broadcast (RD-19). Until then only the response carries the tx.
-            warn!("Custom close: the custom payout tx was NOT broadcast.");
+            if let Some(engine) = &engine {
+                engine.set_custom_payout(&request.trade_id, custom_payout_tx.compute_txid());
+            }
+            Self::queue_closing_tx(engine.as_deref(), &request.trade_id, &custom_payout_tx)?;
 
             Ok(CustomCloseTradeResponse { custom_payout_tx: consensus::serialize(&custom_payout_tx) })
-        }).await
+        }).await?;
+        let custom_payout_tx =
+            lock_trade_model(&*self.trade_model(&trade_id)?)?.signed_custom_payout_tx()?;
+        self.broadcast_trade_tx(&trade_id, &custom_payout_tx, false)
+            .await?;
+        Ok(response)
+    }
+}
+
+/// The engine's snapshots of a trade's chain status, the latest at once, then one per sync that
+/// changed it, until the client drops the stream (ADR-0005 D5). Nothing is sent before the first
+/// sync after the trade was tracked.
+fn chain_status_stream(
+    mut statuses: watch::Receiver<Option<TradeChainStatus>>,
+) -> impl Stream<Item = Result<TradeChainStatusProto>> {
+    statuses.mark_changed();
+    stream::unfold(statuses, |mut statuses| async move {
+        loop {
+            statuses.changed().await.ok()?;
+            let status = statuses
+                .borrow_and_update()
+                .as_ref()
+                .map(chain_status_proto);
+            if let Some(status) = status {
+                return Some((Ok(status), statuses));
+            }
+        }
+    })
+}
+
+fn chain_status_proto(status: &TradeChainStatus) -> TradeChainStatusProto {
+    TradeChainStatusProto {
+        revision: status.revision,
+        tip_height: status.tip_height,
+        deposit_tx_id: status.deposit.txid.to_byte_array().to_vec(),
+        deposit_confirmations: status.deposit.confirmations,
+        spends: status
+            .spends
+            .iter()
+            .map(|spend| TradeOutputSpend {
+                watched_output: watched_output_name(spend.watched).to_owned(),
+                spend_class: spend_class_name(spend.class).to_owned(),
+                tx_id: spend.txid.to_byte_array().to_vec(),
+                num_confirmations: spend.confirmations,
+            })
+            .collect(),
+        alerts: status.alerts.clone(),
+    }
+}
+
+/// The wire name of a watched output, which clients match on: never derived from Rust names.
+const fn watched_output_name(watched: WatchedOutput) -> &'static str {
+    match watched {
+        WatchedOutput::DepositInput => "DepositInput",
+        WatchedOutput::BuyerPayout => "BuyerPayout",
+        WatchedOutput::SellerPayout => "SellerPayout",
+        WatchedOutput::Escrow(Party::Buyer) => "Escrow(Buyer)",
+        WatchedOutput::Escrow(Party::Seller) => "Escrow(Seller)",
+    }
+}
+
+/// The wire name of a spend class, which clients match on: never derived from Rust names.
+const fn spend_class_name(class: SpendClass) -> &'static str {
+    use Party::{Buyer, Seller};
+    match class {
+        SpendClass::Deposit => "Deposit",
+        SpendClass::DepositConflicted => "DepositConflicted",
+        SpendClass::Warning(Buyer) => "Warning(Buyer)",
+        SpendClass::Warning(Seller) => "Warning(Seller)",
+        SpendClass::CustomPayout => "CustomPayout",
+        SpendClass::Swap => "Swap",
+        SpendClass::PayoutSweep(Buyer) => "PayoutSweep(Buyer)",
+        SpendClass::PayoutSweep(Seller) => "PayoutSweep(Seller)",
+        SpendClass::Redirect(Buyer) => "Redirect(Buyer)",
+        SpendClass::Redirect(Seller) => "Redirect(Seller)",
+        SpendClass::Claim(Buyer) => "Claim(Buyer)",
+        SpendClass::Claim(Seller) => "Claim(Seller)",
+        SpendClass::Penalty(Buyer) => "Penalty(Buyer)",
+        SpendClass::Penalty(Seller) => "Penalty(Seller)",
+        SpendClass::UnknownSpend => "UnknownSpend",
     }
 }
 
@@ -681,13 +964,16 @@ where
 #[cfg(test)]
 mod tests {
     use bdk_wallet::bitcoin::absolute::LockTime;
-    use bdk_wallet::bitcoin::hashes::Hash as _;
     use bdk_wallet::bitcoin::transaction::Version;
     use bdk_wallet::bitcoin::{BlockHash, Transaction};
     use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
 
     use super::*;
+    use crate::bmp_wallet_service::{BroadcastFailed, RecordFailed};
+    use crate::chain_engine::{MemoryOutbox, Outbox as _};
+    use crate::pb::musigrpc::musig_server::Musig as _;
     use crate::protocol::Role;
+    use crate::trade_wallet::TradeWalletGuard;
     use crate::wallet::WalletTx;
 
     fn confidence(
@@ -761,5 +1047,554 @@ mod tests {
         assert_eq!(height(confirmed_at(100), 3, None), Some((102, 3)));
         // A confirmed tx without confirmations is inconsistent, so it is not reported.
         assert_eq!(height(confirmed_at(100), 0, Some(100)), None);
+    }
+
+    /// Makes a `publish` error from the txid.
+    type PublishError = fn(Txid) -> anyhow::Error;
+
+    /// A trade wallet whose `publish` fails with the error its function makes from the txid.
+    struct FailingPublish(PublishError);
+
+    #[tonic::async_trait]
+    impl TradeWallet for FailingPublish {
+        async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>> {
+            anyhow::bail!("no wallet in this test")
+        }
+
+        fn network(&self) -> Network {
+            Network::Regtest
+        }
+
+        fn tip_height(&self) -> Option<u32> {
+            None
+        }
+
+        async fn publish(&self, tx: &Transaction) -> anyhow::Result<Txid> {
+            Err((self.0)(tx.compute_txid()))
+        }
+
+        fn tx_confidence_stream(&self, _: Txid) -> BoxStream<'static, Option<TxConfidence>> {
+            stream::empty().boxed()
+        }
+    }
+
+    /// A trade wallet whose `publish` checks that the tx is queued in the engine first.
+    struct QueuedFirst(Arc<ChainEngine>);
+
+    #[tonic::async_trait]
+    impl TradeWallet for QueuedFirst {
+        async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>> {
+            anyhow::bail!("no wallet in this test")
+        }
+
+        fn network(&self) -> Network {
+            Network::Regtest
+        }
+
+        fn tip_height(&self) -> Option<u32> {
+            None
+        }
+
+        async fn publish(&self, tx: &Transaction) -> anyhow::Result<Txid> {
+            let txid = tx.compute_txid();
+            anyhow::ensure!(
+                self.0.is_queued(txid),
+                "{txid} published before it was queued"
+            );
+            Ok(txid)
+        }
+
+        fn tx_confidence_stream(&self, _: Txid) -> BoxStream<'static, Option<TxConfidence>> {
+            stream::empty().boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_tx_is_in_the_outbox_before_the_wallet_publishes_it() {
+        // INV-0005-11 on the path musigd takes for the deposit and every closing tx.
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn::default()],
+            output: vec![],
+        };
+        for forget_if_refused in [true, false] {
+            // A fresh engine each time, so that the tx is not queued already.
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let engine = Arc::new(ChainEngine::new(
+                Arc::clone(&chain) as _,
+                chain,
+                Arc::new(MemoryOutbox::default()),
+                0,
+            ));
+            let musig = MusigImpl {
+                trade_models: Arc::default(),
+                trade_wallet: Some(Arc::new(QueuedFirst(Arc::clone(&engine)))),
+                chain_engine: Some(Arc::clone(&engine)),
+            };
+            let published = musig
+                .broadcast_trade_tx("trade", &tx, forget_if_refused)
+                .await;
+            assert_eq!(published.ok(), Some(tx.compute_txid()));
+            assert!(
+                engine.is_queued(tx.compute_txid()),
+                "stays queued until final"
+            );
+        }
+    }
+
+    fn chain_error() -> chain::ChainApiError {
+        chain::ChainApiError::backend(std::io::Error::other("node error"))
+    }
+
+    #[tokio::test]
+    async fn a_deposit_leaves_the_outbox_only_if_the_node_refused_it() {
+        // INV-0005-11: a tx that may be on the network stays queued for resubmission.
+        let cases: [(PublishError, bool); 3] = [
+            (
+                |txid| {
+                    BroadcastRejected {
+                        txid,
+                        source: chain_error(),
+                    }
+                    .into()
+                },
+                false,
+            ),
+            (
+                |txid| {
+                    BroadcastFailed {
+                        txid,
+                        source: chain_error(),
+                    }
+                    .into()
+                },
+                true,
+            ),
+            (
+                |txid| {
+                    RecordFailed {
+                        txid,
+                        source: wallet::error::WalletErrorKind::TransactionNotFound(txid),
+                    }
+                    .into()
+                },
+                true,
+            ),
+        ];
+        for (error, stays_queued) in cases {
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let engine = Arc::new(ChainEngine::new(
+                Arc::clone(&chain) as _,
+                chain,
+                Arc::new(MemoryOutbox::default()),
+                0,
+            ));
+            let musig = MusigImpl {
+                trade_models: Arc::default(),
+                trade_wallet: Some(Arc::new(FailingPublish(error))),
+                chain_engine: Some(Arc::clone(&engine)),
+            };
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![],
+                output: vec![],
+            };
+            for forget_if_refused in [true, false] {
+                let published = musig
+                    .broadcast_trade_tx("trade", &tx, forget_if_refused)
+                    .await;
+                assert!(published.is_err());
+                let queued = engine.is_queued(tx.compute_txid());
+                assert_eq!(queued, stays_queued || !forget_if_refused, "{published:?}");
+                engine.forget(tx.compute_txid());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_chain_status_needs_a_chain_engine() {
+        let musig = MusigImpl {
+            trade_models: Arc::default(),
+            trade_wallet: None,
+            chain_engine: None,
+        };
+        let request = Request::new(SubscribeTradeChainStatusRequest {
+            trade_id: "trade".to_owned(),
+        });
+        let Err(status) = musig.subscribe_trade_chain_status(request).await else {
+            panic!("no stream without an engine");
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// A chain backend that never gives a tip.
+    struct NoChain;
+
+    impl chain::observe::ChainSource for NoChain {
+        fn tip(
+            &self,
+        ) -> chain::observe::BoxFuture<'_, Result<chain::observe::BlockRef, chain::ChainApiError>>
+        {
+            Box::pin(async { Err(chain_error()) })
+        }
+
+        fn header(
+            &self,
+            _: u32,
+        ) -> chain::observe::BoxFuture<
+            '_,
+            Result<Option<chain::observe::HeaderRef>, chain::ChainApiError>,
+        > {
+            Box::pin(async { Err(chain_error()) })
+        }
+
+        fn block_txs<'a>(
+            &'a self,
+            _: chain::observe::BlockRef,
+            _: &'a [bdk_wallet::bitcoin::ScriptBuf],
+        ) -> chain::observe::BoxFuture<'a, Result<Vec<Transaction>, chain::ChainApiError>> {
+            Box::pin(async { Err(chain_error()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_deposit_tx_fails_before_any_change_when_the_chain_has_no_tip() {
+        let musig = MusigImpl {
+            trade_models: Arc::default(),
+            trade_wallet: Some(Arc::new(FailingPublish(|_| anyhow::anyhow!("unused")))),
+            chain_engine: Some(Arc::new(ChainEngine::new(
+                Arc::new(NoChain),
+                Arc::new(chain::mock::MockChain::new()),
+                Arc::new(MemoryOutbox::default()),
+                0,
+            ))),
+        };
+        let trade_id = "no-tip";
+        assert!(musig.trade_models.add_trade_model(TradeModel::new(
+            trade_id.to_owned(),
+            Role::SellerAsMaker,
+            Network::Regtest,
+        )));
+        let err = musig
+            .sign_deposit_tx(Request::new(DepositTxSignatureRequest {
+                trade_id: trade_id.to_owned(),
+                peers_partial_signatures: None,
+            }))
+            .await
+            .expect_err("no tip, no signing");
+        // The handler, which would lock the wallet and change the trade, never ran.
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_trade_first_watched_after_its_deposit_confirmed_still_sees_the_deposit() {
+        // SignDepositTx did not track the trade (a bug path): a later subscription tracks it
+        // from the engine's base height, so the deposit's block is not missed.
+        let trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
+        let (buyer, seller) = (trade.buyer.model, trade.seller.model);
+        let deposit_tx = buyer
+            .signed_deposit_tx_with(seller.deposit_psbt().unwrap().clone())
+            .unwrap();
+        // `Trade` names each model after its role.
+        let trade_id = "BuyerAsMaker".to_owned();
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            Arc::clone(&chain) as _,
+            Arc::new(MemoryOutbox::default()),
+            chain.tip().height,
+        ));
+        chain.mine_with(vec![deposit_tx]);
+        chain.mine_blocks(10);
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(buyer));
+        let musig = MusigImpl {
+            trade_models: Arc::clone(&trade_models),
+            trade_wallet: None,
+            chain_engine: Some(Arc::clone(&engine)),
+        };
+        let request = Request::new(SubscribeTradeChainStatusRequest {
+            trade_id: trade_id.clone(),
+        });
+        musig.subscribe_trade_chain_status(request).await.unwrap();
+        let driver = ChainDriver {
+            engine: Arc::clone(&engine),
+            trade_models,
+            trade_wallet: None,
+        };
+        driver.sync_once().await.unwrap();
+        let status = engine.subscribe(&trade_id).borrow().clone().unwrap();
+        assert_eq!(status.deposit.confirmations, 11);
+    }
+
+    #[tokio::test]
+    async fn an_early_or_unknown_subscription_is_refused_before_any_chain_call() {
+        let musig = MusigImpl {
+            trade_models: Arc::default(),
+            trade_wallet: None,
+            chain_engine: Some(Arc::new(ChainEngine::new(
+                Arc::new(NoChain),
+                Arc::new(chain::mock::MockChain::new()),
+                Arc::new(MemoryOutbox::default()),
+                0,
+            ))),
+        };
+        let subscribe = |trade_id: &str| {
+            musig.subscribe_trade_chain_status(Request::new(SubscribeTradeChainStatusRequest {
+                trade_id: trade_id.to_owned(),
+            }))
+        };
+        // A chain call would fail with UNAVAILABLE.
+        let Err(status) = subscribe("unknown").await else {
+            panic!("no such trade");
+        };
+        assert_eq!(status.code(), tonic::Code::NotFound, "{status}");
+        assert!(musig.trade_models.add_trade_model(TradeModel::new(
+            "early".to_owned(),
+            Role::SellerAsMaker,
+            Network::Regtest,
+        )));
+        let Err(status) = subscribe("early").await else {
+            panic!("nothing to watch yet");
+        };
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+    }
+
+    /// A trade wallet over a test wallet, whose first `publish` has an unknown outcome.
+    struct FirstPublishFails {
+        wallet: tokio::sync::Mutex<crate::protocol::trade_tests::TestWallet>,
+        failed: std::sync::atomic::AtomicBool,
+    }
+
+    #[tonic::async_trait]
+    impl TradeWallet for FirstPublishFails {
+        async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>> {
+            Ok(tokio::sync::MutexGuard::map(
+                self.wallet.lock().await,
+                |wallet| wallet as &mut (dyn ProtocolWalletApi + Send),
+            ))
+        }
+
+        fn network(&self) -> Network {
+            Network::Regtest
+        }
+
+        fn tip_height(&self) -> Option<u32> {
+            None
+        }
+
+        async fn publish(&self, tx: &Transaction) -> anyhow::Result<Txid> {
+            let txid = tx.compute_txid();
+            if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(txid);
+            }
+            Err(BroadcastFailed {
+                txid,
+                source: chain_error(),
+            }
+            .into())
+        }
+
+        fn tx_confidence_stream(&self, _: Txid) -> BoxStream<'static, Option<TxConfidence>> {
+            stream::empty().boxed()
+        }
+    }
+
+    /// The seller's side of a trade whose Swap Tx is signed, over an engine on a mock chain.
+    fn seller_ready_to_close(
+        ready_to_release: bool,
+    ) -> (MusigImpl, Arc<ChainEngine>, Arc<MemoryOutbox>) {
+        let trade = crate::protocol::trade_tests::trade_with_signed_swap_tx().unwrap();
+        let mut seller = trade.seller;
+        if ready_to_release {
+            seller.model.set_seller_ready_to_release().unwrap();
+        }
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let outbox = Arc::new(MemoryOutbox::default());
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            chain,
+            Arc::clone(&outbox) as _,
+            0,
+        ));
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(seller.model));
+        let musig = MusigImpl {
+            trade_models,
+            trade_wallet: Some(Arc::new(FirstPublishFails {
+                wallet: tokio::sync::Mutex::new(seller.wallet),
+                failed: std::sync::atomic::AtomicBool::new(false),
+            })),
+            chain_engine: Some(Arc::clone(&engine)),
+        };
+        (musig, engine, outbox)
+    }
+
+    /// `CloseTrade` without the peer's key share or a Swap Tx: the seller's forced close.
+    fn forced_close() -> Request<CloseTradeRequest> {
+        // `Trade` names each model after its role.
+        Request::new(CloseTradeRequest {
+            trade_id: "SellerAsTaker".to_owned(),
+            ..CloseTradeRequest::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_forced_close_queues_the_swap_tx_as_it_closes_and_a_retry_publishes_it() {
+        // INV-0005-11 on the handler: the state change and the queue entry are one step.
+        let (musig, engine, outbox) = seller_ready_to_close(true);
+        let err = musig
+            .close_trade(forced_close())
+            .await
+            .expect_err("the first publish has an unknown outcome");
+        assert_ne!(err.code(), tonic::Code::Ok);
+        let model = musig.trade_model("SellerAsTaker").unwrap();
+        let swap_txid = {
+            let model = model.lock().unwrap();
+            assert!(model.is_closed(), "closed before the broadcast");
+            model.signed_swap_tx().unwrap().compute_txid()
+        };
+        assert!(
+            engine.is_queued(swap_txid),
+            "queued for the engine all the same"
+        );
+
+        let retried = musig
+            .close_trade(forced_close())
+            .await
+            .unwrap()
+            .into_inner();
+        let swap_tx: Transaction =
+            consensus::deserialize(&retried.swap_tx.expect("the Swap Tx")).unwrap();
+        assert_eq!(swap_tx.compute_txid(), swap_txid);
+        assert_eq!(outbox.entries().len(), 1, "queued once");
+    }
+
+    #[tokio::test]
+    async fn the_outbox_keeps_the_version_of_a_tx_that_the_node_took() {
+        // A first deposit with bad peer signatures went out with an unknown outcome; the retry
+        // with good ones has the same txid and is the one to resubmit.
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let outbox = Arc::new(MemoryOutbox::default());
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            chain,
+            Arc::clone(&outbox) as _,
+            0,
+        ));
+        let musig = MusigImpl {
+            trade_models: Arc::default(),
+            trade_wallet: Some(Arc::new(FirstPublishFails {
+                wallet: tokio::sync::Mutex::new(crate::protocol::trade_tests::TestWallet::funded(
+                    0,
+                )),
+                failed: std::sync::atomic::AtomicBool::new(false),
+            })),
+            chain_engine: Some(Arc::clone(&engine)),
+        };
+        let with_witness = |byte| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                witness: bdk_wallet::bitcoin::Witness::from_slice(&[[byte; 64]]),
+                ..Default::default()
+            }],
+            output: vec![],
+        };
+        let (bad, good) = (with_witness(1), with_witness(2));
+        assert_eq!(bad.compute_txid(), good.compute_txid());
+        assert!(musig.broadcast_trade_tx("trade", &bad, true).await.is_err());
+        musig
+            .broadcast_trade_tx("trade", &good, true)
+            .await
+            .unwrap();
+        let queued: Vec<_> = outbox.entries().into_iter().map(|e| e.submission).collect();
+        assert_eq!(queued, vec![Submission::Single(good)]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_forced_close_queues_nothing() {
+        let (musig, _, outbox) = seller_ready_to_close(false);
+        musig
+            .close_trade(forced_close())
+            .await
+            .expect_err("not ready to release");
+        assert_eq!(outbox.entries(), vec![]);
+    }
+
+    #[test]
+    fn spend_names_on_the_wire_are_pinned() {
+        use Party::{Buyer, Seller};
+        let outputs = [
+            (WatchedOutput::DepositInput, "DepositInput"),
+            (WatchedOutput::BuyerPayout, "BuyerPayout"),
+            (WatchedOutput::SellerPayout, "SellerPayout"),
+            (WatchedOutput::Escrow(Buyer), "Escrow(Buyer)"),
+            (WatchedOutput::Escrow(Seller), "Escrow(Seller)"),
+        ];
+        for (output, name) in outputs {
+            assert_eq!(watched_output_name(output), name);
+        }
+        let classes = [
+            (SpendClass::Deposit, "Deposit"),
+            (SpendClass::DepositConflicted, "DepositConflicted"),
+            (SpendClass::Warning(Buyer), "Warning(Buyer)"),
+            (SpendClass::Warning(Seller), "Warning(Seller)"),
+            (SpendClass::CustomPayout, "CustomPayout"),
+            (SpendClass::Swap, "Swap"),
+            (SpendClass::PayoutSweep(Buyer), "PayoutSweep(Buyer)"),
+            (SpendClass::PayoutSweep(Seller), "PayoutSweep(Seller)"),
+            (SpendClass::Redirect(Buyer), "Redirect(Buyer)"),
+            (SpendClass::Redirect(Seller), "Redirect(Seller)"),
+            (SpendClass::Claim(Buyer), "Claim(Buyer)"),
+            (SpendClass::Claim(Seller), "Claim(Seller)"),
+            (SpendClass::Penalty(Buyer), "Penalty(Buyer)"),
+            (SpendClass::Penalty(Seller), "Penalty(Seller)"),
+            (SpendClass::UnknownSpend, "UnknownSpend"),
+        ];
+        for (class, name) in classes {
+            assert_eq!(spend_class_name(class), name);
+        }
+    }
+
+    #[test]
+    fn the_chain_status_on_the_wire_carries_no_tx_and_no_witness() {
+        // INV-0005-29, for the status mapping: a spend's tx stays in the daemon.
+        use prost::Message as _;
+        let witness_element = [0x5a; 64];
+        let spending_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                witness: bdk_wallet::bitcoin::Witness::from_slice(&[witness_element]),
+                ..Default::default()
+            }],
+            output: vec![],
+        };
+        let txid = spending_tx.compute_txid();
+        let status = TradeChainStatus {
+            revision: 3,
+            tip_height: 7,
+            deposit: crate::chain_engine::TxChainStatus {
+                txid: Txid::all_zeros(),
+                confirmations: 1,
+                block_height: Some(7),
+            },
+            spends: vec![crate::chain_engine::SpendStatus {
+                watched: WatchedOutput::SellerPayout,
+                class: SpendClass::Swap,
+                tx: Arc::new(spending_tx.clone()),
+                txid,
+                confirmations: 1,
+            }],
+            alerts: vec![],
+        };
+        let wire = chain_status_proto(&status).encode_to_vec();
+        let contains = |needle: &[u8]| wire.windows(needle.len()).any(|w| w == needle);
+        assert!(!contains(&witness_element), "no witness");
+        assert!(!contains(&consensus::serialize(&spending_tx)), "no raw tx");
+        assert!(contains(&txid.to_byte_array()), "the txid, as 32 bytes");
     }
 }

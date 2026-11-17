@@ -48,13 +48,13 @@ pub(super) const SECURITY_DEPOSIT: Amount = Amount::from_sat(30_000);
 pub(super) const FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(2_500);
 
 /// A wallet holding one confirmed coin, which accepts key imports (`Wallet` itself panics).
-pub(super) struct TestWallet {
+pub(crate) struct TestWallet {
     wallet: Wallet,
     pub(super) imported_keys: Vec<Scalar>,
 }
 
 impl TestWallet {
-    fn funded(keychain: u32) -> Self {
+    pub(crate) fn funded(keychain: u32) -> Self {
         Self::with_coin(keychain, |script_pubkey| {
             let funding_tx = Transaction {
                 version: Version::TWO,
@@ -183,9 +183,9 @@ impl ProtocolWalletApi for TestWallet {
     }
 }
 
-pub(super) struct Trader {
-    pub(super) model: TradeModel,
-    pub(super) wallet: TestWallet,
+pub(crate) struct Trader {
+    pub(crate) model: TradeModel,
+    pub(crate) wallet: TestWallet,
     /// The fee rate the client passes for the prepared txs.
     pub(super) prepared_fee_rate: FeeRate,
 }
@@ -312,9 +312,9 @@ pub(super) fn receivers(available_msat: u64) -> Vec<Receiver> {
 }
 
 /// Both traders of a trade, after `InitTrade`.
-pub(super) struct Trade {
-    pub(super) buyer: Trader,
-    pub(super) seller: Trader,
+pub(crate) struct Trade {
+    pub(crate) buyer: Trader,
+    pub(crate) seller: Trader,
     buyer_keys: PubKeys,
     seller_keys: PubKeys,
 }
@@ -377,7 +377,7 @@ impl Trade {
     }
 
     /// Runs the setup up to and including `SignDepositTx` for both traders.
-    pub(super) fn set_up(buyer_is_maker: bool) -> Result<Self> {
+    pub(crate) fn set_up(buyer_is_maker: bool) -> Result<Self> {
         let mut trade = Self::new(buyer_is_maker)?;
         let nonce_shares = trade.exchange_nonce_shares()?;
         let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
@@ -602,7 +602,7 @@ fn key_shares_are_released_only_in_the_release_states() -> Result<()> {
 }
 
 /// A trade in which the buyer holds the adaptor signature and the seller its signed Swap Tx.
-fn trade_with_signed_swap_tx() -> Result<Trade> {
+pub(crate) fn trade_with_signed_swap_tx() -> Result<Trade> {
     let mut trade = Trade::set_up(true)?;
     trade.release_swap_partial_signature()?;
     trade.seller.model.compute_signed_swap_tx()?;
@@ -692,6 +692,31 @@ fn the_buyer_recovers_the_sellers_share_from_any_valid_swap_tx_signature() -> Re
 }
 
 #[test]
+fn the_buyer_closes_on_the_swap_tx_again_after_a_close_that_failed_halfway() -> Result<()> {
+    // A close that failed after the share was taken must not hide the Swap Tx from the retry,
+    // and a Penalty Tx fee rate the client set through CloseTrade must not make it fail.
+    let mut trade = trade_with_signed_swap_tx()?;
+    let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+    let buyer = &mut trade.buyer.model;
+    buyer.set_penalty_tx_fee_rate(Some(FeeRate::from_sat_per_kwu(
+        4 * FEE_RATE.to_sat_per_kwu(),
+    )))?;
+    assert!(buyer.reveals_sellers_share(&swap_tx));
+    buyer.recover_seller_private_key_share_for_buyer_output(&swap_tx)?;
+    buyer.aggregate_private_keys_for_my_output()?;
+    assert!(buyer.has_sellers_share_for_my_output() && !buyer.is_closed());
+
+    assert!(
+        buyer.reveals_sellers_share(&swap_tx),
+        "the share already held must not change what the Swap Tx reveals"
+    );
+    buyer.close_on_swap_tx(&swap_tx, &mut trade.buyer.wallet)?;
+    assert!(buyer.is_closed());
+    assert_eq!(trade.buyer.wallet.imported_keys.len(), 1, "the payout key");
+    Ok(())
+}
+
+#[test]
 fn a_spend_of_sp_that_is_not_the_swap_tx_reveals_nothing() -> Result<()> {
     // INV-0001-12, extraction negative cases: a typed error, and keys and state unchanged.
     let mut trade = trade_with_signed_swap_tx()?;
@@ -721,6 +746,20 @@ fn a_spend_of_sp_that_is_not_the_swap_tx_reveals_nothing() -> Result<()> {
         Witness::from_slice(&[signature.clone(), signature, vec![0x51], vec![0xc0; 33]]);
     let mut garbage = swap_tx_variant(&trade, Some(0x00), false, false)?;
     garbage.input[0].witness = Witness::from_slice(&[[0x22; 64]]);
+
+    // The chain engine's question, read-only, for each of them; and never true for the seller,
+    // even for the real Swap Tx.
+    for tx in [
+        &buyers_warning_tx,
+        &buyers_claim_tx,
+        &script_path_spend,
+        &garbage,
+    ] {
+        assert!(!trade.buyer.model.reveals_sellers_share(tx));
+    }
+    let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+    assert!(trade.buyer.model.reveals_sellers_share(&swap_tx));
+    assert!(!trade.seller.model.reveals_sellers_share(&swap_tx));
 
     let model = &mut trade.buyer.model;
     assert!(matches!(
@@ -2177,5 +2216,306 @@ fn a_bitcoin_node_accepts_each_prepared_tx_exactly_from_its_first_valid_height()
         mempool_accepts(&env, &claim_tx)?.is_err(),
         "the escrow is spent"
     );
+    Ok(())
+}
+
+/// The keys of one trader, for a chain engine that watches its trade.
+struct ModelKeys<'a>(&'a TradeModel);
+
+impl crate::chain_engine::TradeOracle for ModelKeys<'_> {
+    fn holds_seller_payout_key(&self, _: &str) -> bool {
+        self.0.has_sellers_share_for_my_output()
+    }
+
+    fn reveals_sellers_share(&self, _: &str, tx: &Transaction) -> bool {
+        self.0.reveals_sellers_share(tx)
+    }
+}
+
+#[test]
+fn the_chain_engine_on_a_bitcoin_node_alerts_on_a_peer_warning_until_it_is_answered() -> Result<()>
+{
+    // The engine on a real node, with a real trade's txs and keys: the seller's Warning Tx is the
+    // peer's Warning for the buyer, its unsent answer is an alert, and the buyer's Redirect Tx
+    // ends that alert. It syncs the engine directly; the driver's part is in the chain driver
+    // tests below, on a mock chain.
+    use anyhow::Context as _;
+    use chain::observe::{Broadcaster, ChainSource};
+    use protocol::chain_watch::{Party, SpendClass, WatchedOutput};
+
+    use crate::chain_backend::CoreRpcChain;
+    use crate::chain_engine::{ChainEngine, MemoryOutbox, TradeChainStatus};
+
+    let mut env = TestEnv::new()?;
+    let mut trade = Trade::with_wallets(true, |role| {
+        TestWallet::funded_on_chain(&mut env, Trader::keychain(role))
+    })?;
+    let nonce_shares = trade.exchange_nonce_shares()?;
+    let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
+    trade.sign_deposit_txs(partial_signatures)?;
+    let start_height = u32::try_from(env.block_count()?)?;
+    let core = Arc::new(CoreRpcChain::new(Arc::new(env.bitcoin_core_rpc_client()?)));
+    let engine = ChainEngine::new(
+        Arc::clone(&core) as Arc<dyn ChainSource>,
+        core as Arc<dyn Broadcaster>,
+        Arc::new(MemoryOutbox::default()),
+        start_height,
+    );
+    let (buyer, seller) = (&trade.buyer.model, &trade.seller.model);
+    engine.track("trade", buyer.tracked_trade(start_height)?);
+    let runtime = tokio::runtime::Runtime::new()?;
+    let status = || -> Result<TradeChainStatus> {
+        runtime.block_on(engine.sync(&ModelKeys(buyer)))?;
+        engine
+            .subscribe("trade")
+            .borrow()
+            .clone()
+            .context("a status after a sync")
+    };
+
+    let deposit_tx = buyer.signed_deposit_tx_with(seller.deposit_psbt()?.clone())?;
+    env.broadcast(&deposit_tx)?;
+    env.mine_block()?;
+    assert_eq!(status()?.deposit.confirmations, 1);
+
+    let warning_tx = seller.seller_txs.warning.builder.signed_tx()?.clone();
+    blocks_until_accepted(&mut env, &warning_tx)?;
+    env.broadcast(&warning_tx)?;
+    env.mine_block()?;
+    let s = status()?;
+    for payout in [WatchedOutput::BuyerPayout, WatchedOutput::SellerPayout] {
+        let spend = s
+            .spends
+            .iter()
+            .find(|x| x.watched == payout && x.class == SpendClass::Warning(Party::Seller))
+            .with_context(|| format!("{:?}", s.spends))?;
+        assert_eq!(spend.txid, warning_tx.compute_txid());
+        assert_eq!(*spend.tx, warning_tx, "the tx the protocol reads");
+    }
+    assert!(
+        s.alerts.iter().any(|a| a.contains("does not answer")),
+        "{:?}",
+        s.alerts
+    );
+
+    let redirect_tx = buyer.buyer_txs.redirect.builder.signed_tx()?.clone();
+    blocks_until_accepted(&mut env, &redirect_tx)?;
+    env.broadcast(&redirect_tx)?;
+    env.mine_block()?;
+    let s = status()?;
+    assert!(
+        s.spends
+            .iter()
+            .any(|x| x.watched == WatchedOutput::Escrow(Party::Seller)
+                && x.class == SpendClass::Redirect(Party::Buyer)),
+        "{:?}",
+        s.spends
+    );
+    assert!(s.alerts.is_empty(), "{:?}", s.alerts);
+    Ok(())
+}
+
+/// One trader's wallet as the chain driver uses it: its lock fails `lock_failures` times first,
+/// and it counts what is published through it.
+struct DriverWallet {
+    wallet: tokio::sync::Mutex<TestWallet>,
+    lock_failures: std::sync::atomic::AtomicU32,
+    published: std::sync::atomic::AtomicU32,
+}
+
+#[tonic::async_trait]
+impl crate::trade_wallet::TradeWallet for DriverWallet {
+    async fn lock(&self) -> Result<crate::trade_wallet::TradeWalletGuard<'_>> {
+        use std::sync::atomic::Ordering;
+        let failures_left = self.lock_failures.load(Ordering::SeqCst);
+        if failures_left > 0 {
+            self.lock_failures
+                .store(failures_left - 1, Ordering::SeqCst);
+            anyhow::bail!("the wallet is busy");
+        }
+        Ok(tokio::sync::MutexGuard::map(
+            self.wallet.lock().await,
+            |wallet| wallet as &mut (dyn ProtocolWalletApi + Send),
+        ))
+    }
+
+    fn network(&self) -> Network {
+        Network::Regtest
+    }
+
+    fn tip_height(&self) -> Option<u32> {
+        None
+    }
+
+    async fn publish(&self, tx: &Transaction) -> Result<bdk_wallet::bitcoin::Txid> {
+        self.published
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(tx.compute_txid())
+    }
+
+    fn tx_confidence_stream(
+        &self,
+        _: bdk_wallet::bitcoin::Txid,
+    ) -> futures_util::stream::BoxStream<'static, Option<crate::wallet::TxConfidence>> {
+        use futures_util::StreamExt as _;
+        futures_util::stream::empty().boxed()
+    }
+}
+
+/// What a test of the chain driver looks at.
+struct Driven {
+    driver: crate::chain_driver::ChainDriver,
+    chain: Arc<chain::mock::MockChain>,
+    wallet: Arc<DriverWallet>,
+    model: Arc<std::sync::Mutex<TradeModel>>,
+    trade_id: String,
+}
+
+/// The chain driver of `trader`'s daemon, over a mock chain whose last block holds `deposit`.
+fn driven(trader: Trader, deposit: &Transaction, lock_failures: u32) -> Result<Driven> {
+    use crate::protocol::TradeModelStore as _;
+    let chain = Arc::new(chain::mock::MockChain::new());
+    let start_height = chain.tip().height;
+    let engine = Arc::new(crate::chain_engine::ChainEngine::new(
+        Arc::clone(&chain) as _,
+        Arc::clone(&chain) as _,
+        Arc::new(crate::chain_engine::MemoryOutbox::default()),
+        start_height,
+    ));
+    chain.mine_with(vec![deposit.clone()]);
+    let trade_id = trader.model.trade_id.clone();
+    engine.track(&trade_id, trader.model.tracked_trade(start_height)?);
+    let trade_models = Arc::new(crate::protocol::TradeModelMemoryStore::default());
+    assert!(trade_models.add_trade_model(trader.model));
+    let model = trade_models
+        .get_trade_model(&trade_id)
+        .ok_or_else(|| anyhow::anyhow!("just added"))?;
+    let wallet = Arc::new(DriverWallet {
+        wallet: tokio::sync::Mutex::new(trader.wallet),
+        lock_failures: lock_failures.into(),
+        published: 0.into(),
+    });
+    let driver = crate::chain_driver::ChainDriver {
+        engine,
+        trade_models,
+        trade_wallet: Some(Arc::clone(&wallet) as _),
+    };
+    Ok(Driven {
+        driver,
+        chain,
+        wallet,
+        model,
+        trade_id,
+    })
+}
+
+fn deposit_of(trade: &Trade) -> Result<Transaction> {
+    let seller_psbt = trade.seller.model.deposit_psbt()?.clone();
+    Ok(trade.buyer.model.signed_deposit_tx_with(seller_psbt)?)
+}
+
+fn is_closed(model: &std::sync::Mutex<TradeModel>) -> bool {
+    model.lock().expect("not poisoned").is_closed()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_driver_closes_the_buyers_trade_on_the_swap_tx_once_and_retries_a_failed_try()
+-> Result<()> {
+    // INV-0005-07 through the driver: the close is retried at the next sync, then done once.
+    let trade = trade_with_signed_swap_tx()?;
+    let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 1)?;
+    d.chain.mine_with(vec![swap_tx]);
+    let mut failed_syncs = 0;
+    d.driver.tick(&mut failed_syncs).await;
+    assert!(!is_closed(&d.model), "the wallet was busy");
+    d.driver.tick(&mut failed_syncs).await;
+    assert!(is_closed(&d.model), "closed at the next sync");
+    d.chain.mine();
+    d.driver.tick(&mut failed_syncs).await;
+    assert_eq!(failed_syncs, 0);
+    assert_eq!(
+        d.wallet.wallet.lock().await.imported_keys.len(),
+        1,
+        "the payout key, once"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_driver_leaves_the_sellers_trade_alone_on_its_own_swap_tx() -> Result<()> {
+    let trade = trade_with_signed_swap_tx()?;
+    let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.seller, &deposit, 0)?;
+    d.chain.mine_with(vec![swap_tx]);
+    d.driver.tick(&mut 0).await;
+    let status = d.driver.engine.subscribe(&d.trade_id).borrow().clone();
+    let spends: Vec<_> = status
+        .into_iter()
+        .flat_map(|s| s.spends)
+        .map(|s| s.class)
+        .collect();
+    assert!(
+        spends.contains(&protocol::chain_watch::SpendClass::PayoutSweep(
+            protocol::chain_watch::Party::Seller
+        )),
+        "{spends:?}"
+    );
+    assert!(!is_closed(&d.model));
+    assert_eq!(d.wallet.wallet.lock().await.imported_keys.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_driver_computes_the_answer_to_a_peer_warning_and_sends_nothing() -> Result<()> {
+    // INV-0001-21: while the known gaps are open, the answer is logged, never broadcast.
+    let log = CapturedLog::global();
+    let trade = Trade::set_up(true)?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let redirect_txid = trade
+        .buyer
+        .model
+        .buyer_txs
+        .redirect
+        .builder
+        .signed_tx()?
+        .compute_txid();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    let status = d
+        .driver
+        .engine
+        .subscribe(&d.trade_id)
+        .borrow()
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("a status after the sync"))?;
+    assert!(
+        status.alerts.iter().any(|a| a.contains("does not answer")),
+        "{:?}",
+        status.alerts
+    );
+    assert!(
+        log.contents()
+            .contains(&format!("Redirect Tx {redirect_txid}")),
+        "the answer is computed"
+    );
+    assert_eq!(d.chain.submissions(), vec![], "nothing sent to the chain");
+    assert_eq!(
+        d.wallet.published.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nor through the wallet"
+    );
+    assert!(!is_closed(&d.model));
     Ok(())
 }

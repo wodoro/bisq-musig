@@ -2659,7 +2659,15 @@ mod tests {
             "a freshly built tx is unconfirmed"
         );
         assert_eq!(spend.block_height, None);
-        assert_eq!(spend.timestamp, None);
+        // Dated when the wallet first saw it, not 0, which clients show as 1970 (RW-17).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        assert!(
+            spend.timestamp.is_some_and(|t| t > 0 && t <= now),
+            "unconfirmed timestamp {:?}",
+            spend.timestamp
+        );
         assert!(!spend.inputs.is_empty(), "a spend must have inputs");
         assert!(
             spend.inputs.iter().all(|input| !input.witness.is_empty()),

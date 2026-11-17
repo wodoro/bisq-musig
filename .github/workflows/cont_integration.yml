@@ -28,7 +28,11 @@ jobs:
             rpc:
               - 'rpc/**'
               - 'chain/**'
+              - 'protocol/**'
+              - 'wallet/**'
               - 'testenv/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
 
   wallet:
     name: Build and test wallet
@@ -142,10 +146,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Build
-        run: cargo build -p rpc
+        run: cargo build -p chain -p rpc
 
       - name: Clippy
-        run: cargo clippy -p rpc --all-targets
+        run: cargo clippy -p chain -p rpc --all-targets
 
       - name: Unit and Integration tests
-        run: RUST_LOG=off cargo test -p rpc
+        run: RUST_LOG=off cargo test -p chain -p rpc
