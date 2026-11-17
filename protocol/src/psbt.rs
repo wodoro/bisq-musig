@@ -314,7 +314,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use bdk_wallet::bitcoin::transaction::Version;
-    use bdk_wallet::bitcoin::{Address, Network, TxIn, absolute, secp256k1};
+    use bdk_wallet::bitcoin::{Address, Network, TxIn, Witness, absolute, secp256k1};
     use bdk_wallet::miniscript::psbt::PsbtInputExt as _;
     use bdk_wallet::psbt::PsbtUtils as _;
     use bdk_wallet::{KeychainKind, test_utils};
@@ -539,6 +539,231 @@ mod tests {
             wallet.spk_index().index_of_spk(spk).expect("missing spk").1);
 
         assert_eq!([1, 2, 3], spk_indices);
+        Ok(())
+    }
+
+    const FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(5158);
+    const BUYERS_DEPOSIT: Amount = Amount::from_sat(20_000_016);
+    const SELLERS_DEPOSIT: Amount = Amount::from_sat(139_999_984);
+
+    /// The half deposit PSBTs of the mock buyer and seller wallets.
+    fn halves() -> Result<[Psbt; 2]> {
+        let mut rng = ChaCha20Rng::from_seed([0x96; 32]);
+        Ok([
+            create_half_deposit_psbt(
+                &mut crate::mocks::mock_buyer_trade_wallet(),
+                BUYERS_DEPOSIT,
+                FEE_RATE,
+                &[],
+                &mut rng,
+            )?,
+            create_half_deposit_psbt(
+                &mut crate::mocks::mock_seller_trade_wallet(),
+                SELLERS_DEPOSIT,
+                FEE_RATE,
+                &[],
+                &mut rng,
+            )?,
+        ])
+    }
+
+    #[test]
+    fn merged_halves_keep_every_input_and_output() -> Result<()> {
+        // TC-03: no input or output of either half is lost or added, and the placeholders lead.
+        let [buyer, seller] = halves()?;
+        let merged = merge_psbt_halves(&buyer, &seller, FEE_RATE, 0)?;
+        assert_eq!(
+            prevout_set(&merged),
+            &prevout_set(&buyer) | &prevout_set(&seller)
+        );
+        assert_eq!(
+            merged.inputs.len(),
+            buyer.inputs.len() + seller.inputs.len()
+        );
+        assert_eq!(
+            merged.outputs.len(),
+            buyer.outputs.len() + seller.outputs.len()
+        );
+        assert_eq!(merged.unsigned_tx.output[0], buyer.unsigned_tx.output[0]);
+        assert_eq!(merged.unsigned_tx.output[1], seller.unsigned_tx.output[0]);
+        assert!(is_well_formed(&merged));
+        assert!(matches!(
+            extract_signed_tx(&merged),
+            Err(TransactionErrorKind::MissingSignature)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn halves_that_do_not_fit_together_are_refused() -> Result<()> {
+        // TC-03 and TC-06: what a peer could send instead of a proper half.
+        let [buyer, seller] = halves()?;
+        let refused = |seller: &Psbt, fee_rate| {
+            matches!(
+                merge_psbt_halves(&buyer, seller, fee_rate, 0),
+                Err(TransactionErrorKind::InvalidPsbt)
+            )
+        };
+        assert!(refused(&buyer, FEE_RATE), "the buyer's own coins");
+        assert!(
+            refused(
+                &seller,
+                FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() + 100)
+            ),
+            "fee too low"
+        );
+
+        let mut signed = seller.clone();
+        signed.unsigned_tx.input[0].witness = Witness::from_slice(&[[1; 64]]);
+        assert!(refused(&signed, FEE_RATE), "witness in the unsigned tx");
+
+        let mut other_version = seller.clone();
+        other_version.unsigned_tx.version = Version(3);
+        assert!(refused(&other_version, FEE_RATE), "another version");
+
+        let mut final_sequence = seller.clone();
+        final_sequence.unsigned_tx.input[0].sequence = Sequence::MAX;
+        assert!(refused(&final_sequence, FEE_RATE), "a non-RBF sequence");
+
+        let mut no_utxo = seller.clone();
+        no_utxo.inputs[0].witness_utxo = None;
+        assert!(refused(&no_utxo, FEE_RATE), "no witness UTXO");
+
+        let mut no_outputs = seller.clone();
+        no_outputs.unsigned_tx.output.clear();
+        no_outputs.outputs.clear();
+        assert!(refused(&no_outputs, FEE_RATE), "no outputs");
+
+        let mut missing_input_map = seller.clone();
+        missing_input_map.inputs.pop();
+        assert!(
+            refused(&missing_input_map, FEE_RATE),
+            "input maps do not match the tx"
+        );
+
+        let mut repeated_input = seller.clone();
+        repeated_input
+            .unsigned_tx
+            .input
+            .push(repeated_input.unsigned_tx.input[0].clone());
+        repeated_input.inputs.push(repeated_input.inputs[0].clone());
+        assert!(
+            refused(&repeated_input, FEE_RATE),
+            "one coin twice in the peer's half"
+        );
+
+        let mut p2wsh_input = seller;
+        p2wsh_input.inputs[0]
+            .witness_utxo
+            .as_mut()
+            .expect("set")
+            .script_pubkey = ScriptBuf::new_p2wsh(&ScriptBuf::new().wscript_hash());
+        assert!(
+            refused(&p2wsh_input, FEE_RATE),
+            "a coin of unknown spend weight"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merged_halves_with_receivers_lose_no_value_and_give_a_rounding_sat_to_a_change() -> Result<()>
+    {
+        // TC-03, TC-06: the seller's half carries the trade fee receivers, so the seller's change
+        // follows them.
+        //noinspection SpellCheckingInspection
+        let addresses = [
+            "bcrt1p88h9s6lq8jw3ehdlljp7sa85kwpp9lvyrl077twvjnackk4lxt0sffnlrk",
+            "bcrt1phhl8d90r9haqwtvw2cv4ryjl8tlnqrv48nhpy7yyks5du6mr66xq5nlwhz",
+        ];
+        let total = |outputs: &[TxOut]| -> Amount { outputs.iter().map(|o| o.value).sum() };
+        for num_receivers in [1, 2] {
+            let receivers: Vec<Receiver> = addresses[..num_receivers]
+                .iter()
+                .map(|a| Receiver {
+                    address: a.parse::<Address<_>>().expect("valid").assume_checked(),
+                    amount: Amount::from_sat(5_000),
+                })
+                .collect();
+            let mut rng = ChaCha20Rng::from_seed([0x96; 32]);
+            let buyer = create_half_deposit_psbt(
+                &mut crate::mocks::mock_buyer_trade_wallet(),
+                BUYERS_DEPOSIT,
+                FEE_RATE,
+                &[],
+                &mut rng,
+            )?;
+            let seller = create_half_deposit_psbt(
+                &mut crate::mocks::mock_seller_trade_wallet(),
+                SELLERS_DEPOSIT,
+                FEE_RATE,
+                &receivers,
+                &mut rng,
+            )?;
+            check_receiver_outputs(&seller, &receivers)?;
+            let change_index = 1 + num_receivers;
+            assert_eq!(
+                seller.unsigned_tx.output.len(),
+                change_index + 1,
+                "seller has change"
+            );
+
+            // Each half rounds its fee up by less than a sat, so at most one sat is awarded, to a
+            // change output.
+            let merged = merge_psbt_halves(&buyer, &seller, FEE_RATE, num_receivers)?;
+            let halves_total = total(&buyer.unsigned_tx.output) + total(&seller.unsigned_tx.output);
+            let awarded = total(&merged.unsigned_tx.output) - halves_total;
+            assert!(awarded <= Amount::ONE_SAT, "{awarded}");
+            let change_outputs = [
+                &buyer.unsigned_tx.output[1],
+                &seller.unsigned_tx.output[change_index],
+            ];
+            let new_outputs: Vec<_> = merged
+                .unsigned_tx
+                .output
+                .iter()
+                .filter(|o| {
+                    !buyer.unsigned_tx.output.contains(o) && !seller.unsigned_tx.output.contains(o)
+                })
+                .collect();
+            assert_eq!(new_outputs.len(), usize::from(awarded == Amount::ONE_SAT));
+            for output in new_outputs {
+                assert!(
+                    change_outputs
+                        .iter()
+                        .any(|c| c.script_pubkey == output.script_pubkey
+                            && c.value + Amount::ONE_SAT == output.value)
+                );
+            }
+
+            // One sat less of seller change makes the overpay exceed a sat, which goes back to
+            // the seller's change, not to a receiver.
+            let mut overpaying = seller.clone();
+            overpaying.unsigned_tx.output[change_index].value -= Amount::ONE_SAT;
+            let merged = merge_psbt_halves(&buyer, &overpaying, FEE_RATE, num_receivers)?;
+            assert_eq!(total(&merged.unsigned_tx.output), halves_total);
+            let seller_change = &seller.unsigned_tx.output[change_index];
+            assert_eq!(
+                merged
+                    .unsigned_tx
+                    .output
+                    .iter()
+                    .filter(|o| *o == seller_change)
+                    .count(),
+                1
+            );
+            for receiver in &receivers {
+                let output = TxOut::from(receiver);
+                assert_eq!(
+                    merged
+                        .unsigned_tx
+                        .output
+                        .iter()
+                        .filter(|o| **o == output)
+                        .count(),
+                    1
+                );
+            }
+        }
         Ok(())
     }
 

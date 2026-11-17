@@ -22,7 +22,12 @@ is the newest set of rules, any attack vector needs to be tested against it.
 
 Assuming cluster mempool (Bitcoin Core 31+).
 
-Relevant properties of the current implementation (`protocol/src/transaction.rs`):
+Relevant properties of the implementation this analysis was written against
+(`protocol/src/transaction.rs`). ADR-0001 proposes, release-gated on its open points 1 and 6, to
+give the `RedirectTx` a relative lock of one block on every network (`REDIRECT_LOCK_TIME`,
+nSequence 1, so that it cannot share the mempool with its `WarningTx`) and version 3 (TRUC);
+`MAINNET_REDIRECT_LOCK_TIME` no longer exists. The scenario below is kept as the reason for that
+proposal.
 
 - `WarningTx` has a relative timelock on its inputs (`MAINNET_WARNING_LOCK_TIME`, 1440 blocks) and
   an anchor output which only the broadcasting party can spend.

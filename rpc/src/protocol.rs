@@ -3,21 +3,24 @@ use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex};
 
 use bdk_wallet::bitcoin::address::{NetworkChecked, NetworkUnchecked, NetworkValidation};
+use bdk_wallet::bitcoin::hashes::sha256;
 use bdk_wallet::bitcoin::{
-    Address, Amount, FeeRate, Network, Psbt, Script, TapSighash, Transaction, Txid, XOnlyPublicKey,
+    Address, Amount, FeeRate, Network, Psbt, Script, ScriptBuf, TapSighash, Transaction, Txid,
+    XOnlyPublicKey,
 };
 use musig2::secp::{MaybeScalar, Point, Scalar};
 use musig2::{PartialSignature, PubNonce};
 use protocol::multisig::{KeyCtx, KeyPair, PointExt as _, SigCtx};
-use protocol::receiver::{Receiver, ReceiverList};
+use protocol::receiver::{REDIRECT_TX_EXTRA_OUTPUTS, Receiver, ReceiverList};
 use protocol::script_paths;
 use protocol::state::{ClosureType, TradeState};
 use protocol::transaction::{
-    ClaimTxBuilder, CustomPayoutTxBuilder, DepositTxBuilder, NetworkParams as _, PenaltyTxBuilder,
-    RedirectTxBuilder, SwapTxBuilder, TransactionExt as _, WarningTxBuilder,
+    self, ANCHOR_AMOUNT, ClaimTxBuilder, CustomPayoutTxBuilder, DepositTxBuilder,
+    NetworkParams as _, PenaltyTxBuilder, RedirectTxBuilder, SwapTxBuilder, TransactionErrorKind,
+    TransactionExt as _, WarningTxBuilder,
 };
 use thiserror::Error;
-use tracing::{info, instrument};
+use tracing::{info, instrument, warn};
 use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
@@ -122,8 +125,11 @@ struct ClaimTx {
 
 #[derive(Default)]
 struct PenaltyTx {
+    /// Holds the payout address and the fee rate of the closure. Each signing uses a copy, so
+    /// that the Penalty Tx can be signed again at another fee rate.
     builder: PenaltyTxBuilder,
     input_sig_ctx: SigCtx,
+    signed_tx: Option<Transaction>,
 }
 
 #[derive(Default)]
@@ -174,7 +180,21 @@ pub struct ExchangedSigs<'a, S: Storage> {
     pub peers_claim_tx_input_partial_signature: S::Store<'a, PartialSignature>,
     pub swap_tx_input_partial_signature: Option<S::Store<'a, PartialSignature>>,
     pub swap_tx_input_sighash: Option<S::Store<'a, TapSighash>>,
+    pub swap_tx_outputs_hash: Option<sha256::Hash>,
     pub contractual_txids: Option<ContractualTxids>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the chain watcher that calls it (WP-06) is not written yet"
+    )
+)]
+#[derive(Debug, Eq, PartialEq)]
+pub enum PeerWarningTxResponse {
+    Penalty(Transaction),
+    Redirect(Transaction),
 }
 
 pub struct ContractualTxids {
@@ -247,34 +267,60 @@ impl TradeModel {
         Ok(true)
     }
 
-    pub fn set_trade_amount(&mut self, trade_amount: Amount) {
-        self.deposit_tx.builder.set_trade_amount(trade_amount);
+    // The trade parameters are write-once. A retry with the same value succeeds, and one with a
+    // different value fails and keeps the first, so the trade never runs on a value the client
+    // or the peer did not see. A setter of several values writes all of them on its first call,
+    // as only a conflict fails it, so a later conflict never leaves a partial write behind.
+
+    pub fn set_trade_amount(&mut self, trade_amount: Amount) -> Result<()> {
+        if trade_amount == Amount::ZERO {
+            return Err(ProtocolErrorKind::OutOfBounds("trade amount"));
+        }
+        self.deposit_tx
+            .builder
+            .try_set_trade_amount(check_amount(trade_amount, "trade amount")?)?;
+        Ok(())
     }
 
-    pub fn set_buyers_security_deposit(&mut self, buyers_security_deposit: Amount) {
-        self.deposit_tx.builder.set_buyers_security_deposit(buyers_security_deposit);
+    pub fn set_buyers_security_deposit(&mut self, buyers_security_deposit: Amount) -> Result<()> {
+        let deposit = check_amount(buyers_security_deposit, "buyer's security deposit")?;
+        self.deposit_tx
+            .builder
+            .try_set_buyers_security_deposit(deposit)?;
+        Ok(())
     }
 
-    pub fn set_sellers_security_deposit(&mut self, sellers_security_deposit: Amount) {
-        self.deposit_tx.builder.set_sellers_security_deposit(sellers_security_deposit);
+    pub fn set_sellers_security_deposit(&mut self, sellers_security_deposit: Amount) -> Result<()> {
+        let deposit = check_amount(sellers_security_deposit, "seller's security deposit")?;
+        self.deposit_tx
+            .builder
+            .try_set_sellers_security_deposit(deposit)?;
+        Ok(())
     }
 
-    pub fn set_deposit_tx_fee_rate(&mut self, fee_rate: FeeRate) {
-        self.deposit_tx.builder.set_fee_rate(fee_rate);
+    pub fn set_deposit_tx_fee_rate(&mut self, fee_rate: FeeRate) -> Result<()> {
+        self.deposit_tx
+            .builder
+            .try_set_fee_rate(check_fee_rate(fee_rate)?)?;
+        Ok(())
     }
 
     fn prepared_tx_fee_rate(&self) -> Result<FeeRate> { Ok(*self.swap_tx.builder.fee_rate()?) }
 
-    pub fn set_prepared_tx_fee_rate(&mut self, fee_rate: FeeRate) {
+    pub fn set_prepared_tx_fee_rate(&mut self, fee_rate: FeeRate) -> Result<()> {
+        self.swap_tx
+            .builder
+            .try_set_fee_rate(check_fee_rate(fee_rate)?)?;
         for txs in [&mut self.buyer_txs, &mut self.seller_txs] {
-            txs.warning.builder.set_fee_rate(fee_rate);
-            txs.claim.builder.set_fee_rate(fee_rate);
+            txs.warning.builder.try_set_fee_rate(fee_rate)?;
+            txs.claim.builder.try_set_fee_rate(fee_rate)?;
         }
-        self.swap_tx.builder.set_fee_rate(fee_rate);
+        Ok(())
     }
 
     pub fn set_penalty_tx_fee_rate(&mut self, fee_rate: Option<FeeRate>) -> Result<()> {
-        self.penalty_tx.builder.set_fee_rate(fee_rate.unwrap_or(self.prepared_tx_fee_rate()?));
+        let fee_rate = check_fee_rate(fee_rate.map_or_else(|| self.prepared_tx_fee_rate(), Ok)?)?;
+        self.penalty_tx.builder.try_set_fee_rate(fee_rate)?;
         Ok(())
     }
 
@@ -283,9 +329,9 @@ impl TradeModel {
         receiver: Option<Receiver<NetworkUnchecked>>,
     ) -> Result<()> {
         let network = self.network;
-        self.deposit_tx.builder.set_trade_fee_receivers(receiver
+        self.deposit_tx.builder.try_set_trade_fee_receivers(receiver
             .map(|r| r.require_network(network)).transpose()?
-            .into_iter().collect());
+            .into_iter().collect())?;
         Ok(())
     }
 
@@ -319,10 +365,24 @@ impl TradeModel {
         })
     }
 
-    pub fn set_peer_key_shares(&mut self, keys: &ExchangedKeys<ByVal>) {
-        self.keys.buyer_payout_ctx.set_peers_pub_key(keys.buyer_payout);
-        self.keys.seller_payout_ctx.set_peers_pub_key(keys.seller_payout);
+    pub fn set_peer_key_shares(&mut self, keys: &ExchangedKeys<ByVal>) -> Result<()> {
+        if self
+            .keys
+            .peers_multisig_script_key
+            .is_some_and(|k| k != keys.multisig_script)
+        {
+            return Err(ProtocolErrorKind::ConflictingValue(
+                "peer's multisig script key",
+            ));
+        }
+        self.keys
+            .buyer_payout_ctx
+            .set_peers_pub_key(keys.buyer_payout)?;
+        self.keys
+            .seller_payout_ctx
+            .set_peers_pub_key(keys.seller_payout)?;
         self.keys.peers_multisig_script_key.get_or_insert(keys.multisig_script);
+        Ok(())
     }
 
     // TODO: Try to refactor this method:
@@ -349,12 +409,26 @@ impl TradeModel {
             .set_seller_input_descriptor(script_paths::deposit_payout_descriptor(
                 &seller_internal_key, buyer_pub_key, seller_pub_key)?);
 
-        self.buyer_txs.warning.buyer_input_sig_ctx.set_tweaked_key_ctx(buyer_payout_tweaked_key_ctx.clone());
-        self.seller_txs.warning.buyer_input_sig_ctx.set_tweaked_key_ctx(buyer_payout_tweaked_key_ctx);
+        self.buyer_txs
+            .warning
+            .buyer_input_sig_ctx
+            .try_set_tweaked_key_ctx(buyer_payout_tweaked_key_ctx.clone())?;
+        self.seller_txs
+            .warning
+            .buyer_input_sig_ctx
+            .try_set_tweaked_key_ctx(buyer_payout_tweaked_key_ctx)?;
         self.swap_tx.input_sig_ctx.set_adaptor_point(*self.keys.adaptor_key_share()?.pub_key())?;
-        self.swap_tx.input_sig_ctx.set_tweaked_key_ctx(seller_payout_tweaked_key_ctx.clone());
-        self.buyer_txs.warning.seller_input_sig_ctx.set_tweaked_key_ctx(seller_payout_tweaked_key_ctx.clone());
-        self.seller_txs.warning.seller_input_sig_ctx.set_tweaked_key_ctx(seller_payout_tweaked_key_ctx);
+        self.swap_tx
+            .input_sig_ctx
+            .try_set_tweaked_key_ctx(seller_payout_tweaked_key_ctx.clone())?;
+        self.buyer_txs
+            .warning
+            .seller_input_sig_ctx
+            .try_set_tweaked_key_ctx(seller_payout_tweaked_key_ctx.clone())?;
+        self.seller_txs
+            .warning
+            .seller_input_sig_ctx
+            .try_set_tweaked_key_ctx(seller_payout_tweaked_key_ctx)?;
 
         let [buyer_claim_merkle_root, seller_claim_merkle_root] = self.keys.claim_key_shares()?
             .map(|p| script_paths::warning_escrow_merkle_root(&p.pub_key().to_public_key().into(), network));
@@ -368,16 +442,31 @@ impl TradeModel {
         self.buyer_txs.warning.builder.set_escrow_address(buyers_warning_escrow_address);
         self.seller_txs.warning.builder.set_escrow_address(sellers_warning_escrow_address);
 
-        self.penalty_tx.input_sig_ctx.set_tweaked_key_ctx(if self.am_buyer() {
+        let peers_warning_escrow_tweaked_key_ctx = if self.am_buyer() {
             &sellers_warning_escrow_tweaked_key_ctx
         } else {
             &buyers_warning_escrow_tweaked_key_ctx
-        }.clone());
+        };
+        self.penalty_tx
+            .input_sig_ctx
+            .try_set_tweaked_key_ctx(peers_warning_escrow_tweaked_key_ctx.clone())?;
 
-        self.buyer_txs.claim.input_sig_ctx.set_tweaked_key_ctx(buyers_warning_escrow_tweaked_key_ctx.clone());
-        self.seller_txs.redirect.input_sig_ctx.set_tweaked_key_ctx(buyers_warning_escrow_tweaked_key_ctx);
-        self.seller_txs.claim.input_sig_ctx.set_tweaked_key_ctx(sellers_warning_escrow_tweaked_key_ctx.clone());
-        self.buyer_txs.redirect.input_sig_ctx.set_tweaked_key_ctx(sellers_warning_escrow_tweaked_key_ctx);
+        self.buyer_txs
+            .claim
+            .input_sig_ctx
+            .try_set_tweaked_key_ctx(buyers_warning_escrow_tweaked_key_ctx.clone())?;
+        self.seller_txs
+            .redirect
+            .input_sig_ctx
+            .try_set_tweaked_key_ctx(buyers_warning_escrow_tweaked_key_ctx)?;
+        self.seller_txs
+            .claim
+            .input_sig_ctx
+            .try_set_tweaked_key_ctx(sellers_warning_escrow_tweaked_key_ctx.clone())?;
+        self.buyer_txs
+            .redirect
+            .input_sig_ctx
+            .try_set_tweaked_key_ctx(sellers_warning_escrow_tweaked_key_ctx)?;
         Ok(())
     }
 
@@ -409,10 +498,30 @@ impl TradeModel {
         addresses: ExchangedAddresses<ByVal, NetworkUnchecked>,
     ) -> Result<()> {
         let addresses = addresses.require_network(self.network)?;
+        // The fee of every prepared tx assumes P2TR outputs, and only P2TR anchors are standard
+        // for any amount (INV-0001-10, 15).
+        for address in [
+            &addresses.warning_tx_fee_bump,
+            &addresses.redirect_tx_fee_bump,
+            &addresses.claim_tx_payout,
+        ] {
+            if !address.script_pubkey().is_p2tr() {
+                return Err(ProtocolErrorKind::NonTaprootAddress);
+            }
+        }
         let peer_txs = if self.am_buyer() { &mut self.seller_txs } else { &mut self.buyer_txs };
-        peer_txs.warning.builder.set_anchor_address(addresses.warning_tx_fee_bump);
-        peer_txs.redirect.builder.set_anchor_address(addresses.redirect_tx_fee_bump);
-        peer_txs.claim.builder.set_payout_address(addresses.claim_tx_payout);
+        peer_txs
+            .warning
+            .builder
+            .try_set_anchor_address(addresses.warning_tx_fee_bump)?;
+        peer_txs
+            .redirect
+            .builder
+            .try_set_anchor_address(addresses.redirect_tx_fee_bump)?;
+        peer_txs
+            .claim
+            .builder
+            .try_set_payout_address(addresses.claim_tx_payout)?;
         Ok(())
     }
 
@@ -439,12 +548,13 @@ impl TradeModel {
         })
     }
 
-    pub fn set_peer_half_deposit_psbt(&mut self, half_deposit_psbt: Psbt) {
+    pub fn set_peer_half_deposit_psbt(&mut self, half_deposit_psbt: Psbt) -> Result<()> {
         if self.am_buyer() {
-            self.deposit_tx.builder.set_sellers_half_psbt(half_deposit_psbt);
+            self.deposit_tx.builder.try_set_sellers_half_psbt(half_deposit_psbt)?;
         } else {
-            self.deposit_tx.builder.set_buyers_half_psbt(half_deposit_psbt);
+            self.deposit_tx.builder.try_set_buyers_half_psbt(half_deposit_psbt)?;
         }
+        Ok(())
     }
 
     pub fn compute_unsigned_deposit_tx(&mut self) -> Result<()> {
@@ -462,7 +572,81 @@ impl TradeModel {
         self.seller_txs.compute_unsigned_warning_tx(&self.deposit_tx)?;
         self.buyer_txs.compute_unsigned_redirect_and_claim_txs(&self.seller_txs)?;
         self.seller_txs.compute_unsigned_redirect_and_claim_txs(&self.buyer_txs)?;
-        Ok(())
+        self.check_unsigned_prepared_txs()
+    }
+
+    /// Several of the outputs are the peer's choice, so check the shape of the prepared txs before
+    /// any partial signature is made (INV-0001-01, 02, 10).
+    fn check_unsigned_prepared_txs(&self) -> Result<()> {
+        let deposit_tx = &self.deposit_tx.builder.psbt()?.unsigned_tx;
+        let mut txs = vec![deposit_tx];
+        for prepared in [&self.buyer_txs, &self.seller_txs] {
+            let [warning_tx, redirect_tx, claim_tx] = [
+                prepared.warning.builder.unsigned_tx(),
+                prepared.redirect.builder.unsigned_tx(),
+                prepared.claim.builder.unsigned_tx(),
+            ];
+            let [warning_tx, redirect_tx, claim_tx] = [warning_tx?, redirect_tx?, claim_tx?];
+            check_anchor(
+                warning_tx,
+                prepared.warning.builder.anchor_address()?,
+                WARNING_TX_OUTPUT_COUNT,
+            )?;
+            let receiver_count = prepared.redirect.builder.receivers()?.len();
+            check_anchor(
+                redirect_tx,
+                prepared.redirect.builder.anchor_address()?,
+                receiver_count + usize::from(REDIRECT_TX_EXTRA_OUTPUTS),
+            )?;
+            check_single_output(claim_tx)?;
+            txs.extend([warning_tx, redirect_tx, claim_tx]);
+        }
+        // Only the seller knows its Swap Tx; a collision there would only harm the seller.
+        if !self.am_buyer() {
+            let swap_tx = self.swap_tx.builder.unsigned_tx()?;
+            check_single_output(swap_tx)?;
+            txs.push(swap_tx);
+        }
+
+        let seller_payout = self.deposit_tx.builder.seller_payout()?;
+        let multisig_scripts = [
+            &self
+                .deposit_tx
+                .builder
+                .buyer_payout()?
+                .prevout
+                .script_pubkey,
+            &seller_payout.prevout.script_pubkey,
+            &self
+                .buyer_txs
+                .warning
+                .builder
+                .escrow()?
+                .prevout
+                .script_pubkey,
+            &self
+                .seller_txs
+                .warning
+                .builder
+                .escrow()?
+                .prevout
+                .script_pubkey,
+        ];
+        for script_pubkey in multisig_scripts {
+            let count = txs
+                .iter()
+                .flat_map(|tx| &tx.output)
+                .filter(|o| o.script_pubkey == *script_pubkey)
+                .count();
+            if count != 1 {
+                return Err(ProtocolErrorKind::SharedOutputScript);
+            }
+        }
+        // The buyer blind-signs for the swap context's key, which must lock SP and nothing else.
+        check_output_key(
+            &self.swap_tx.input_sig_ctx,
+            &seller_payout.prevout.script_pubkey,
+        )
     }
 
     pub fn compute_unsigned_penalty_tx(&mut self) -> Result<()> {
@@ -498,8 +682,16 @@ impl TradeModel {
             vec.push(receiver?.require_network(network).map_err(ProtocolErrorKind::from)?);
         }
         let receivers: ReceiverList = vec.into();
-        self.buyer_txs.redirect.builder.set_receivers(receivers.clone());
-        self.seller_txs.redirect.builder.set_receivers(receivers);
+        self.buyer_txs
+            .redirect
+            .builder
+            .try_set_receivers(receivers.clone())
+            .map_err(ProtocolErrorKind::from)?;
+        self.seller_txs
+            .redirect
+            .builder
+            .try_set_receivers(receivers)
+            .map_err(ProtocolErrorKind::from)?;
         Ok(())
     }
 
@@ -507,7 +699,8 @@ impl TradeModel {
         let receivers = self.redirection_receivers()?;
         let fee_rate = self.prepared_tx_fee_rate()?;
         let available_msat = self.redirection_amount_msat()?;
-        let used_msat = Receiver::total_output_cost_msat(receivers, fee_rate, 1)?;
+        let used_msat =
+            Receiver::total_output_cost_msat(receivers, fee_rate, REDIRECT_TX_EXTRA_OUTPUTS)?;
 
         if used_msat > available_msat {
             return Err(ProtocolErrorKind::InsufficientRedirectionFunds { available_msat, used_msat });
@@ -562,17 +755,18 @@ impl TradeModel {
         ]
     }
 
-    pub fn set_peer_nonce_shares(&mut self, nonce_shares: ExchangedNonces<ByVal>) {
+    pub fn set_peer_nonce_shares(&mut self, nonce_shares: ExchangedNonces<ByVal>) -> Result<()> {
         let sig_ctxs = self.all_sig_ctxs_mut();
-        sig_ctxs[0].set_peers_nonce_share(nonce_shares.swap_tx_input);
-        sig_ctxs[1].set_peers_nonce_share(nonce_shares.buyers_warning_tx_buyer_input);
-        sig_ctxs[2].set_peers_nonce_share(nonce_shares.buyers_warning_tx_seller_input);
-        sig_ctxs[3].set_peers_nonce_share(nonce_shares.sellers_warning_tx_buyer_input);
-        sig_ctxs[4].set_peers_nonce_share(nonce_shares.sellers_warning_tx_seller_input);
-        sig_ctxs[5].set_peers_nonce_share(nonce_shares.buyers_redirect_tx_input);
-        sig_ctxs[6].set_peers_nonce_share(nonce_shares.sellers_redirect_tx_input);
-        sig_ctxs[7].set_peers_nonce_share(nonce_shares.buyers_claim_tx_input);
-        sig_ctxs[8].set_peers_nonce_share(nonce_shares.sellers_claim_tx_input);
+        sig_ctxs[0].set_peers_nonce_share(nonce_shares.swap_tx_input)?;
+        sig_ctxs[1].set_peers_nonce_share(nonce_shares.buyers_warning_tx_buyer_input)?;
+        sig_ctxs[2].set_peers_nonce_share(nonce_shares.buyers_warning_tx_seller_input)?;
+        sig_ctxs[3].set_peers_nonce_share(nonce_shares.sellers_warning_tx_buyer_input)?;
+        sig_ctxs[4].set_peers_nonce_share(nonce_shares.sellers_warning_tx_seller_input)?;
+        sig_ctxs[5].set_peers_nonce_share(nonce_shares.buyers_redirect_tx_input)?;
+        sig_ctxs[6].set_peers_nonce_share(nonce_shares.sellers_redirect_tx_input)?;
+        sig_ctxs[7].set_peers_nonce_share(nonce_shares.buyers_claim_tx_input)?;
+        sig_ctxs[8].set_peers_nonce_share(nonce_shares.sellers_claim_tx_input)?;
+        Ok(())
     }
 
     pub fn aggregate_nonce_shares(&mut self) -> Result<()> {
@@ -597,12 +791,47 @@ impl TradeModel {
             // Unlike the other multisig sighashes, only the seller is able to independently compute
             // the swap-tx-input sighash. The buyer must wait for the next round, when the deposit
             // tx is signed, to partially sign the swap tx using the sighash passed by the seller.
-            self.sign_swap_tx_input_partial(self.swap_tx.builder.input_sighash()?)?;
+            self.sign_swap_tx_input_sighash(self.swap_tx.builder.input_sighash()?)?;
         }
         Ok(())
     }
 
-    pub fn sign_swap_tx_input_partial(&mut self, sighash: TapSighash) -> Result<()> {
+    /// The buyer signs the Swap Tx sighash the seller sent only if it equals the one computed from
+    /// SP and the seller's outputs hash, so the seller cannot use the buyer as a signing oracle or
+    /// choose the hash type, version, lock time or inputs (INV-0001-04). Nothing is stored and no
+    /// nonce is taken unless it matches.
+    pub fn sign_swap_tx_input_partial(
+        &mut self,
+        sighash: TapSighash,
+        outputs_hash: Option<sha256::Hash>,
+    ) -> Result<()> {
+        let seller_payout = self.deposit_tx.builder.seller_payout()?;
+        // Also checked with the prepared txs, but this signature must never be for another key.
+        check_output_key(
+            &self.swap_tx.input_sig_ctx,
+            &seller_payout.prevout.script_pubkey,
+        )?;
+        match outputs_hash {
+            Some(outputs_hash) => {
+                if transaction::swap_tx_key_spend_sighash(seller_payout, outputs_hash) != sighash {
+                    return Err(ProtocolErrorKind::SwapTxSighashMismatch);
+                }
+            }
+            None if REQUIRE_SWAP_TX_OUTPUTS_HASH => {
+                return Err(ProtocolErrorKind::MissingSwapTxOutputsHash);
+            }
+            None => warn!(
+                trade_id = self.trade_id,
+                "Signing a swap tx sighash that the seller sent without its outputs hash."
+            ),
+        }
+        self.sign_swap_tx_input_sighash(sighash)
+    }
+
+    fn sign_swap_tx_input_sighash(&mut self, sighash: TapSighash) -> Result<()> {
+        if self.swap_tx.input_sighash.is_some_and(|s| s != sighash) {
+            return Err(ProtocolErrorKind::ConflictingValue("swap tx input sighash"));
+        }
         let sighash = self.swap_tx.input_sighash.get_or_insert(sighash);
         self.swap_tx.input_sig_ctx.sign_partial(*sighash)?;
         Ok(())
@@ -626,25 +855,33 @@ impl TradeModel {
             self.swap_tx.input_sig_ctx.my_partial_sig().ok().filter(|_| ready_to_release),
             swap_tx_input_sighash:
             self.swap_tx.input_sighash.as_ref(),
+            swap_tx_outputs_hash:
+            self.swap_tx.builder.unsigned_tx().ok().map(transaction::sha_outputs),
             contractual_txids:
             self.contractual_txids().ok().filter(|_| contractual_txids_needed),
         })
     }
 
-    pub fn set_peer_partial_signatures_on_my_txs(&mut self, sigs: &ExchangedSigs<ByVal>) {
+    pub fn set_peer_partial_signatures_on_my_txs(
+        &mut self,
+        sigs: &ExchangedSigs<ByVal>,
+    ) -> Result<()> {
         let my_txs = if self.am_buyer() { &mut self.buyer_txs } else { &mut self.seller_txs };
         my_txs.warning.buyer_input_sig_ctx
-            .set_peers_partial_sig(sigs.peers_warning_tx_buyer_input_partial_signature);
+            .set_peers_partial_sig(sigs.peers_warning_tx_buyer_input_partial_signature)?;
         my_txs.warning.seller_input_sig_ctx
-            .set_peers_partial_sig(sigs.peers_warning_tx_seller_input_partial_signature);
+            .set_peers_partial_sig(sigs.peers_warning_tx_seller_input_partial_signature)?;
         my_txs.redirect.input_sig_ctx
-            .set_peers_partial_sig(sigs.peers_redirect_tx_input_partial_signature);
+            .set_peers_partial_sig(sigs.peers_redirect_tx_input_partial_signature)?;
         my_txs.claim.input_sig_ctx
-            .set_peers_partial_sig(sigs.peers_claim_tx_input_partial_signature);
+            .set_peers_partial_sig(sigs.peers_claim_tx_input_partial_signature)?;
 
         // NOTE: This passed field would normally be 'None' for the seller, as the buyer should redact the field
         // at the trade start and reveal it later, after payment is started, to prevent premature trade closure:
-        sigs.swap_tx_input_partial_signature.map(|s| self.swap_tx.input_sig_ctx.set_peers_partial_sig(s));
+        if let Some(sig) = sigs.swap_tx_input_partial_signature {
+            self.swap_tx.input_sig_ctx.set_peers_partial_sig(sig)?;
+        }
+        Ok(())
     }
 
     pub fn aggregate_partial_signatures(&mut self) -> Result<()> {
@@ -692,6 +929,7 @@ impl TradeModel {
         }
         self.penalty_tx.builder.payout_address()?;
         self.penalty_tx.input_sig_ctx.tweaked_key_ctx()?;
+        self.check_presigned_txs_spend_their_parents()?;
         // Now sign the Deposit Tx. It is CRITICAL that we don't share the PSBT or signed tx until
         // the trade state has successfully advanced past `Init` to `Deposit`.
         if self.am_buyer() {
@@ -700,6 +938,48 @@ impl TradeModel {
             self.deposit_tx.builder.sign_seller_inputs(wallet)?;
         }
         self.update_state(TradeState::Deposit)
+    }
+
+    /// Peers who agree on wrongly wired signing contexts would produce prepared txs that are
+    /// invalid on chain, so check the signatures and keys against the actual parent outputs.
+    fn check_presigned_txs_spend_their_parents(&self) -> Result<()> {
+        let (my_txs, peer_txs) = if self.am_buyer() {
+            (&self.buyer_txs, &self.seller_txs)
+        } else {
+            (&self.seller_txs, &self.buyer_txs)
+        };
+        let deposit_tx = &self.deposit_tx.builder.psbt()?.unsigned_tx;
+        let [my_warning_tx, peers_warning_tx] =
+            [my_txs, peer_txs].map(|txs| txs.warning.builder.unsigned_tx());
+        let [my_warning_tx, peers_warning_tx] = [my_warning_tx?, peers_warning_tx?];
+        my_txs
+            .warning
+            .builder
+            .signed_tx()?
+            .check_key_spend_signatures(&[deposit_tx])?;
+        my_txs
+            .redirect
+            .builder
+            .signed_tx()?
+            .check_key_spend_signatures(&[peers_warning_tx])?;
+        my_txs
+            .claim
+            .builder
+            .signed_tx()?
+            .check_key_spend_signatures(&[my_warning_tx])?;
+
+        // The Swap Tx and Penalty Tx are signed later, so check their keys.
+        let seller_payout_vout = self.deposit_tx.builder.seller_payout()?.outpoint.vout;
+        let [seller_payout, peers_escrow] = [
+            usize::try_from(seller_payout_vout)
+                .ok()
+                .and_then(|vout| deposit_tx.output.get(vout)),
+            peers_warning_tx.output.first(),
+        ]
+        .map(|o| o.ok_or(TransactionErrorKind::MissingTxOutput));
+        check_output_key(&self.swap_tx.input_sig_ctx, &seller_payout?.script_pubkey)?;
+        check_output_key(&self.penalty_tx.input_sig_ctx, &peers_escrow?.script_pubkey)?;
+        Ok(())
     }
 
     pub fn deposit_psbt(&self) -> Result<&Psbt> {
@@ -730,8 +1010,12 @@ impl TradeModel {
         Ok(*self.deposit_tx.builder.txid()?)
     }
 
-    pub fn set_swap_tx_input_peers_partial_signature(&mut self, sig: PartialSignature) {
-        self.swap_tx.input_sig_ctx.set_peers_partial_sig(sig);
+    pub fn set_swap_tx_input_peers_partial_signature(
+        &mut self,
+        sig: PartialSignature,
+    ) -> Result<()> {
+        self.swap_tx.input_sig_ctx.set_peers_partial_sig(sig)?;
+        Ok(())
     }
 
     pub fn aggregate_swap_tx_partial_signatures(&mut self) -> Result<()> {
@@ -777,16 +1061,84 @@ impl TradeModel {
     }
 
     pub fn compute_signed_penalty_tx(&mut self) -> Result<()> {
-        self.penalty_tx.input_sig_ctx.sign_solo(self.penalty_tx.builder.input_sighash()?,
-            *self.keys.my_payout_ctx_mut().peers_key_share()?.prv_key()?)?;
-        self.penalty_tx.builder
-            .set_input_signature(self.penalty_tx.input_sig_ctx.compute_taproot_signature(MaybeScalar::Zero)?)
-            .compute_signed_tx()?;
+        let tx = self.sign_penalty_tx(*self.penalty_tx.builder.fee_rate()?)?;
+        self.penalty_tx.signed_tx = Some(tx);
         Ok(())
     }
 
     pub fn signed_penalty_tx(&self) -> Result<&Transaction> {
-        Ok(self.penalty_tx.builder.signed_tx()?)
+        Ok(self
+            .penalty_tx
+            .signed_tx
+            .as_ref()
+            .ok_or(TransactionErrorKind::MissingTransaction)?)
+    }
+
+    /// Signs the Penalty Tx at `fee_rate`, which may differ on every call, since it may be needed
+    /// long after the closure (INV-0001-11). This needs the full key of the peer's escrow. The
+    /// nonce is derived from the key and the message, and the context has no adaptor point, so a
+    /// new fee rate never reuses a nonce.
+    pub fn sign_penalty_tx(&self, fee_rate: FeeRate) -> Result<Transaction> {
+        let fee_rate = check_fee_rate(fee_rate)?;
+        let peers_prv_key = *self.keys.my_payout_ctx().peers_key_share()?.prv_key()?;
+        let peer_txs = if self.am_buyer() {
+            &self.seller_txs
+        } else {
+            &self.buyer_txs
+        };
+        let mut builder = PenaltyTxBuilder::default();
+        builder
+            .disable_lock_time()
+            .set_input(peer_txs.warning.builder.escrow()?)
+            .set_payout_address(self.penalty_tx.builder.payout_address()?.clone())
+            .set_fee_rate(fee_rate)
+            .compute_unsigned_tx()?;
+        let mut sig_ctx = SigCtx::default();
+        sig_ctx.set_tweaked_key_ctx(self.penalty_tx.input_sig_ctx.tweaked_key_ctx()?.clone());
+        sig_ctx.sign_solo(builder.input_sighash()?, peers_prv_key)?;
+        builder
+            .set_input_signature(sig_ctx.compute_taproot_signature(MaybeScalar::Zero)?)
+            .compute_signed_tx()?;
+        let tx = builder.signed_tx()?.clone();
+        tx.check_key_spend_signatures(&[peer_txs.warning.builder.unsigned_tx()?])?;
+        Ok(tx)
+    }
+
+    /// The answer to a confirmed Warning Tx of the peer: the Penalty Tx if the full key of the
+    /// peer's escrow is held, else our Redirect Tx (ADR-0001 D6 (c), INV-0001-20). It depends only
+    /// on the model as it is now, so call it again on every new block until a spend of the escrow
+    /// confirms: a key share that arrives after the Warning Tx confirmed turns the answer into the
+    /// Penalty Tx, which then replaces a Redirect Tx still in the mempool.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the chain watcher that calls it (WP-06) is not written yet"
+        )
+    )]
+    pub fn response_to_peers_warning_tx(
+        &self,
+        penalty_fee_rate: FeeRate,
+    ) -> Result<PeerWarningTxResponse> {
+        if self
+            .keys
+            .my_payout_ctx()
+            .peers_key_share()
+            .and_then(KeyPair::prv_key)
+            .is_ok()
+        {
+            return Ok(PeerWarningTxResponse::Penalty(
+                self.sign_penalty_tx(penalty_fee_rate)?,
+            ));
+        }
+        let my_txs = if self.am_buyer() {
+            &self.buyer_txs
+        } else {
+            &self.seller_txs
+        };
+        Ok(PeerWarningTxResponse::Redirect(
+            my_txs.redirect.builder.signed_tx()?.clone(),
+        ))
     }
 
     pub fn set_buyer_ready_to_release(&mut self) -> Result<bool> {
@@ -823,7 +1175,7 @@ impl TradeModel {
                 //  owns the confirmation check (BT-01). The daemon now sees the deposit through
                 //  the trade wallet, so the protocol ADR should decide whether it checks too.
                 let prv_key = *self.keys.my_payout_ctx_mut().aggregated_key()?.prv_key()?;
-                self.penalty_tx.builder.signed_tx()?;
+                self.signed_penalty_tx()?;
                 // Import before closing, so a failed import leaves the trade open for a retry.
                 self.import_my_payout_key(prv_key, wallet)?;
             }
@@ -831,7 +1183,7 @@ impl TradeModel {
                 // TODO: As in the cooperative close, import the private key into the wallet,
                 //  not just check we've got it:
                 self.keys.my_payout_ctx_mut().aggregated_key()?.prv_key()?;
-                self.penalty_tx.builder.signed_tx()?;
+                self.signed_penalty_tx()?;
                 // TODO: If forced closure, make sure we've seen the Swap Tx on the network.
             }
             ClosureType::Custom => {
@@ -875,12 +1227,19 @@ impl TradeModel {
         }
     }
 
-    pub fn set_custom_payout_tx_fee_rate(&mut self, fee_rate: FeeRate) {
-        self.custom_payout_tx.builder.set_fee_rate(fee_rate);
+    pub fn set_custom_payout_tx_fee_rate(&mut self, fee_rate: FeeRate) -> Result<()> {
+        self.custom_payout_tx
+            .builder
+            .try_set_fee_rate(check_fee_rate(fee_rate)?)?;
+        Ok(())
     }
 
-    pub fn set_sellers_custom_payout_amount_excluding_fee(&mut self, amount: Amount) {
-        self.custom_payout_tx.builder.set_seller_payout_amount_excluding_fee(amount);
+    pub fn set_sellers_custom_payout_amount_excluding_fee(&mut self, amount: Amount) -> Result<()> {
+        let amount = check_amount(amount, "seller's custom payout amount")?;
+        self.custom_payout_tx
+            .builder
+            .try_set_seller_payout_amount_excluding_fee(amount)?;
+        Ok(())
     }
 
     pub fn compute_custom_payout_tx(&mut self) -> Result<()> {
@@ -935,6 +1294,14 @@ impl ArbitrationTxs {
 }
 
 impl Keys {
+    const fn my_payout_ctx(&self) -> &KeyCtx {
+        if self.am_buyer {
+            &self.buyer_payout_ctx
+        } else {
+            &self.seller_payout_ctx
+        }
+    }
+
     const fn my_payout_ctx_mut(&mut self) -> &mut KeyCtx {
         if self.am_buyer { &mut self.buyer_payout_ctx } else { &mut self.seller_payout_ctx }
     }
@@ -991,6 +1358,77 @@ fn check_payout_key(
     Ok(())
 }
 
+/// Whether the buyer refuses a swap sighash that comes without the seller's outputs hash. This is
+/// ADR-0001 D3 (d), a wire change released together with bisq2's support for the field;
+/// release-gated on ADR-0001 open point 3. With `false` the buyer still checks a hash it gets,
+/// but signs any sighash that comes without one, which is the signing oracle INV-0001-04 closes.
+pub const REQUIRE_SWAP_TX_OUTPUTS_HASH: bool = true;
+
+// Only a build signed off for bisq2 peers without proto field 8 may remove this, and it must ship
+// after the bisq2 proto carries the field (WP-10).
+const _: () = assert!(
+    REQUIRE_SWAP_TX_OUTPUTS_HASH,
+    "the buyer would sign a swap sighash it cannot check"
+);
+
+// Provisional bounds for the fee rates and amounts a client passes in (RP-14), until the fee
+// policy ADR (ADR-0003, FEE_RATE_FLOOR) sets them. The lowest rate, 1 sat/vB, is the default
+// minimum relay fee of Bitcoin Core 29, which the test node runs: newer releases relay lower
+// rates, but a prepared tx is signed once at its rate, and nodes that still run the old default
+// would never relay it. The highest, 1,000 sat/vB, is far above any fee market so far and catches
+// unit errors such as sat/vB passed as sat/kvB.
+pub const MIN_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(250);
+pub const MAX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(250_000);
+
+fn check_fee_rate(fee_rate: FeeRate) -> Result<FeeRate> {
+    if !(MIN_FEE_RATE..=MAX_FEE_RATE).contains(&fee_rate) {
+        return Err(ProtocolErrorKind::OutOfBounds("fee rate"));
+    }
+    Ok(fee_rate)
+}
+
+fn check_amount(amount: Amount, name: &'static str) -> Result<Amount> {
+    if amount > Amount::MAX_MONEY {
+        return Err(ProtocolErrorKind::OutOfBounds(name));
+    }
+    Ok(amount)
+}
+
+/// The escrow and the anchor.
+const WARNING_TX_OUTPUT_COUNT: usize = 2;
+
+/// Fails unless the last of the `output_count` outputs of `tx` is a P2TR anchor to `address`.
+fn check_anchor(tx: &Transaction, address: &Address, output_count: usize) -> Result<()> {
+    let script_pubkey = address.script_pubkey();
+    match tx.output.last() {
+        Some(anchor)
+            if tx.output.len() == output_count
+                && anchor.value == ANCHOR_AMOUNT
+                && anchor.script_pubkey.is_p2tr()
+                && anchor.script_pubkey == script_pubkey =>
+        {
+            Ok(())
+        }
+        _ => Err(ProtocolErrorKind::MalformedPreparedTx("anchor")),
+    }
+}
+
+const fn check_single_output(tx: &Transaction) -> Result<()> {
+    if tx.output.len() != 1 {
+        return Err(ProtocolErrorKind::MalformedPreparedTx("output count"));
+    }
+    Ok(())
+}
+
+/// Fails unless `sig_ctx` signs for the P2TR output with `script_pubkey`.
+fn check_output_key(sig_ctx: &SigCtx, script_pubkey: &Script) -> Result<()> {
+    let tweaked_key = sig_ctx.tweaked_key_ctx()?.tweaked_public_key();
+    if ScriptBuf::new_p2tr_tweaked(tweaked_key) != *script_pubkey {
+        return Err(ProtocolErrorKind::MiswiredSigningContext);
+    }
+    Ok(())
+}
+
 type Result<T, E = ProtocolErrorKind> = std::result::Result<T, E>;
 
 #[derive(Error, Debug)]
@@ -1003,6 +1441,22 @@ pub enum ProtocolErrorKind {
     AccessDenied,
     #[error("the aggregated payout key does not control our Deposit Tx payout output")]
     PayoutKeyMismatch,
+    #[error("a different {0} was already set")]
+    ConflictingValue(&'static str),
+    #[error("missing swap tx outputs hash")]
+    MissingSwapTxOutputsHash,
+    #[error("the swap tx sighash does not match the one computed from the outputs hash")]
+    SwapTxSighashMismatch,
+    #[error("{0} out of bounds")]
+    OutOfBounds(&'static str),
+    #[error("peer address is not P2TR")]
+    NonTaprootAddress,
+    #[error("a multisig output script is not unique among the outputs of the trade's txs")]
+    SharedOutputScript,
+    #[error("malformed prepared tx: {0}")]
+    MalformedPreparedTx(&'static str),
+    #[error("a signing context does not sign for the output its tx spends")]
+    MiswiredSigningContext,
     #[error("unsupported closure type: {0:?}")]
     UnsupportedClosureType(ClosureType),
     #[error("illegal state transition for {role:?}: {old_state} -> {new_state}")]
@@ -1024,10 +1478,13 @@ pub enum ProtocolErrorKind {
         used_msat: u64,
     },
     AddressParse(#[from] bdk_wallet::bitcoin::address::ParseError),
-    Transaction(#[from] protocol::transaction::TransactionErrorKind),
+    Transaction(#[from] TransactionErrorKind),
     Multisig(#[from] protocol::multisig::MultisigErrorKind),
     Wallet(#[from] WalletErrorKind),
 }
+
+#[cfg(test)]
+mod trade_tests;
 
 #[cfg(test)]
 mod tests {

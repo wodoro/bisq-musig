@@ -258,6 +258,128 @@ mod tests {
         Ok(())
     }
 
+    /// The states a trader can move to from `from`, directly or in several steps.
+    fn reachable(
+        from: TradeState,
+        precedes: fn(TradeState, TradeState) -> bool,
+    ) -> Vec<TradeState> {
+        let mut reached = vec![from];
+        let mut i = 0;
+        while let Some(&s) = reached.get(i) {
+            for t in TradeState::VALUES {
+                if precedes(s, t) && !reached.contains(&t) {
+                    reached.push(t);
+                }
+            }
+            i += 1;
+        }
+        reached
+    }
+
+    #[test]
+    fn a_trader_that_released_its_key_share_never_reaches_its_own_warning() {
+        // INV-0001-21 (a): the seller releases its share in `SellerReadyToRelease`, the buyer
+        // when it closes cooperatively.
+        use ClosureType::Cooperative;
+        use TradeState::{BuyersWarning, SellerReadyToRelease, SellersWarning, TradeClosed};
+
+        for from in [SellerReadyToRelease, TradeClosed(Cooperative)] {
+            let reached = reachable(from, TradeState::precedes_for_seller);
+            assert!(
+                !reached.contains(&SellersWarning),
+                "seller from {from}: {reached:?}"
+            );
+        }
+        let reached = reachable(TradeClosed(Cooperative), TradeState::precedes_for_buyer);
+        assert!(!reached.contains(&BuyersWarning), "buyer: {reached:?}");
+    }
+
+    /// The states of one role in which a confirmed peer Warning Tx needs an answer.
+    struct ResponseCase {
+        role: &'static str,
+        precedes: fn(TradeState, TradeState) -> bool,
+        /// The trader lacks the full key of the peer's escrow, and the deposit payouts may be
+        /// unspent.
+        lacking_key: &'static [TradeState],
+        holding_key: &'static [TradeState],
+        redirect: TradeState,
+        penalty: TradeState,
+    }
+
+    /// The cases of INV-0001-21 (b) and (d) that the state machine does not allow yet. Each is a
+    /// missing transition for ADR-0004 to add; remove its entry when it does.
+    // TODO(INV-0001-21): open, owned by ADR-0004. The chain watcher (WP-06) must not answer a
+    //  peer's Warning Tx while this list is not empty; `trades_allowed_on` lists it.
+    const KNOWN_GAPS: [&str; 5] = [
+        "buyer from BuyersWarning to TradeClosed(BuyersRedirect)",
+        "buyer from TradeClosed(Forced) to TradeClosed(BuyersPenaltyTx)",
+        "seller from SellerReadyToRelease to TradeClosed(SellersRedirect)",
+        "seller from SellersWarning to TradeClosed(SellersRedirect)",
+        "seller from TradeClosed(Forced) to TradeClosed(SellersRedirect)",
+    ];
+
+    #[test]
+    fn a_confirmed_peer_warning_is_answered_from_every_state_but_the_known_gaps() {
+        // INV-0001-21 (b, d): without the peer's key the trader reaches its Redirect closure,
+        // with it its Penalty closure.
+        use ClosureType::{
+            BuyersPenaltyTx, BuyersRedirect, Cooperative, Forced, SellersPenaltyTx, SellersRedirect,
+        };
+        use TradeState::{
+            BuyerReadyToRelease, BuyersWarning, CustomPayoutSigned, Deposit, SellerReadyToRelease,
+            SellersWarning, TradeClosed,
+        };
+        let cases = [
+            ResponseCase {
+                role: "buyer",
+                precedes: TradeState::precedes_for_buyer,
+                lacking_key: &[
+                    Deposit,
+                    BuyerReadyToRelease,
+                    CustomPayoutSigned,
+                    BuyersWarning,
+                    SellersWarning,
+                ],
+                holding_key: &[TradeClosed(Cooperative), TradeClosed(Forced)],
+                redirect: TradeClosed(BuyersRedirect),
+                penalty: TradeClosed(BuyersPenaltyTx),
+            },
+            ResponseCase {
+                role: "seller",
+                precedes: TradeState::precedes_for_seller,
+                lacking_key: &[
+                    Deposit,
+                    BuyerReadyToRelease,
+                    SellerReadyToRelease,
+                    CustomPayoutSigned,
+                    BuyersWarning,
+                    SellersWarning,
+                    TradeClosed(Forced),
+                ],
+                holding_key: &[TradeClosed(Cooperative)],
+                redirect: TradeClosed(SellersRedirect),
+                penalty: TradeClosed(SellersPenaltyTx),
+            },
+        ];
+        let mut gaps = vec![];
+        for case in cases {
+            for (states, target) in [
+                (case.lacking_key, case.redirect),
+                (case.holding_key, case.penalty),
+            ] {
+                for &from in states {
+                    if !reachable(from, case.precedes).contains(&target) {
+                        gaps.push(format!("{} from {from} to {target}", case.role));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            gaps, KNOWN_GAPS,
+            "INV-0001-21 (b)(d): a gap closed or opened; update KNOWN_GAPS and ADR-0004"
+        );
+    }
+
     #[test]
     fn trade_state_has_expected_full_dag() -> std::fmt::Result {
         let mut dag = "digraph transitions {\n".to_owned();

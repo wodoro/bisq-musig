@@ -547,6 +547,16 @@ async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
         address: env.new_address()?.to_string(),
         amount: TRADE_FEE.to_sat(),
     };
+    // A fee rate the daemon refuses is the client's fault, and the trade goes on after it.
+    let mut out_of_bounds = nonce_shares_request(&buyer_keys, &trade_fee_receiver);
+    out_of_bounds.prepared_tx_fee_rate = 1;
+    let err = seller
+        .musig
+        .get_nonce_shares(out_of_bounds)
+        .await
+        .expect_err("a fee rate below the floor");
+    assert_eq!(err.code(), Code::InvalidArgument, "got: {err}");
+    assert_eq!(err.message(), "fee rate out of bounds", "got: {err}");
     let seller_nonces = seller
         .musig
         .get_nonce_shares(nonce_shares_request(&buyer_keys, &trade_fee_receiver))
@@ -572,6 +582,14 @@ async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
             &again, nonces,
             "a retried GetNonceShares must answer the same"
         );
+        let mut conflicting = nonce_shares_request(peers_keys, &trade_fee_receiver);
+        conflicting.trade_amount += 1;
+        let err = daemon
+            .musig
+            .get_nonce_shares(conflicting)
+            .await
+            .expect_err("a retry with another trade amount");
+        assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
     }
 
     let lock_probe_address = env.new_address()?;
@@ -692,6 +710,20 @@ async fn cooperative_trade(source: ChainSource) -> anyhow::Result<()> {
         redirection_receivers: redirection_receivers.clone(),
         buyer_ready_to_release: false,
     };
+    // A peer payout address that is not P2TR is the peer's fault, and is refused before it is
+    // stored, so the real message is still taken afterwards.
+    //noinspection SpellCheckingInspection
+    let non_taproot = NonceSharesMessage {
+        claim_tx_payout_address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_owned(),
+        ..buyer_nonces.clone()
+    };
+    let err = seller
+        .musig
+        .get_partial_signatures(partial_sigs_request(&non_taproot))
+        .await
+        .expect_err("a P2WPKH peer payout address");
+    assert_eq!(err.code(), Code::InvalidArgument, "got: {err}");
+    assert_eq!(err.message(), "peer address is not P2TR", "got: {err}");
     let seller_sigs: PartialSignaturesMessage = seller
         .musig
         .get_partial_signatures(partial_sigs_request(&buyer_nonces))

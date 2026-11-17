@@ -101,6 +101,9 @@ message PartialSignaturesMessage {
   optional bytes swapTxInputPartialSignature = 5;
   optional bytes swapTxInputSighash = 6;
   optional ContractualTxIds contractualTxIds = 7;
+  // BIP341 sha_outputs of the seller's Swap Tx, sent with swapTxInputSighash so that the buyer can
+  // compute the sighash it signs instead of trusting it (ADR-0001 D3 (d)).
+  optional bytes swapTxOutputsHash = 8;
 }
 
 message DepositTxSignatureRequest {

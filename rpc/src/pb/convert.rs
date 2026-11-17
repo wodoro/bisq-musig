@@ -1,5 +1,5 @@
 use bdk_wallet::bitcoin::address::NetworkUnchecked;
-use bdk_wallet::bitcoin::hashes::Hash as _;
+use bdk_wallet::bitcoin::hashes::{Hash as _, sha256};
 use bdk_wallet::bitcoin::{
     Address, Amount, Psbt, TapSighash, Transaction, Txid, XOnlyPublicKey, consensus,
 };
@@ -114,6 +114,7 @@ impl_try_proto_into_for_slice!(MaybeScalar, MaybeScalar::try_from, "scalar");
 
 impl_try_proto_into_for_slice!(Txid, Txid::from_slice, "txid");
 impl_try_proto_into_for_slice!(TapSighash, TapSighash::from_slice, "sighash");
+impl_try_proto_into_for_slice!(sha256::Hash, sha256::Hash::from_slice, "SHA256 hash");
 impl_try_proto_into_for_slice!(XOnlyPublicKey, XOnlyPublicKey::from_slice, "x-only pubkey");
 impl_try_proto_into_for_slice!(Transaction, consensus::deserialize, "transaction");
 impl_try_proto_into_for_slice!(Psbt, Psbt::deserialize, "PSBT");
@@ -159,7 +160,13 @@ impl<T, S: TryProtoInto<T>> TryProtoInto<Option<T>> for Option<S> {
     }
 }
 
-type SentAddressesNoncesPair<'a> = (ExchangedAddresses<'a, ByRef>, ExchangedNonces<'a, ByRef>);
+/// Everything a `NonceSharesMessage` carries, so that no field is left at a placeholder value.
+pub struct SentNonceShares<'a> {
+    pub addresses: ExchangedAddresses<'a, ByRef>,
+    pub half_deposit_psbt: &'a Psbt,
+    pub redirection_amount_msat: u64,
+    pub nonces: ExchangedNonces<'a, ByRef>,
+}
 
 type ReceivedAddressesNoncesPair<'a> = (ExchangedAddresses<'a, ByVal, NetworkUnchecked>, ExchangedNonces<'a, ByVal>);
 
@@ -210,6 +217,8 @@ impl<'a> TryProtoInto<ExchangedSigs<'a, ByVal>> for PartialSignaturesMessage {
             self.swap_tx_input_partial_signature.try_proto_into()?,
             swap_tx_input_sighash:
             self.swap_tx_input_sighash.try_proto_into()?,
+            swap_tx_outputs_hash:
+            self.swap_tx_outputs_hash.try_proto_into()?,
             contractual_txids:
             None, // ignore any contract-forming txids passed by the client
         })
@@ -227,12 +236,17 @@ impl From<musigrpc::Role> for Role {
     }
 }
 
-impl From<SentAddressesNoncesPair<'_>> for NonceSharesMessage {
-    fn from((addresses, nonces): SentAddressesNoncesPair) -> Self {
+impl From<SentNonceShares<'_>> for NonceSharesMessage {
+    fn from(sent: SentNonceShares) -> Self {
+        let SentNonceShares {
+            addresses,
+            half_deposit_psbt,
+            redirection_amount_msat,
+            nonces,
+        } = sent;
         Self {
-            // Use default value for the PSBT & redirection amount fields. TODO: A little hacky; consider refactoring proto.
-            half_deposit_psbt: Vec::default(),
-            redirection_amount_msat: 0,
+            half_deposit_psbt: half_deposit_psbt.serialize(),
+            redirection_amount_msat,
             // Addresses...
             warning_tx_fee_bump_address: addresses.warning_tx_fee_bump.to_string(),
             redirect_tx_fee_bump_address: addresses.redirect_tx_fee_bump.to_string(),
@@ -287,6 +301,8 @@ impl From<ExchangedSigs<'_, ByRef>> for PartialSignaturesMessage {
             value.swap_tx_input_partial_signature.map(|s| s.serialize().into()),
             swap_tx_input_sighash:
             value.swap_tx_input_sighash.map(|s| s.as_byte_array().into()),
+            swap_tx_outputs_hash:
+            value.swap_tx_outputs_hash.map(|h| h.as_byte_array().into()),
             contractual_tx_ids:
             value.contractual_txids.map(ContractualTxids::into),
         }
@@ -337,8 +353,28 @@ impl From<TxConfidence> for ConfEvent {
 }
 
 impl From<ProtocolErrorKind> for Status {
+    /// The client or the peer sent something the trade cannot use, so that a client can tell it
+    /// from a daemon failure. Everything else stays INTERNAL until RD-22 sorts it.
     fn from(value: ProtocolErrorKind) -> Self {
-        Self::internal(value.to_string())
+        use ProtocolErrorKind as P;
+        use protocol::multisig::MultisigErrorKind as M;
+        use protocol::transaction::TransactionErrorKind as T;
+        let message = value.to_string();
+        match value {
+            P::OutOfBounds(_)
+            | P::NonTaprootAddress
+            | P::SharedOutputScript
+            | P::MalformedPreparedTx(_)
+            | P::SwapTxSighashMismatch
+            | P::MissingSwapTxOutputsHash
+            | P::Multisig(M::InvalidPeersPartialSig)
+            | P::Transaction(T::NonstandardOutputScript(_)) => Self::invalid_argument(message),
+            // A retry that differs from what this trade already took.
+            P::ConflictingValue(_)
+            | P::Multisig(M::ConflictingValue)
+            | P::Transaction(T::ConflictingValue(_)) => Self::failed_precondition(message),
+            _ => Self::internal(message),
+        }
     }
 }
 
@@ -373,6 +409,126 @@ mod tests {
         }
         let absent = serde_json::to_string(&CloseTradeRequest::default()).unwrap();
         assert!(!absent.contains("<redacted>"), "{absent}");
+    }
+
+    #[test]
+    fn peer_messages_with_a_field_of_the_wrong_length_are_refused() {
+        // SR-24, Rust side: every fixed-length field of a peer message is decoded at its exact
+        // length, so a truncated or padded field is an invalid argument, not a silent misread.
+        use musig2::secp::Scalar;
+        type Field = fn(&mut PartialSignaturesMessage) -> &mut Vec<u8>;
+
+        use super::{ExchangedSigs, ReceivedAddressesNoncesPair, TryProtoInto};
+        use crate::pb::musigrpc::{NonceSharesMessage, PartialSignaturesMessage};
+        use crate::storage::ByVal;
+
+        let partial_signatures = || PartialSignaturesMessage {
+            peers_warning_tx_buyer_input_partial_signature: vec![1; 32],
+            peers_warning_tx_seller_input_partial_signature: vec![1; 32],
+            peers_redirect_tx_input_partial_signature: vec![1; 32],
+            peers_claim_tx_input_partial_signature: vec![1; 32],
+            swap_tx_input_partial_signature: Some(vec![1; 32]),
+            swap_tx_input_sighash: Some(vec![2; 32]),
+            swap_tx_outputs_hash: Some(vec![3; 32]),
+            contractual_tx_ids: None,
+        };
+        let decodes = |m: PartialSignaturesMessage| {
+            match TryProtoInto::<ExchangedSigs<ByVal>>::try_proto_into(m) {
+                Ok(_) => true,
+                Err(status) => {
+                    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+                    false
+                }
+            }
+        };
+        assert!(decodes(partial_signatures()));
+        let fields: [Field; 7] = [
+            |m| &mut m.peers_warning_tx_buyer_input_partial_signature,
+            |m| &mut m.peers_warning_tx_seller_input_partial_signature,
+            |m| &mut m.peers_redirect_tx_input_partial_signature,
+            |m| &mut m.peers_claim_tx_input_partial_signature,
+            |m| m.swap_tx_input_partial_signature.as_mut().expect("set"),
+            |m| m.swap_tx_input_sighash.as_mut().expect("set"),
+            |m| m.swap_tx_outputs_hash.as_mut().expect("set"),
+        ];
+        for (i, field) in fields.into_iter().enumerate() {
+            for len in [0, 31, 33] {
+                let mut message = partial_signatures();
+                field(&mut message).resize(len, 1);
+                assert!(!decodes(message), "field {i} with {len} bytes");
+            }
+        }
+
+        let [r1, r2] = [Scalar::one(), Scalar::two()].map(|k| k.base_point_mul());
+        let nonce = musig2::PubNonce::new(r1, r2).serialize().to_vec();
+        let address = "bcrt1p88h9s6lq8jw3ehdlljp7sa85kwpp9lvyrl077twvjnackk4lxt0sffnlrk".to_owned();
+        let nonce_shares = || NonceSharesMessage {
+            warning_tx_fee_bump_address: address.clone(),
+            redirect_tx_fee_bump_address: address.clone(),
+            claim_tx_payout_address: address.clone(),
+            half_deposit_psbt: vec![],
+            redirection_amount_msat: 0,
+            swap_tx_input_nonce_share: nonce.clone(),
+            buyers_warning_tx_buyer_input_nonce_share: nonce.clone(),
+            buyers_warning_tx_seller_input_nonce_share: nonce.clone(),
+            sellers_warning_tx_buyer_input_nonce_share: nonce.clone(),
+            sellers_warning_tx_seller_input_nonce_share: nonce.clone(),
+            buyers_redirect_tx_input_nonce_share: nonce.clone(),
+            sellers_redirect_tx_input_nonce_share: nonce.clone(),
+            buyers_claim_tx_input_nonce_share: nonce.clone(),
+            sellers_claim_tx_input_nonce_share: nonce.clone(),
+        };
+        let decodes = |m: NonceSharesMessage| {
+            match TryProtoInto::<ReceivedAddressesNoncesPair>::try_proto_into(m) {
+                Ok(_) => true,
+                Err(status) => {
+                    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+                    false
+                }
+            }
+        };
+        assert!(decodes(nonce_shares()));
+        for len in [0, 65, 67] {
+            let mut message = nonce_shares();
+            message.sellers_claim_tx_input_nonce_share.resize(len, 2);
+            assert!(!decodes(message), "nonce with {len} bytes");
+        }
+        let mut message = nonce_shares();
+        message.claim_tx_payout_address.pop();
+        assert!(!decodes(message), "address with a bad checksum");
+    }
+
+    #[test]
+    fn faults_of_the_client_or_the_peer_are_not_internal_errors() {
+        use protocol::multisig::MultisigErrorKind;
+        use protocol::transaction::TransactionErrorKind;
+        use tonic::{Code, Status};
+
+        use crate::protocol::ProtocolErrorKind as P;
+        let code = |e: P| Status::from(e).code();
+        for e in [
+            P::OutOfBounds("fee rate"),
+            P::NonTaprootAddress,
+            P::SharedOutputScript,
+            P::MalformedPreparedTx("anchor"),
+            P::SwapTxSighashMismatch,
+            P::MissingSwapTxOutputsHash,
+            P::Multisig(MultisigErrorKind::InvalidPeersPartialSig),
+            P::Transaction(TransactionErrorKind::NonstandardOutputScript(0)),
+        ] {
+            assert_eq!(code(e), Code::InvalidArgument);
+        }
+        for e in [
+            P::ConflictingValue("peer's multisig script key"),
+            P::Multisig(MultisigErrorKind::ConflictingValue),
+            P::Transaction(TransactionErrorKind::ConflictingValue("fee_rate")),
+        ] {
+            assert_eq!(code(e), Code::FailedPrecondition);
+        }
+        assert_eq!(code(P::MiswiredSigningContext), Code::Internal);
+        assert_eq!(code(P::AccessDenied), Code::Internal);
+        let status = Status::from(P::OutOfBounds("fee rate"));
+        assert_eq!(status.message(), "fee rate out of bounds");
     }
 
     #[test]

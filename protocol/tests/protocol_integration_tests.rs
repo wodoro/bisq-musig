@@ -271,6 +271,15 @@ fn test_redirect() -> anyhow::Result<()> {
     let (alice, bob) = initial_tx_creation(&mut env)?;
     // alice broadcasts WarningTx
     let bob_warn_id = bob.warning_tx_me.broadcast(&bob.ctx)?;
+    // INV-0001-08: the RedirectTx has nSequence 1, so it cannot join its unconfirmed parent.
+    let error = alice
+        .redirect_tx_me
+        .broadcast(&alice.ctx)
+        .expect_err("RedirectTx before one confirmation");
+    assert!(
+        format!("{error:#}").contains("non-BIP68-final"),
+        "{error:#}"
+    );
     env.mine_block()?;
     dbg!(bob_warn_id);
 

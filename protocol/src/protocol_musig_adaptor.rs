@@ -212,8 +212,8 @@ impl BMPProtocol {
         );
 
         // key Aggregation -----
-        self.p_tik.set_peers_pub_key(bob.p_a);
-        self.q_tik.set_peers_pub_key(bob.q_a);
+        self.p_tik.set_peers_pub_key(bob.p_a)?;
+        self.q_tik.set_peers_pub_key(bob.q_a)?;
         self.p_tik.aggregate_pub_key_shares()?;
         self.q_tik.aggregate_pub_key_shares()?;
         // now we have the aggregated key
@@ -394,13 +394,13 @@ impl RedirectTx {
 
     fn build_partial_sig(&mut self, peer_nonce: PubNonce) -> anyhow::Result<PartialSignature> {
         let msg = self.builder.input_sighash()?;
-        self.sig.set_peers_nonce_share(peer_nonce);
+        self.sig.set_peers_nonce_share(peer_nonce)?;
         self.sig.aggregate_nonce_shares()?;
         Ok(*self.sig.sign_partial(msg)?)
     }
 
     pub fn aggregate_sigs(&mut self, part_sig: PartialSignature) -> anyhow::Result<()> {
-        self.sig.set_peers_partial_sig(part_sig);
+        self.sig.set_peers_partial_sig(part_sig)?;
         self.sig.aggregate_partial_signatures()?;
 
         // now stuff those signatures into the transaction
@@ -456,13 +456,13 @@ impl ClaimTx {
 
     fn build_partial_sig(&mut self, peer_nonce: PubNonce) -> anyhow::Result<PartialSignature> {
         let msg = self.builder.input_sighash()?;
-        self.sig.set_peers_nonce_share(peer_nonce);
+        self.sig.set_peers_nonce_share(peer_nonce)?;
         self.sig.aggregate_nonce_shares()?;
         Ok(*self.sig.sign_partial(msg)?)
     }
 
     pub fn aggregate_sigs(&mut self, part_sig: PartialSignature) -> anyhow::Result<()> {
-        self.sig.set_peers_partial_sig(part_sig);
+        self.sig.set_peers_partial_sig(part_sig)?;
         self.sig.aggregate_partial_signatures()?;
 
         // now stuff those signatures into the transaction
@@ -577,24 +577,28 @@ impl WarningTx {
 
     fn build_partial_sig(&mut self, peer_nonce_p: PubNonce, peer_nonce_q: PubNonce) -> anyhow::Result<[PartialSignature; 2]> {
         let p_msg = self.builder.buyer_input_sighash()?;
-        self.sig_p.set_peers_nonce_share(peer_nonce_p);
+        self.sig_p.set_peers_nonce_share(peer_nonce_p)?;
         self.sig_p.aggregate_nonce_shares()?;
         let p_part = *self.sig_p.sign_partial(p_msg)?;
 
         let q_msg = self.builder.seller_input_sighash()?;
-        self.sig_q.set_peers_nonce_share(peer_nonce_q);
+        self.sig_q.set_peers_nonce_share(peer_nonce_q)?;
         self.sig_q.aggregate_nonce_shares()?;
         let q_part = *self.sig_q.sign_partial(q_msg)?;
 
         Ok([p_part, q_part])
     }
 
-    pub fn aggregate_sigs(&mut self, p_part_sig: PartialSignature, q_part_sig: PartialSignature) -> anyhow::Result<()> {
+    pub fn aggregate_sigs(
+        &mut self,
+        p_part_sig: PartialSignature,
+        q_part_sig: PartialSignature,
+    ) -> anyhow::Result<()> {
         dbg!("agg p");
-        self.sig_p.set_peers_partial_sig(p_part_sig);
+        self.sig_p.set_peers_partial_sig(p_part_sig)?;
         self.sig_p.aggregate_partial_signatures()?;
         dbg!("agg q");
-        self.sig_q.set_peers_partial_sig(q_part_sig);
+        self.sig_q.set_peers_partial_sig(q_part_sig)?;
         self.sig_q.aggregate_partial_signatures()?;
 
         // now stuff those signatures into the transaction
@@ -673,13 +677,13 @@ impl SwapTx {
 
     pub fn build_partial_sig(&mut self, other_nonce: PubNonce) -> anyhow::Result<PartialSignature> {
         let msg = self.builder.input_sighash()?;
-        self.fund_sig.set_peers_nonce_share(other_nonce);
+        self.fund_sig.set_peers_nonce_share(other_nonce)?;
         self.fund_sig.aggregate_nonce_shares()?;
         Ok(*self.fund_sig.sign_partial(msg)?)
     }
 
     pub fn aggregate_sigs(&mut self, other_sig: PartialSignature) -> anyhow::Result<()> {
-        self.fund_sig.set_peers_partial_sig(other_sig);
+        self.fund_sig.set_peers_partial_sig(other_sig)?;
         self.fund_sig.aggregate_partial_signatures()?;
         Ok(())
     }

@@ -17,7 +17,7 @@ use tracing::{Span, debug, error, instrument, trace, warn};
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::bmp_wallet_service::status_from;
-use crate::pb::convert::{CheckInSignedRange as _, TryProtoInto};
+use crate::pb::convert::{CheckInSignedRange as _, SentNonceShares, TryProtoInto};
 pub use crate::pb::musigrpc::musig_server::MusigServer;
 use crate::pb::musigrpc::{
     CloseTradeRequest, CloseTradeResponse, CustomCloseTradeRequest, CustomCloseTradeResponse,
@@ -142,7 +142,15 @@ fn lock_trade_model(trade_model: &Mutex<TradeModel>) -> Result<MutexGuard<'_, Tr
 ///   ADR records that the client owns that check (BT-01);
 /// - trade funding uses only confirmed coins and does not force in imported ones (RW-09), and trade
 ///   addresses are never handed out twice (RW-03, RW-04);
-/// - the network of the Bitcoin Core node is checked against the wallet's.
+/// - the network of the Bitcoin Core node is checked against the wallet's;
+/// - ADR-0001 open points 1 and 6 are signed off (Redirect Tx nSequence 1 and version 3), the
+///   fee-bumping child of the Redirect Tx anchor is built as a TRUC child (version 3, at most 1000
+///   vB), and the daemon checks at runtime that its node relays TRUC txs (Bitcoin Core 28+) and the
+///   prepared tx fee floor (`MIN_FEE_RATE`);
+/// - a peer's confirmed Warning Tx is answered by the chain watcher (WP-06) from every state, so
+///   the known gaps of INV-0001-21 (b)(d) in `protocol::state` are closed (ADR-0004);
+/// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8, WP-10), without
+///   which a buyer refuses every trade.
 pub const fn trades_allowed_on(network: Network) -> bool {
     matches!(
         network,
@@ -215,18 +223,18 @@ impl musig_server::Musig for MusigImpl {
                 buyer_payout: request.buyer_output_peers_pub_key_share.try_proto_into()?,
                 seller_payout: request.seller_output_peers_pub_key_share.try_proto_into()?,
                 multisig_script: request.peers_multisig_script_key.try_proto_into()?,
-            });
+            })?;
             trade_model.aggregate_key_shares()?;
             trade_model.set_trade_amount(
-                Amount::from_sat(request.trade_amount.check_in_signed_range()?));
+                Amount::from_sat(request.trade_amount.check_in_signed_range()?))?;
             trade_model.set_buyers_security_deposit(
-                Amount::from_sat(request.buyers_security_deposit.check_in_signed_range()?));
+                Amount::from_sat(request.buyers_security_deposit.check_in_signed_range()?))?;
             trade_model.set_sellers_security_deposit(
-                Amount::from_sat(request.sellers_security_deposit.check_in_signed_range()?));
+                Amount::from_sat(request.sellers_security_deposit.check_in_signed_range()?))?;
             trade_model.set_deposit_tx_fee_rate(
-                FeeRate::from_sat_per_kwu(request.deposit_tx_fee_rate.check_in_signed_range()?));
+                FeeRate::from_sat_per_kwu(request.deposit_tx_fee_rate.check_in_signed_range()?))?;
             trade_model.set_prepared_tx_fee_rate(
-                FeeRate::from_sat_per_kwu(request.prepared_tx_fee_rate.check_in_signed_range()?));
+                FeeRate::from_sat_per_kwu(request.prepared_tx_fee_rate.check_in_signed_range()?))?;
             trade_model.set_trade_fee_receiver(request.trade_fee_receiver.try_proto_into()?)?;
             trade_model.init_my_addresses(wallet)?;
             trade_model.init_my_half_deposit_psbt(wallet)?;
@@ -234,15 +242,13 @@ impl musig_server::Musig for MusigImpl {
 
             let redirection_amount_msat = trade_model.redirection_amount_msat()?
                 .check_in_signed_range()?;
-            let my_addresses = trade_model.my_addresses()?;
-            let my_half_deposit_psbt = trade_model.my_half_deposit_psbt()?;
-            let my_nonce_shares = trade_model.my_nonce_shares()?;
-
-            Ok(NonceSharesMessage {
-                half_deposit_psbt: my_half_deposit_psbt.serialize(),
+            Ok(SentNonceShares {
+                addresses: trade_model.my_addresses()?,
+                half_deposit_psbt: trade_model.my_half_deposit_psbt()?,
                 redirection_amount_msat,
-                ..(my_addresses, my_nonce_shares).into()
-            })
+                nonces: trade_model.my_nonce_shares()?,
+            }
+            .into())
         })
         .await
     }
@@ -258,14 +264,14 @@ impl musig_server::Musig for MusigImpl {
             } else {
                 let peer_nonce_shares = request.peers_nonce_shares
                     .ok_or_else(|| Status::not_found("missing request.peers_nonce_shares"))?;
-                trade_model.set_peer_half_deposit_psbt((&peer_nonce_shares.half_deposit_psbt[..]).try_proto_into()?);
+                trade_model.set_peer_half_deposit_psbt((&peer_nonce_shares.half_deposit_psbt[..]).try_proto_into()?)?;
                 trade_model.compute_unsigned_deposit_tx()?;
                 trade_model.set_redirection_receivers(request.redirection_receivers.into_iter().map(TryProtoInto::try_proto_into))?;
                 trade_model.check_redirect_tx_params()?;
                 let (addresses, nonce_shares) = peer_nonce_shares.try_proto_into()?;
                 trade_model.set_peer_addresses(addresses)?;
                 trade_model.compute_unsigned_prepared_txs()?;
-                trade_model.set_peer_nonce_shares(nonce_shares);
+                trade_model.set_peer_nonce_shares(nonce_shares)?;
                 trade_model.aggregate_nonce_shares()?;
                 trade_model.sign_partial()?;
             }
@@ -286,9 +292,11 @@ impl musig_server::Musig for MusigImpl {
             if trade_model.am_buyer() {
                 let sighash = peers_partial_signatures.swap_tx_input_sighash.as_ref()
                     .ok_or_else(|| Status::not_found("missing request.peers_partial_signatures.swap_tx_input_sighash"))?;
-                trade_model.sign_swap_tx_input_partial((&sighash[..]).try_proto_into()?)?;
+                let outputs_hash = peers_partial_signatures.swap_tx_outputs_hash.as_deref()
+                    .map(TryProtoInto::try_proto_into).transpose()?;
+                trade_model.sign_swap_tx_input_partial((&sighash[..]).try_proto_into()?, outputs_hash)?;
             }
-            trade_model.set_peer_partial_signatures_on_my_txs(&peers_partial_signatures.try_proto_into()?);
+            trade_model.set_peer_partial_signatures_on_my_txs(&peers_partial_signatures.try_proto_into()?)?;
             trade_model.aggregate_partial_signatures()?;
             trade_model.compute_my_signed_prepared_txs()?;
             trade_model.sign_deposit_psbt(wallet)?;
@@ -369,7 +377,7 @@ impl musig_server::Musig for MusigImpl {
                 Ok(SwapTxSignatureResponse { peer_output_prv_key_share: Some(prv_key_share.serialize().into()) })
             } else {
                 trade_model.set_swap_tx_input_peers_partial_signature(
-                    request.swap_tx_input_peers_partial_signature.try_proto_into()?);
+                    request.swap_tx_input_peers_partial_signature.try_proto_into()?)?;
                 trade_model.aggregate_swap_tx_partial_signatures()?;
                 trade_model.set_buyer_ready_to_release()?;
 
@@ -429,9 +437,9 @@ impl musig_server::Musig for MusigImpl {
     ) -> Result<Response<CustomPayoutPsbt>> {
         self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             trade_model.set_sellers_custom_payout_amount_excluding_fee(
-                Amount::from_sat(request.sellers_payout_amount_excluding_fee.check_in_signed_range()?));
+                Amount::from_sat(request.sellers_payout_amount_excluding_fee.check_in_signed_range()?))?;
             trade_model.set_custom_payout_tx_fee_rate(
-                FeeRate::from_sat_per_kwu(request.fee_rate.check_in_signed_range()?));
+                FeeRate::from_sat_per_kwu(request.fee_rate.check_in_signed_range()?))?;
             trade_model.compute_custom_payout_tx()?;
             trade_model.sign_custom_payout_psbt(wallet)?;
             let psbt = trade_model.custom_payout_psbt()?;

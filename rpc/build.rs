@@ -48,7 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serde_serialized_type("PartialSignaturesMessage", &[
             base64("peersWarningTxBuyerInputPartialSignature"), base64("peersWarningTxSellerInputPartialSignature"),
             base64("peersRedirectTxInputPartialSignature"), base64("peersClaimTxInputPartialSignature"),
-            opt_base64("swapTxInputPartialSignature"), opt_base64("swapTxInputSighash")
+            opt_base64("swapTxInputPartialSignature"), opt_base64("swapTxInputSighash"),
+            opt_base64("swapTxOutputsHash")
         ])
         .serde_serialized_type("DepositPsbt", &[
             base64("depositPsbt")

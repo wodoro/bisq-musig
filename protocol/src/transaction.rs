@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use bdk_wallet::bitcoin::amount::CheckedSum as _;
+use bdk_wallet::bitcoin::hashes::{Hash as _, HashEngine as _, sha256};
 use bdk_wallet::bitcoin::policy::MAX_STANDARD_TX_WEIGHT;
 use bdk_wallet::bitcoin::psbt::ExtractTxError;
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache};
@@ -8,10 +9,11 @@ use bdk_wallet::bitcoin::taproot::{Signature, TAPROOT_ANNEX_PREFIX};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, OutPoint, Psbt, Sequence, TapSighash, TapSighashType,
-    Transaction, TxIn, TxOut, Txid, Weight, Witness, absolute, relative,
+    Transaction, TxIn, TxOut, Txid, Weight, Witness, absolute, consensus, relative,
 };
 use bdk_wallet::miniscript::DefiniteDescriptorKey;
 use bdk_wallet::miniscript::psbt::PsbtInputExt as _;
+use musig2::secp::Point;
 use paste::paste;
 use rand::RngCore;
 use relative::LockTime;
@@ -22,21 +24,41 @@ use crate::psbt;
 use crate::receiver::ReceiverList;
 
 pub const REGTEST_WARNING_LOCK_TIME: LockTime = LockTime::from_height(5);
-pub const REGTEST_REDIRECT_LOCK_TIME: LockTime = LockTime::ZERO;
 pub const REGTEST_CLAIM_LOCK_TIME: LockTime = LockTime::from_height(5);
 
 // TODO: Consider further (also, we may want different delays for fiat & altcoin trades):
 pub const MAINNET_WARNING_LOCK_TIME: LockTime = LockTime::from_height(144 * 10);
-// TODO: Consider further (zero disables relative lock time):
-pub const MAINNET_REDIRECT_LOCK_TIME: LockTime = LockTime::ZERO;
+/// One block on every network, so that the Redirect Tx cannot enter the mempool together with
+/// the Warning Tx it spends, which a poster could otherwise use to pin it (ADR-0001 D2,
+/// INV-0001-07). Proposal, release-gated on ADR-0001 open point 1; revert it here.
+pub const REDIRECT_LOCK_TIME: LockTime = LockTime::from_height(1);
 // TODO: Consider further:
 pub const MAINNET_CLAIM_LOCK_TIME: LockTime = LockTime::from_height(144 * 5);
 
+/// TRUC (BIP 431), so that the Redirect Tx and its fee-bumping child are a package no third
+/// party can pin with a large descendant (ADR-0001 D6 (e), INV-0001-07). Proposal, release-gated
+/// on ADR-0001 open point 6; revert it here.
+// TODO(ADR-0001 open point 6): no code builds the fee-bumping child of the Redirect Tx anchor
+//  yet. It must be version 3 and at most 1000 vB, or nodes refuse the package; the wallet crate
+//  owns it, for the chain watcher (WP-06) to broadcast.
+pub const REDIRECT_TX_VERSION: Version = Version(3);
+/// The version that makes a tx TRUC (BIP 431), whatever version the Redirect Tx has.
+pub const TRUC_TX_VERSION: Version = Version(3);
+/// The weight limit of a TRUC tx (BIP 431).
+pub const MAX_TRUC_TX_WEIGHT: Weight = Weight::from_wu(40_000);
+
 pub const ANCHOR_AMOUNT: Amount = Amount::from_sat(330);
+// With P2TR outputs and 64-byte key spend signatures. Non-witness bytes: version 4, input count
+// 1, 41 per input, output count 1, 43 per output, lock time 4; witness bytes: marker and flag 2,
+// then 66 per input (item count, length, signature). One input and one output give 4 x 94 + 68;
+// two inputs and two outputs give 4 x 178 + 134.
 pub const SIGNED_FORWARDING_TX_WEIGHT: Weight = Weight::from_wu(444);
 pub const SIGNED_WARNING_TX_WEIGHT: Weight = Weight::from_wu(846);
 pub const SIGNED_REDIRECT_TX_BASE_WEIGHT: Weight = SIGNED_FORWARDING_TX_WEIGHT;
 pub const SIGNED_CUSTOM_PAYOUT_TX_WEIGHT: Weight = Weight::from_wu(1182);
+/// What a 64-byte key spend signature adds to the weight of an unsigned tx with one input: the
+/// segwit marker and flag (2) and the input's witness (66).
+const ONE_KEY_SPEND_WITNESS_WEIGHT: Weight = Weight::from_wu(68);
 
 pub trait NetworkParams {
     fn warning_lock_time(&self) -> LockTime;
@@ -55,10 +77,7 @@ impl NetworkParams for Network {
     }
 
     fn redirect_lock_time(&self) -> LockTime {
-        match self {
-            Self::Regtest => REGTEST_REDIRECT_LOCK_TIME,
-            _ => MAINNET_REDIRECT_LOCK_TIME
-        }
+        REDIRECT_LOCK_TIME
     }
 
     fn claim_lock_time(&self) -> LockTime {
@@ -89,8 +108,26 @@ macro_rules! make_setter {
                 self.$field_name.get_or_insert($field_name);
                 self
             }
+
+            pub fn [<try_set_ $field_name>](&mut self, $field_name: $field_type) -> Result<&mut Self> {
+                set_once(&mut self.$field_name, $field_name, stringify!($field_name))?;
+                Ok(self)
+            }
         }
     };
+}
+
+/// Sets a write-once field, as the `set_` methods do, but fails if a different value is already
+/// set, instead of keeping the first value silently. Setting the same value again succeeds, so
+/// that a retried call is harmless.
+fn set_once<T: PartialEq>(field: &mut Option<T>, value: T, name: &'static str) -> Result<()> {
+    match field {
+        Some(old) if *old != value => Err(TransactionErrorKind::ConflictingValue(name)),
+        _ => {
+            field.get_or_insert(value);
+            Ok(())
+        }
+    }
 }
 
 macro_rules! make_getter_setter {
@@ -100,7 +137,7 @@ macro_rules! make_getter_setter {
     };
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TxOutput {
     pub outpoint: OutPoint,
     pub prevout: TxOut,
@@ -154,7 +191,16 @@ pub trait TransactionExt: Sized {
 
     fn check_no_dust_outputs(&self) -> Result<()>;
 
+    /// Checks that every output pays to a P2TR, P2WPKH, P2WSH, P2PKH or P2SH script.
+    fn check_standard_output_scripts(&self) -> Result<()>;
+
     fn check_standard_weight(&self) -> Result<()>;
+
+    /// Checks that every input is a key spend of a P2TR output of one of `parents`, with a
+    /// signature that verifies under that output's key, so the tx is valid on chain whatever key
+    /// the signers aggregated. The witness must be one 64-byte signature, `SIGHASH_DEFAULT` and no
+    /// annex, as the protocol signs every tx it presigns (INV-0001-12).
+    fn check_key_spend_signatures(&self, parents: &[&Transaction]) -> Result<()>;
 }
 
 impl TransactionExt for Transaction {
@@ -194,10 +240,64 @@ impl TransactionExt for Transaction {
         Ok(())
     }
 
+    fn check_standard_output_scripts(&self) -> Result<()> {
+        for (i, o) in self.output.iter().enumerate() {
+            let s = &o.script_pubkey;
+            if !(s.is_p2tr() || s.is_p2wpkh() || s.is_p2wsh() || s.is_p2pkh() || s.is_p2sh()) {
+                return Err(TransactionErrorKind::NonstandardOutputScript(i));
+            }
+        }
+        Ok(())
+    }
+
     fn check_standard_weight(&self) -> Result<()> {
         let weight = self.weight();
         if weight.to_wu() > u64::from(MAX_STANDARD_TX_WEIGHT) {
             return Err(TransactionErrorKind::NonstandardTxWeight(weight));
+        }
+        Ok(())
+    }
+
+    fn check_key_spend_signatures(&self, parents: &[&Transaction]) -> Result<()> {
+        let prevouts = self
+            .input
+            .iter()
+            .map(|input| {
+                let outpoint = input.previous_output;
+                parents
+                    .iter()
+                    .find(|tx| tx.compute_txid() == outpoint.txid)
+                    .and_then(|tx| tx.output.get(usize::try_from(outpoint.vout).ok()?))
+                    .ok_or(TransactionErrorKind::MissingTxOutput)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut cache = SighashCache::new(self);
+        for (input_index, prevout) in prevouts.iter().enumerate() {
+            if self.tx_in(input_index)?.witness.len() != 1 {
+                return Err(TransactionErrorKind::InvalidWitness);
+            }
+            let signature = self.key_spend_signature(input_index)?;
+            if signature.sighash_type != TapSighashType::Default {
+                return Err(TransactionErrorKind::InvalidSignature(input_index));
+            }
+            let output_key = prevout
+                .script_pubkey
+                .as_bytes()
+                .get(2..34)
+                .filter(|_| prevout.script_pubkey.is_p2tr())
+                .and_then(|x| Point::lift_x(x.try_into().ok()?).ok())
+                .ok_or(TransactionErrorKind::InvalidSignature(input_index))?;
+            let sighash = cache.taproot_key_spend_signature_hash(
+                input_index,
+                &Prevouts::All(&prevouts),
+                signature.sighash_type,
+            )?;
+            musig2::verify_single(
+                output_key,
+                signature.signature.as_ref(),
+                sighash.as_byte_array(),
+            )
+            .map_err(|_| TransactionErrorKind::InvalidSignature(input_index))?;
         }
         Ok(())
     }
@@ -303,6 +403,11 @@ impl DepositTxBuilder {
     }
 
     pub fn compute_unsigned_tx(&mut self) -> Result<&mut Self> {
+        // Its inputs are write-once, so a retry would compute the same tx. Keep the first PSBT, as
+        // it may carry our signatures by now.
+        if self.psbt.is_some() {
+            return Ok(self);
+        }
         // Check that the placeholder output & receiver outputs of each PSBT half are correct.
         let [buyer_psbt, seller_psbt] = [self.buyers_half_psbt()?, self.sellers_half_psbt()?];
         psbt::check_placeholder_output(buyer_psbt, *self.buyers_security_deposit()?)?;
@@ -326,6 +431,10 @@ impl DepositTxBuilder {
         });
         psbt::set_payouts_and_shuffle(&mut psbt, &mut buyer_payout, &mut seller_payout);
         psbt.unsigned_tx.check_no_dust_outputs()?;
+        // The peer chooses its change outputs and pays no fee for a Deposit Tx that is never
+        // broadcast, so refuse one that nodes would not relay before anyone signs it.
+        psbt.unsigned_tx.check_standard_output_scripts()?;
+        psbt.unsigned_tx.check_standard_weight()?;
 
         // Initialize the computed fields.
         self.psbt = Some(psbt);
@@ -374,6 +483,44 @@ impl DepositTxBuilder {
         psbt.combine(other)?;
         psbt::extract_signed_tx(&psbt)
     }
+}
+
+/// The BIP341 `sha_outputs` of `tx`: the SHA256 of its serialized outputs.
+pub fn sha_outputs(tx: &Transaction) -> sha256::Hash {
+    let mut engine = sha256::Hash::engine();
+    for output in &tx.output {
+        engine.input(&consensus::serialize(output));
+    }
+    sha256::Hash::from_engine(engine)
+}
+
+/// The BIP341 key path sighash of the one Swap Tx the buyer agrees to sign: version 2,
+/// nLockTime 0, the single input `seller_payout` with nSequence 0xFFFFFFFD, the outputs given by
+/// their hash, `SIGHASH_DEFAULT` and no annex (ADR-0001 D3 (d), INV-0001-04). The buyer never
+/// sees the outputs, so the message is computed here field by field instead of from a tx.
+pub fn swap_tx_key_spend_sighash(
+    seller_payout: &TxOutput,
+    sha_outputs: sha256::Hash,
+) -> TapSighash {
+    let single_hash = |bytes: &[u8]| sha256::Hash::hash(bytes).to_byte_array();
+    let mut engine = TapSighash::engine();
+    engine.input(&[0x00, TapSighashType::Default as u8]); // epoch, hash type
+    engine.input(&Version::TWO.0.to_le_bytes());
+    engine.input(&absolute::LockTime::ZERO.to_consensus_u32().to_le_bytes());
+    engine.input(&single_hash(&consensus::serialize(&seller_payout.outpoint))); // sha_prevouts
+    engine.input(&single_hash(&consensus::serialize(
+        &seller_payout.prevout.value,
+    ))); // sha_amounts
+    engine.input(&single_hash(&consensus::serialize(
+        &seller_payout.prevout.script_pubkey,
+    )));
+    engine.input(&single_hash(&consensus::serialize(
+        &Sequence::ENABLE_RBF_NO_LOCKTIME,
+    )));
+    engine.input(sha_outputs.as_byte_array());
+    engine.input(&[0x00]); // spend type: key path, no annex
+    engine.input(&0_u32.to_le_bytes()); // input index
+    TapSighash::from_engine(engine)
 }
 
 #[derive(Default)]
@@ -452,6 +599,8 @@ impl WarningTxBuilder {
         let tx = self.unsigned_tx()?.clone()
             .with_key_spend_witness(0, self.buyer_input_signature()?)
             .with_key_spend_witness(1, self.seller_input_signature()?);
+        tx.check_standard_weight()?;
+        tx.check_no_dust_outputs()?;
         self.signed_tx.get_or_insert(tx);
         Ok(self)
     }
@@ -504,12 +653,14 @@ impl RedirectTxBuilder {
             script_pubkey: self.anchor_address()?.script_pubkey(),
         });
         let tx = Transaction {
-            version: Version::TWO,
+            version: REDIRECT_TX_VERSION,
             lock_time: absolute::LockTime::ZERO,
             input: self.tx_ins(*self.lock_time()?)?.to_vec(),
             output,
         };
         tx.check_no_dust_outputs()?;
+        // Refuse a receiver list that is too long before anyone signs.
+        check_truc_weight(&tx, tx.weight() + ONE_KEY_SPEND_WITNESS_WEIGHT)?;
         self.txid = Some(self.unsigned_tx.get_or_insert(tx).compute_txid());
         Ok(self)
     }
@@ -521,9 +672,18 @@ impl RedirectTxBuilder {
     pub fn compute_signed_tx(&mut self) -> Result<&mut Self> {
         let tx = self.unsigned_tx()?.clone().with_key_spend_witness(0, self.input_signature()?);
         tx.check_standard_weight()?;
+        check_truc_weight(&tx, tx.weight())?;
+        tx.check_no_dust_outputs()?;
         self.signed_tx.get_or_insert(tx);
         Ok(self)
     }
+}
+
+fn check_truc_weight(tx: &Transaction, weight: Weight) -> Result<()> {
+    if tx.version == TRUC_TX_VERSION && weight > MAX_TRUC_TX_WEIGHT {
+        return Err(TransactionErrorKind::NonstandardTxWeight(weight));
+    }
+    Ok(())
 }
 
 impl WithFixedInputs<1> for RedirectTxBuilder {
@@ -585,6 +745,8 @@ impl ForwardingTxBuilder {
 
     pub fn compute_signed_tx(&mut self) -> Result<&mut Self> {
         let tx = self.unsigned_tx()?.clone().with_key_spend_witness(0, self.input_signature()?);
+        tx.check_standard_weight()?;
+        tx.check_no_dust_outputs()?;
         self.signed_tx.get_or_insert(tx);
         Ok(self)
     }
@@ -730,10 +892,16 @@ pub enum TransactionErrorKind {
     InvalidWitness,
     #[error("invalid PSBT")]
     InvalidPsbt,
+    #[error("a different {0} was already set")]
+    ConflictingValue(&'static str),
     #[error("dust output of {0} at index {1}")]
     DustOutput(Amount, usize),
     #[error("transaction weight {0} exceeds policy maximum")]
     NonstandardTxWeight(Weight),
+    #[error("nonstandard output script at index {0}")]
+    NonstandardOutputScript(usize),
+    #[error("the signature of input {0} does not verify under the key of the output it spends")]
+    InvalidSignature(usize),
     AddressParse(#[from] bdk_wallet::bitcoin::address::ParseError),
     Taproot(#[from] bdk_wallet::bitcoin::sighash::TaprootError),
     InputsIndex(#[from] bdk_wallet::bitcoin::transaction::InputsIndexError),
@@ -798,13 +966,18 @@ mod tests {
         c9ceed572a3419e4aab7a2dd86cdb440181c597000000000";
 
     //noinspection SpellCheckingInspection
-    const SIGNED_BUYERS_REDIRECT_TX: &str = "\
+    /// As broadcast in an integration run, with version 2. The signature is valid for this tx.
+    const SIGNED_BUYERS_REDIRECT_TX_V2: &str = "\
         02000000000101f703021407bbdc217f56b8256dd620e0252cc83eb9eacba7370b96091ccc20c60000000000fdffffff\
         0388d2b8050000000022512039ee586be03c9d1cddbffc83e874f4b38212fd841fdfef2dcc94fb8b5abf32df5c8cd003\
         00000000225120bdfe7695e32dfa072d8e561951925f3aff300d953cee127884b428de6b63d68c4a0100000000000022\
         51206661819664b49934b8a84a665b6d61c1d36a4537bb0fe074843864abd21aa0dd01407881f2345129f9305e4efe84\
         5d043ba98d0538352ffc6a50db35ca661b50ba6fd3e5553bdc71e27ba274ce0b862db53dde316da92614b91e8208fe1e\
         164ae0b400000000";
+    /// The version 3 Redirect Tx the builder makes from the same inputs. The signature is carried
+    /// over from the version 2 tx and is therefore invalid; the builder does not check it.
+    const BUYERS_REDIRECT_TX_V3_WITH_V2_SIGNATURE: &str =
+        const_format::concatcp!("03", str_index!(SIGNED_BUYERS_REDIRECT_TX_V2, 2..));
 
     //noinspection SpellCheckingInspection
     const SIGNED_SELLERS_CLAIM_TX: &str = "\
@@ -816,7 +989,8 @@ mod tests {
     const SWAP_TX_SIGNATURE: &str = str_index!(SIGNED_SWAP_TX, 188..316);
     const SELLERS_WARNING_TX_BUYER_INPUT_SIGNATURE: &str = str_index!(SIGNED_SELLERS_WARNING_TX, 356..484);
     const SELLERS_WARNING_TX_SELLER_INPUT_SIGNATURE: &str = str_index!(SIGNED_SELLERS_WARNING_TX, 488..616);
-    const BUYERS_REDIRECT_TX_SIGNATURE: &str = str_index!(SIGNED_BUYERS_REDIRECT_TX, 360..488);
+    const BUYERS_REDIRECT_TX_SIGNATURE: &str =
+        str_index!(BUYERS_REDIRECT_TX_V3_WITH_V2_SIGNATURE, 360..488);
     const SELLERS_CLAIM_TX_SIGNATURE: &str = str_index!(SIGNED_SELLERS_CLAIM_TX, 188..316);
 
     //noinspection SpellCheckingInspection
@@ -825,7 +999,7 @@ mod tests {
         let deposit_tx = tx(SIGNED_DEPOSIT_TX);
         let swap_tx = tx(SIGNED_SWAP_TX);
         let warning_tx = tx(SIGNED_SELLERS_WARNING_TX);
-        let redirect_tx = tx(SIGNED_BUYERS_REDIRECT_TX);
+        let redirect_tx = tx(BUYERS_REDIRECT_TX_V3_WITH_V2_SIGNATURE);
         let claim_tx = tx(SIGNED_SELLERS_CLAIM_TX);
 
         let [deposit_txid, swap_txid, warning_txid, redirect_txid, claim_txid] =
@@ -834,8 +1008,181 @@ mod tests {
         assert_eq!("44090980ad341fb556368dbc6f32cfd5c50c61724ce7ae0a362d26c19f87a923", deposit_txid.to_string());
         assert_eq!("41e2045e54060bfe2e094e76a7ce4fbd7185384d34afcb77353cd359b465c93d", swap_txid.to_string());
         assert_eq!("c620cc1c09960b37a7cbeab93ec82c25e020d66d25b8567f21dcbb07140203f7", warning_txid.to_string());
-        assert_eq!("ecdb3995689d8e23e4c467692ab400af66eb9f5a35b99753ee3bfdaa10b0b1d6", redirect_txid.to_string());
+        assert_eq!(
+            "8e69384c81b5a70f234b8415e42c5415970ed764084af50a93c630b33c4642f8",
+            redirect_txid.to_string()
+        );
+        assert_eq!(
+            "ecdb3995689d8e23e4c467692ab400af66eb9f5a35b99753ee3bfdaa10b0b1d6",
+            tx(SIGNED_BUYERS_REDIRECT_TX_V2).compute_txid().to_string()
+        );
         assert_eq!("81be3cf683c4a65979bbbe35264c8d0e4cd6fe33e80d094463f13ecf4d5eb2df", claim_txid.to_string());
+    }
+
+    #[test]
+    fn signed_fixture_txs_verify_against_their_parents() -> Result<()> {
+        let deposit_tx = tx(SIGNED_DEPOSIT_TX);
+        let warning_tx = tx(SIGNED_SELLERS_WARNING_TX);
+        tx(SIGNED_SWAP_TX).check_key_spend_signatures(&[&deposit_tx])?;
+        warning_tx.check_key_spend_signatures(&[&deposit_tx])?;
+        tx(SIGNED_BUYERS_REDIRECT_TX_V2).check_key_spend_signatures(&[&deposit_tx, &warning_tx])?;
+        tx(SIGNED_SELLERS_CLAIM_TX).check_key_spend_signatures(&[&warning_tx])?;
+        assert!(matches!(
+            tx(BUYERS_REDIRECT_TX_V3_WITH_V2_SIGNATURE).check_key_spend_signatures(&[&warning_tx]),
+            Err(TransactionErrorKind::InvalidSignature(0))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_spend_that_does_not_verify_against_its_parent_is_refused() {
+        let [deposit_tx, warning_tx] = [SIGNED_DEPOSIT_TX, SIGNED_SELLERS_WARNING_TX].map(tx);
+        let claim_tx = tx(SIGNED_SELLERS_CLAIM_TX);
+
+        assert!(matches!(
+            claim_tx.check_key_spend_signatures(&[&deposit_tx]),
+            Err(TransactionErrorKind::MissingTxOutput)
+        ));
+
+        let mut other_amount = warning_tx.clone();
+        other_amount.output[0].value -= Amount::ONE_SAT;
+        let mut other_tx = claim_tx.clone();
+        other_tx.input[0].previous_output.txid = other_amount.compute_txid();
+        assert!(matches!(
+            other_tx.check_key_spend_signatures(&[&other_amount]),
+            Err(TransactionErrorKind::InvalidSignature(0))
+        ));
+
+        let mut tampered = claim_tx.clone();
+        let mut signature = tampered.input[0].witness.nth(0).unwrap().to_vec();
+        signature[63] ^= 1;
+        tampered.input[0].witness = Witness::from_slice(&[signature]);
+        assert!(matches!(
+            tampered.check_key_spend_signatures(&[&warning_tx]),
+            Err(TransactionErrorKind::InvalidSignature(0))
+        ));
+
+        let mut script_path = claim_tx;
+        script_path.input[0].witness = Witness::from_slice(&[[1; 64], [2; 64]]);
+        assert!(matches!(
+            script_path.check_key_spend_signatures(&[&warning_tx]),
+            Err(TransactionErrorKind::InvalidWitness)
+        ));
+    }
+
+    #[test]
+    fn a_valid_key_spend_of_another_sighash_type_or_with_an_annex_is_refused() -> Result<()> {
+        // INV-0001-12: every presigned tx carries one 64-byte signature. Signatures of another
+        // type, or with an annex, that are valid on chain are still refused.
+        use bdk_wallet::bitcoin::key::{Keypair, Secp256k1, TweakedPublicKey};
+        use bdk_wallet::bitcoin::{ScriptBuf, secp256k1};
+
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+        let output_key = TweakedPublicKey::dangerous_assume_tweaked(keypair.x_only_public_key().0);
+        let parent = Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::ONE_BTC,
+                script_pubkey: ScriptBuf::new_p2tr_tweaked(output_key),
+            }],
+        };
+        let unsigned = Transaction {
+            input: vec![TxIn {
+                previous_output: OutPoint::new(parent.compute_txid(), 0),
+                ..TxIn::default()
+            }],
+            ..parent.clone()
+        };
+        let signed = |sighash_type, annex: Option<&[u8]>| -> Result<Transaction> {
+            let mut cache = SighashCache::new(&unsigned);
+            let sighash = match annex {
+                Some(annex) => cache.taproot_signature_hash(
+                    0,
+                    &Prevouts::All(&parent.output),
+                    Some(bdk_wallet::bitcoin::sighash::Annex::new(annex).unwrap()),
+                    None,
+                    sighash_type,
+                )?,
+                None => cache.taproot_key_spend_signature_hash(
+                    0,
+                    &Prevouts::All(&parent.output),
+                    sighash_type,
+                )?,
+            };
+            let message = secp256k1::Message::from_digest(sighash.to_byte_array());
+            let signature = Signature {
+                signature: secp.sign_schnorr_no_aux_rand(&message, &keypair),
+                sighash_type,
+            };
+            let mut tx = unsigned.clone();
+            tx.input[0].witness = Witness::p2tr_key_spend(&signature);
+            if let Some(annex) = annex {
+                tx.input[0].witness.push(annex);
+            }
+            Ok(tx)
+        };
+
+        signed(TapSighashType::Default, None)?.check_key_spend_signatures(&[&parent])?;
+        assert!(matches!(
+            signed(TapSighashType::All, None)?.check_key_spend_signatures(&[&parent]),
+            Err(TransactionErrorKind::InvalidSignature(0))
+        ));
+        assert!(matches!(
+            signed(TapSighashType::Default, Some(&[TAPROOT_ANNEX_PREFIX, 1]))?
+                .check_key_spend_signatures(&[&parent]),
+            Err(TransactionErrorKind::InvalidWitness)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_deposit_tx_with_a_peer_output_nodes_would_not_relay_is_refused() -> Result<()> {
+        // RP-14, SR-19: a change output of the peer's half with a nonstandard script.
+        let mut rng = ChaCha20Rng::from_seed([0x96; 32]);
+        let mut builder = DepositTxBuilder::default();
+        builder
+            .set_trade_amount(Amount::from_sat(119_999_984))
+            .set_buyers_security_deposit(Amount::from_sat(20_000_016))
+            .set_sellers_security_deposit(Amount::from_sat(20_000_000))
+            .set_buyer_payout_address(
+                "bcrt1p2zhgww7pvedvm2rg7d0zqh96crfhuudd9s0l3yc09ncaaxmuzvds5zhh8t"
+                    .parse::<Address<_>>()?
+                    .assume_checked(),
+            )
+            .set_seller_payout_address(
+                "bcrt1pvenudpqy5j9n96uq5ng30ktvsvgx6qk2pk8ue446qdy24t854gnq5sp2l6"
+                    .parse::<Address<_>>()?
+                    .assume_checked(),
+            )
+            .set_trade_fee_receivers(ReceiverList::default())
+            .set_fee_rate(FeeRate::from_sat_per_kwu(5158))
+            .init_buyers_half_psbt(&mut mock_buyer_trade_wallet(), &mut rng)?;
+        let mut sellers_half = DepositTxBuilder::default();
+        sellers_half
+            .set_trade_amount(Amount::from_sat(119_999_984))
+            .set_sellers_security_deposit(Amount::from_sat(20_000_000))
+            .set_trade_fee_receivers(ReceiverList::default())
+            .set_fee_rate(FeeRate::from_sat_per_kwu(5158))
+            .init_sellers_half_psbt(&mut mock_seller_trade_wallet(), &mut rng)?;
+        let mut half = sellers_half.sellers_half_psbt()?.clone();
+        assert!(
+            half.unsigned_tx.output.len() > 1,
+            "the seller's half has change"
+        );
+        let change = half.unsigned_tx.output.last_mut().expect("change");
+        // A bare OP_TRUE: shorter than the P2TR change, so the half still pays enough fee.
+        change.script_pubkey = bdk_wallet::bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+        builder.set_sellers_half_psbt(half);
+
+        assert!(matches!(
+            builder.compute_unsigned_tx(),
+            Err(TransactionErrorKind::NonstandardOutputScript(_))
+        ));
+        assert!(builder.psbt().is_err());
+        Ok(())
     }
 
     #[test]
@@ -871,7 +1218,305 @@ mod tests {
             &filled_warning_tx_builder(&filled_deposit_tx_builder(false)?)?)?;
         let signed_tx = builder.signed_tx()?;
 
-        assert_eq!(&tx(SIGNED_BUYERS_REDIRECT_TX), signed_tx);
+        assert_eq!(&tx(BUYERS_REDIRECT_TX_V3_WITH_V2_SIGNATURE), signed_tx);
+        Ok(())
+    }
+
+    //noinspection SpellCheckingInspection
+    #[test]
+    fn redirect_tx_fee_matches_its_weight_at_the_output_count_boundary() -> Result<()> {
+        // RP-18: from 253 outputs on, that is 252 receivers and the anchor, the output count takes
+        // three bytes instead of one.
+        use crate::receiver::REDIRECT_TX_EXTRA_OUTPUTS;
+        let warning_tx_builder = filled_warning_tx_builder(&filled_deposit_tx_builder(false)?)?;
+        let receiver_address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+            .parse::<Address<_>>()?
+            .require_network(Network::Regtest)?;
+        let anchor_address = "bcrt1pvescr9nykjvnfw9gffn9kmtpc8fk53fhhv87qayy8pj2h5s65rwsjm9ja4"
+            .parse::<Address<_>>()?
+            .require_network(Network::Regtest)?;
+        let fee_rate = FeeRate::from_sat_per_kwu(1_000);
+        for count in [251, 252, 253] {
+            let receiver = Receiver {
+                address: receiver_address.clone(),
+                amount: Amount::from_sat(10_000),
+            };
+            let receivers: ReceiverList = vec![receiver; count].into();
+            let mut builder = RedirectTxBuilder::default();
+            builder
+                .set_input(warning_tx_builder.escrow()?)
+                .set_receivers(receivers.clone())
+                .set_anchor_address(anchor_address.clone())
+                .set_lock_time(LockTime::ZERO)
+                .compute_unsigned_tx()?
+                .set_input_signature(sig(BUYERS_REDIRECT_TX_SIGNATURE))
+                .compute_signed_tx()?;
+            let weight = builder.signed_tx()?.weight();
+            let count_bytes = if count > 251 { 2 } else { 0 };
+            let receiver_weight = TxOut::from(&receivers[0]).weight() * count as u64;
+            assert_eq!(
+                weight,
+                SIGNED_REDIRECT_TX_BASE_WEIGHT
+                    + receiver_weight
+                    + Weight::from_vb_unchecked(count_bytes),
+                "{count} receivers"
+            );
+
+            let output_cost_msat = Receiver::total_output_cost_msat(
+                receivers.iter(),
+                fee_rate,
+                REDIRECT_TX_EXTRA_OUTPUTS,
+            )?;
+            let amounts_msat = 10_000_000 * count as u64;
+            let fee_msat =
+                fee_rate.to_sat_per_kwu() * (weight - SIGNED_REDIRECT_TX_BASE_WEIGHT).to_wu();
+            assert_eq!(
+                output_cost_msat,
+                amounts_msat + fee_msat,
+                "{count} receivers"
+            );
+
+            // The receivers computed from shares spend exactly the amount available for them.
+            let shares = vec![(receiver_address.clone(), 1.0); count];
+            let computed =
+                Receiver::compute_receivers_from_shares(shares, output_cost_msat, fee_rate)
+                    .expect("enough for all receivers");
+            assert_eq!(computed, receivers, "{count} receivers");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_redirect_lock_is_one_block_and_shorter_than_the_claim_lock_on_every_network()
+    -> Result<()> {
+        // INV-0001-07.
+        for network in [
+            Network::Bitcoin,
+            Network::Testnet,
+            Network::Testnet4,
+            Network::Signet,
+            Network::Regtest,
+        ] {
+            let [warning, redirect, claim] = [
+                network.warning_lock_time(),
+                network.redirect_lock_time(),
+                network.claim_lock_time(),
+            ];
+            assert_eq!(redirect.to_sequence(), Sequence(1), "{network}");
+            assert!(
+                redirect.is_block_height() && claim.is_block_height(),
+                "{network}"
+            );
+            assert!(
+                redirect.to_consensus_u32() < claim.to_consensus_u32(),
+                "{network}"
+            );
+            assert_ne!(warning, LockTime::ZERO, "{network}");
+        }
+        let warning_tx_builder = filled_warning_tx_builder(&filled_deposit_tx_builder(false)?)?;
+        let fixture = filled_redirect_tx_builder(&warning_tx_builder)?;
+        let mut builder = RedirectTxBuilder::default();
+        builder
+            .set_input(warning_tx_builder.escrow()?)
+            .set_receivers(fixture.receivers()?.clone())
+            .set_anchor_address(fixture.anchor_address()?.clone())
+            .set_lock_time(REDIRECT_LOCK_TIME)
+            .compute_unsigned_tx()?;
+        assert_eq!(builder.unsigned_tx()?.input[0].sequence, Sequence(1));
+        Ok(())
+    }
+
+    //noinspection SpellCheckingInspection
+    #[test]
+    fn a_redirect_tx_above_the_truc_weight_limit_is_refused_before_signing() -> Result<()> {
+        // INV-0001-07 (D6 (e)): 444 wu plus 172 wu per P2TR receiver, against 40,000 wu.
+        let warning_tx_builder = filled_warning_tx_builder(&filled_deposit_tx_builder(false)?)?;
+        let fixture = filled_redirect_tx_builder(&warning_tx_builder)?;
+        let receiver = fixture.receivers()?[0].clone();
+        for (count, fits) in [(229, true), (230, false)] {
+            let mut builder = RedirectTxBuilder::default();
+            let result = builder
+                .set_input(warning_tx_builder.escrow()?)
+                .set_receivers(
+                    vec![
+                        Receiver {
+                            amount: Amount::from_sat(1_000),
+                            ..receiver.clone()
+                        };
+                        count
+                    ]
+                    .into(),
+                )
+                .set_anchor_address(fixture.anchor_address()?.clone())
+                .set_lock_time(REDIRECT_LOCK_TIME)
+                .compute_unsigned_tx()
+                .map(|b| b.unsigned_tx().map(|tx| tx.version));
+            match result {
+                Ok(version) if fits => assert_eq!(version?, REDIRECT_TX_VERSION),
+                Err(TransactionErrorKind::NonstandardTxWeight(weight)) if !fits => {
+                    assert_eq!(weight, Weight::from_wu(444 + 172 * 230));
+                }
+                other => panic!("{count} receivers: {other:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_signed_prepared_tx_with_dust_or_too_much_weight_is_not_stored() -> Result<()> {
+        // INV-0001-15. `compute_unsigned_tx` already refuses such outputs, so the checks in
+        // `compute_signed_tx` are reached here by changing the stored unsigned tx.
+        macro_rules! assert_refused_on_signing {
+            ($builder:expr, $extra_output:expr, $error:pat) => {{
+                let mut builder = $builder;
+                let mut tx = builder.unsigned_tx()?.clone();
+                tx.output.push($extra_output);
+                builder.unsigned_tx = Some(tx);
+                builder.signed_tx = None;
+                let result = builder.compute_signed_tx().map(|_| ());
+                assert!(matches!(result, Err($error)), "{result:?}");
+                assert!(matches!(builder.signed_tx(), Err(TransactionErrorKind::MissingTransaction)));
+            }};
+        }
+        let deposit_tx_builder = filled_deposit_tx_builder(false)?;
+        let warning_tx_builder = filled_warning_tx_builder(&deposit_tx_builder)?;
+        let p2tr = warning_tx_builder.anchor_address()?.script_pubkey();
+        let dust = || TxOut {
+            value: Amount::from_sat(329),
+            script_pubkey: p2tr.clone(),
+        };
+        // 100,000 script bytes alone weigh 400,000 wu, the standard limit.
+        let heavy = || TxOut {
+            value: Amount::ONE_BTC,
+            script_pubkey: bdk_wallet::bitcoin::ScriptBuf::from_bytes(vec![0x51; 100_000]),
+        };
+
+        assert_refused_on_signing!(
+            filled_warning_tx_builder(&deposit_tx_builder)?,
+            dust(),
+            TransactionErrorKind::DustOutput(_, 2)
+        );
+        assert_refused_on_signing!(
+            filled_warning_tx_builder(&deposit_tx_builder)?,
+            heavy(),
+            TransactionErrorKind::NonstandardTxWeight(_)
+        );
+        assert_refused_on_signing!(
+            filled_redirect_tx_builder(&warning_tx_builder)?,
+            dust(),
+            TransactionErrorKind::DustOutput(_, 3)
+        );
+        assert_refused_on_signing!(
+            filled_redirect_tx_builder(&warning_tx_builder)?,
+            heavy(),
+            TransactionErrorKind::NonstandardTxWeight(_)
+        );
+        assert_refused_on_signing!(
+            filled_claim_tx_builder(&warning_tx_builder)?,
+            dust(),
+            TransactionErrorKind::DustOutput(_, 1)
+        );
+        assert_refused_on_signing!(
+            filled_claim_tx_builder(&warning_tx_builder)?,
+            heavy(),
+            TransactionErrorKind::NonstandardTxWeight(_)
+        );
+        assert_refused_on_signing!(
+            filled_swap_tx_builder(&deposit_tx_builder)?,
+            dust(),
+            TransactionErrorKind::DustOutput(_, 1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_buyer_computed_swap_sighash_matches_rust_bitcoin() -> Result<()> {
+        // INV-0001-04, known-answer test against rust-bitcoin's BIP341 implementation, on the
+        // integration-run Swap Tx, whose signature verifies under SP's key for that sighash.
+        let deposit_tx = tx(SIGNED_DEPOSIT_TX);
+        let swap_tx = tx(SIGNED_SWAP_TX);
+        swap_tx.check_key_spend_signatures(&[&deposit_tx])?;
+        let seller_payout = filled_deposit_tx_builder(false)?.seller_payout()?.clone();
+        assert_eq!(swap_tx.input[0].previous_output, seller_payout.outpoint);
+
+        let sighash = |tx: &Transaction, hash_type| {
+            SighashCache::new(tx).taproot_key_spend_signature_hash(
+                0,
+                &Prevouts::All(&[&seller_payout.prevout]),
+                hash_type,
+            )
+        };
+        let computed = swap_tx_key_spend_sighash(&seller_payout, sha_outputs(&swap_tx));
+        assert_eq!(computed, sighash(&swap_tx, TapSighashType::Default)?);
+
+        // Any other choice of the seller gives another message.
+        assert_ne!(computed, sighash(&swap_tx, TapSighashType::All)?);
+        let mut other = swap_tx.clone();
+        other.version = Version(3);
+        assert_ne!(computed, sighash(&other, TapSighashType::Default)?);
+        let mut other = swap_tx.clone();
+        other.lock_time = absolute::LockTime::from_consensus(1);
+        assert_ne!(computed, sighash(&other, TapSighashType::Default)?);
+        let mut other = swap_tx.clone();
+        other.input[0].sequence = Sequence::MAX;
+        assert_ne!(computed, sighash(&other, TapSighashType::Default)?);
+        let mut other = swap_tx;
+        other.output[0].value -= Amount::ONE_SAT;
+        assert_ne!(
+            computed,
+            swap_tx_key_spend_sighash(&seller_payout, sha_outputs(&other))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_forwarding_tx_builder_refuses_what_it_cannot_build() -> Result<()> {
+        // TC-06: missing fields, an input too small for the fee, a dust payout and a retry with
+        // another value.
+        let warning_tx_builder = filled_warning_tx_builder(&filled_deposit_tx_builder(false)?)?;
+        let escrow = warning_tx_builder.escrow()?;
+        let payout_address = warning_tx_builder.anchor_address()?.clone();
+        let builder = |input: TxOutput, fee_rate| {
+            let mut builder = ClaimTxBuilder::default();
+            builder
+                .set_input(input)
+                .set_payout_address(payout_address.clone())
+                .set_lock_time(LockTime::from_height(5))
+                .set_fee_rate(fee_rate);
+            builder
+        };
+        assert!(matches!(
+            ClaimTxBuilder::default().compute_unsigned_tx(),
+            Err(TransactionErrorKind::MissingTxOutput)
+        ));
+        let mut built = builder(escrow.clone(), FeeRate::from_sat_per_kwu(1_000));
+        built.compute_unsigned_tx()?;
+        assert!(matches!(
+            built.compute_signed_tx(),
+            Err(TransactionErrorKind::MissingSignature)
+        ));
+        assert!(matches!(
+            built.signed_tx(),
+            Err(TransactionErrorKind::MissingTransaction)
+        ));
+        assert!(matches!(
+            built.try_set_fee_rate(FeeRate::from_sat_per_kwu(1_001)),
+            Err(TransactionErrorKind::ConflictingValue("fee_rate"))
+        ));
+        built.try_set_fee_rate(FeeRate::from_sat_per_kwu(1_000))?;
+
+        let mut small = escrow.clone();
+        small.prevout.value = Amount::from_sat(443);
+        assert!(matches!(
+            builder(small.clone(), FeeRate::from_sat_per_kwu(1_000)).compute_unsigned_tx(),
+            Err(TransactionErrorKind::Overflow)
+        ));
+        // 700 sat minus a 444 sat fee leaves 256 sat, below the 330 sat dust limit of P2TR.
+        small.prevout.value = Amount::from_sat(700);
+        assert!(matches!(
+            builder(small, FeeRate::from_sat_per_kwu(1_000)).compute_unsigned_tx(),
+            Err(TransactionErrorKind::DustOutput(_, 0))
+        ));
         Ok(())
     }
 

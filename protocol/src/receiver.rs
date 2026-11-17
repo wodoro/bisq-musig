@@ -11,6 +11,11 @@ const MIN_OUTPUT_AMOUNT: Amount = Amount::from_sat(1000);
 // Twice the cost (32 bytes) of a P2SH output -- receivers paid less than this weight-equivalent are excluded:
 const MIN_OUTPUT_EQUIVALENT_WEIGHT: Weight = Weight::from_wu(256);
 
+/// The outputs of a Redirect Tx besides its receivers: the anchor.
+pub const REDIRECT_TX_EXTRA_OUTPUTS: u16 = 1;
+/// The output count of a tx takes one byte up to this many outputs and three bytes above it.
+const MAX_OUTPUTS_WITH_ONE_BYTE_COUNT: u16 = 252;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Receiver<V: NetworkValidation = NetworkChecked> {
     pub address: Address<V>,
@@ -32,8 +37,13 @@ impl Receiver {
         amount_msat.checked_add(fee_msat)
     }
 
-    pub fn total_output_cost_msat<'a, I>(receivers: I, fee_rate: FeeRate, extra_output_num: u16) -> Result<u64>
-        where I: IntoIterator<Item=&'a Self>
+    pub fn total_output_cost_msat<'a, I>(
+        receivers: I,
+        fee_rate: FeeRate,
+        extra_output_num: u16,
+    ) -> Result<u64>
+    where
+        I: IntoIterator<Item = &'a Self>,
     {
         (|| {
             let mut cost = 0u64;
@@ -43,8 +53,8 @@ impl Receiver {
                 // Fail if more than 65535 outputs, which will never happen for a standard tx:
                 num = num.checked_add(1)?;
             }
-            if num > 252 {
-                // For >252 outputs, we get a 3-byte length encoding instead of 1, adding 8 wu.
+            if num > MAX_OUTPUTS_WITH_ONE_BYTE_COUNT {
+                // A 3-byte output count instead of 1 adds 8 wu.
                 cost = cost.checked_add(fee_rate.to_sat_per_kwu().checked_mul(8)?)?;
             }
             Some(cost)
@@ -61,8 +71,18 @@ impl Receiver {
         fn min_output_amount(fee_rate: FeeRate) -> Option<Amount> {
             Some(MIN_OUTPUT_AMOUNT.max(fee_rate.checked_mul_by_weight(MIN_OUTPUT_EQUIVALENT_WEIGHT)?))
         }
+        // The receivers are those of a Redirect Tx, so the receiver at this index is the one that
+        // takes the output count beyond one byte, which costs it two more bytes.
+        const FIRST_RECEIVER_WITH_3_BYTE_COUNT: u16 =
+            MAX_OUTPUTS_WITH_ONE_BYTE_COUNT - REDIRECT_TX_EXTRA_OUTPUTS;
         fn output_fee_msat(address: &Address, index: u16, fee_rate: FeeRate) -> Option<u64> {
-            let wu = (address.script_pubkey().len() as u64 + if index == 251 { 11 } else { 9 }) * 4;
+            let count_bytes = if index == FIRST_RECEIVER_WITH_3_BYTE_COUNT {
+                2
+            } else {
+                0
+            };
+            // 8 bytes of amount and 1 byte of script length, besides the script:
+            let wu = (address.script_pubkey().len() as u64 + 9 + count_bytes) * 4;
             fee_rate.to_sat_per_kwu().checked_mul(wu)
         }
         fn scale(amount: Amount, scale_factor: f64) -> Amount {
