@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -11,7 +11,10 @@ use bdk_wallet::bitcoin::{
     Amount, Network, PrivateKey, Psbt, ScriptBuf, Sequence, TapNodeHash, Transaction, Txid, Weight,
     XOnlyPublicKey, consensus, psbt,
 };
-use bdk_wallet::chain::{CanonicalizationParams, ChainPosition, FullTxOut, Merge as _};
+use bdk_wallet::chain::{
+    BlockId, CanonicalizationParams, ChainPosition, ConfirmationBlockTime, FullTxOut, Merge as _,
+    TxUpdate,
+};
 use bdk_wallet::descriptor::ExtendedDescriptor;
 use bdk_wallet::keys::bip39::Mnemonic;
 use bdk_wallet::miniscript::descriptor::{KeyMap, TapTree, Tr};
@@ -100,6 +103,31 @@ impl ImportedKey {
 
 pub(crate) const STOP_GAP: usize = 50;
 
+/// Unrevealed scripts a chain source watches past the last revealed index of each keychain.
+/// It covers every address the GUI may hand out unused (see [`BMPWallet::next_address`]), so
+/// that a restored wallet, which has revealed nothing, sees its first payments. BDK's default
+/// is 25.
+#[expect(clippy::cast_possible_truncation, reason = "STOP_GAP is 50")]
+const LOOKAHEAD: u32 = STOP_GAP as u32;
+
+/// The lookahead of a wallet restored from seed words, until its first sync completes, also
+/// across a restart (a wallet whose chain is still at genesis is loaded with it). Its first sync
+/// scans from genesis for this many scripts per keychain, and scans again past the highest
+/// used index while one is found near the edge (see [`ChainDataSource`]), so the original
+/// wallet's history is found even where its gaps exceed [`STOP_GAP`]. A new wallet reopened
+/// before its first sync completes gets it too; it then watches more scripts, without a repeat.
+pub const RESTORE_LOOKAHEAD: u32 = 1_000;
+
+/// The gap of unused external indices that a restore through [`BMPWallet::restore`] still
+/// crosses, and four fifths of it, beyond which each new trade reservation logs a warning.
+const RESTORE_GAP: u32 = RESTORE_LOOKAHEAD - LOOKAHEAD;
+const RESTORE_GAP_WARNING: u32 = RESTORE_GAP / 5 * 4;
+
+/// Witness weight of a key-path spend of an imported key: a 64-byte BIP340 signature with
+/// `SIGHASH_DEFAULT` (what [`WalletApi::sign`] makes) and its length byte. Miniscript's 66 adds an
+/// explicit sighash byte this wallet never uses.
+const IMPORTED_KEY_SPEND_WEIGHT: Weight = Weight::from_wu(65);
+
 pub(crate) struct ImportedWallet {
     pub(crate) wallet: PersistedWallet<Connection>,
     db_name: String,
@@ -123,6 +151,24 @@ impl ImportedWallet {
     }
 }
 
+/// Confirmation count at chain tip `tip_height` for a chain position: `0` while unconfirmed.
+const fn confirmations(tip_height: u32, block_height: Option<u32>) -> u32 {
+    match block_height {
+        Some(height) => tip_height.saturating_add(1).saturating_sub(height),
+        None => 0,
+    }
+}
+
+/// A transaction of [`BMPWallet::list_transactions`], merged over all graphs.
+struct TxEntry {
+    tx: Arc<Transaction>,
+    position: ChainPosition<ConfirmationBlockTime>,
+    sent: Amount,
+    received: Amount,
+    /// The tip of the graph that supplied `position`, which its confirmations count up to.
+    tip_height: u32,
+}
+
 pub struct BMPWallet {
     wallet: PersistedWallet<Connection>,
     imported_keys: HashMap<ScriptBuf, ImportedKey>,
@@ -130,6 +176,12 @@ pub struct BMPWallet {
     signers_loaded: bool,
     db: BMPDatabase<Connection>,
     last_unused_address: Option<String>,
+    /// External indices handed out to trades, mirrored in [`Self::RESERVED_ADDRESSES_TABLE`]:
+    /// `false` while a trade holds the index, `true` once released.
+    address_reservations: BTreeMap<u32, bool>,
+    /// The reserved indices whose internal key went into a multisig key, mirrored in
+    /// [`Self::RESERVED_KEYS_TABLE`]. They are never released.
+    key_reservations: BTreeSet<u32>,
     /// Argon2 salt backing the current database key, mirrored on disk as `<db_path>.salt`.
     salt: Vec<u8>,
     /// SHA-256 fingerprint of the `SQLCipher` key currently in force. Retained so a caller-
@@ -145,6 +197,25 @@ struct Bip86Keys {
 }
 
 impl BMPWallet {
+    pub(crate) const RESERVED_ADDRESSES_TABLE: &'static str = "bmp_reserved_addresses";
+    /// Same rows as [`Self::RESERVED_ADDRESSES_TABLE`], never released.
+    pub(crate) const RESERVED_KEYS_TABLE: &'static str = "bmp_reserved_keys";
+
+    /// Creates the reservation tables if needed and reads them: the address reservations, and
+    /// the indices held by multisig keys.
+    fn load_reservations(db: &mut Connection) -> Result<(BTreeMap<u32, bool>, BTreeSet<u32>)> {
+        Connection::init_reserved_addresses(db, Self::RESERVED_ADDRESSES_TABLE)?;
+        Connection::init_reserved_addresses(db, Self::RESERVED_KEYS_TABLE)?;
+        let addresses = Connection::load_reserved_addresses(db, Self::RESERVED_ADDRESSES_TABLE)?
+            .into_iter()
+            .collect();
+        let keys = Connection::load_reserved_addresses(db, Self::RESERVED_KEYS_TABLE)?
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        Ok((addresses, keys))
+    }
+
     fn bip86_keys_from_seed_phrase(network: Network, mnemonic: &Mnemonic) -> Result<Bip86Keys> {
         let seed = Zeroizing::new(mnemonic.to_seed(""));
         let xprv = Xpriv::new_master(network, &seed[..])?;
@@ -164,6 +235,7 @@ impl BMPWallet {
         db: &mut Connection,
         network: Network,
         mnemonic: &Mnemonic,
+        lookahead: u32,
     ) -> Result<PersistedWallet<Connection>> {
         let Bip86Keys {
             external: (descriptor, external_map),
@@ -172,6 +244,7 @@ impl BMPWallet {
 
         Ok(Wallet::create(descriptor, change_descriptor)
             .network(network)
+            .lookahead(lookahead)
             .keymap(KeychainKind::External, external_map)
             .keymap(KeychainKind::Internal, internal_map)
             .create_wallet(db)?)
@@ -192,29 +265,32 @@ impl BMPWallet {
             .filter(move |info| last_used.is_none_or(|idx| info.index > idx))
     }
 
+    /// The address to show for receiving: a new one until `STOP_GAP` addresses are unused since
+    /// the last used one, then the unused ones in turn, so that the gap stays within what a
+    /// restore scans. Addresses reserved for trades are never shown.
     pub fn next_address(&mut self, key_chain: KeychainKind) -> Result<AddressInfo> {
         let unused = self
             .list_unused_addresses_since_last_used(key_chain)
             .collect::<Vec<_>>();
+        let gap_full = unused.len() >= STOP_GAP;
+        let candidates = unused
+            .into_iter()
+            .filter(|info| {
+                key_chain != KeychainKind::External
+                    || !self.address_reservations.contains_key(&info.index)
+            })
+            .collect::<Vec<_>>();
 
-        let addr = if unused.len() >= STOP_GAP {
-            // Find the position of the last returned address, or start at the beginning
-            let next_index = if let Some(last_addr) = &self.last_unused_address {
-                // Search for the last address in the current unused list
-                unused
+        let addr = if gap_full && !candidates.is_empty() {
+            // Continue after the address given out last, or start at the beginning
+            let next_index = self.last_unused_address.as_ref().map_or(0, |last_addr| {
+                candidates
                     .iter()
                     .position(|info| info.address.to_string() == *last_addr)
-                    .map_or(0, |idx| (idx + 1) % unused.len())
-            } else {
-                // No previous address, start with the first one
-                0
-            };
-
-            let selected = unused[next_index].clone();
-
-            // Update index to track the address just given out
+                    .map_or(0, |idx| (idx + 1) % candidates.len())
+            });
+            let selected = candidates[next_index].clone();
             self.last_unused_address = Some(selected.address.to_string());
-
             selected
         } else {
             let addr = self.reveal_next_address(key_chain);
@@ -225,6 +301,97 @@ impl BMPWallet {
         };
 
         Ok(addr)
+    }
+
+    /// Reserves an external address for a trade (ADR-0003 D4 (a)): an unused one a trade
+    /// released, or else a new index. The revealed index is persisted first, then the
+    /// reservation, so the address leaves the wallet only once both are saved. A crash in
+    /// between leaves an unreserved unused address, which is harmless.
+    fn reserve_address(&mut self) -> Result<AddressInfo> {
+        let released = self
+            .address_reservations
+            .iter()
+            .find(|&(&index, &released)| {
+                released && !self.spk_index().is_used(KeychainKind::External, index)
+            })
+            .map(|(&index, _)| index);
+        let info = if let Some(index) = released {
+            self.peek_address(KeychainKind::External, index)
+        } else {
+            let info = self.reveal_next_address(KeychainKind::External);
+            self.persist()?;
+            let gap = self.unused_external_gap();
+            if gap > RESTORE_GAP_WARNING {
+                tracing::warn!(
+                    "Trades hold {gap} unused addresses after the last used one; a restore from \
+                     the seed words finds funds across a gap of at most {RESTORE_GAP}, and \
+                     nothing releases trade addresses yet (ADR-0003 D4 (e))."
+                );
+            }
+            info
+        };
+        Connection::store_reserved_address(
+            &mut self.db,
+            Self::RESERVED_ADDRESSES_TABLE,
+            info.index,
+            false,
+        )?;
+        self.address_reservations.insert(info.index, false);
+        Ok(info)
+    }
+
+    /// The revealed external indices after the last used one, or all of them if none is used.
+    pub(crate) fn unused_external_gap(&self) -> u32 {
+        let revealed = self.derivation_index(KeychainKind::External);
+        let used = self.spk_index().last_used_index(KeychainKind::External);
+        match (revealed, used) {
+            (Some(revealed), Some(used)) => revealed.saturating_sub(used),
+            (Some(revealed), None) => revealed.saturating_add(1),
+            (None, _) => 0,
+        }
+    }
+
+    /// The addresses (and so the multisig keys) trades hold now.
+    pub fn reserved_addresses(&self) -> Vec<AddressInfo> {
+        self.address_reservations
+            .iter()
+            .filter(|&(_, &released)| !released)
+            .map(|(&index, _)| self.peek_address(KeychainKind::External, index))
+            .collect()
+    }
+
+    /// Ends the trade's hold on the address with `script_pubkey`. While unused, it goes back to
+    /// the trades' pool and the next trade takes it, which bounds the gap of unused addresses
+    /// once the trade lifecycle calls this.
+    ///
+    /// TODO(ADR-0003 D4 (e)): no caller yet. Until the trade lifecycle releases addresses at
+    /// conditions (2) to (4), with a trade id on each row, every trade keeps its addresses for
+    /// good and the gap of unused external indices grows by up to five per trade. A restore
+    /// through `BMPWallet::restore` still finds funds across a gap of up to
+    /// `RESTORE_LOOKAHEAD - STOP_GAP` indices; another BIP86 wallet stops at its own gap limit.
+    /// Call it only once no transaction paying to the address can still confirm. Returns
+    /// whether the address was reserved.
+    pub fn release_address(&mut self, script_pubkey: &ScriptBuf) -> Result<bool> {
+        let index = self
+            .derivation_of_spk(script_pubkey.clone())
+            .and_then(|(kind, index)| (kind == KeychainKind::External).then_some(index));
+        self.release_index(index)
+    }
+
+    fn release_index(&mut self, index: Option<u32>) -> Result<bool> {
+        let Some(index) = index.filter(|i| {
+            self.address_reservations.get(i) == Some(&false) && !self.key_reservations.contains(i)
+        }) else {
+            return Ok(false);
+        };
+        Connection::store_reserved_address(
+            &mut self.db,
+            Self::RESERVED_ADDRESSES_TABLE,
+            index,
+            true,
+        )?;
+        self.address_reservations.insert(index, true);
+        Ok(true)
     }
 
     /// Import an external private key (i.e. one not derived from the HD wallet) controlling a
@@ -247,8 +414,9 @@ impl BMPWallet {
             return Err(WalletErrorKind::DuplicateKey);
         }
 
-        let imported_wallet =
+        let mut imported_wallet =
             Self::load_imported_wallet(&key_to_import, self.db.storage(), self.network())?;
+        self.seed_from_known_history(&key_to_import, &mut imported_wallet.wallet)?;
         self.imported_keys
             .insert(key_to_import.script_pubkey(), key_to_import);
         self.imported_wallets.push(imported_wallet);
@@ -267,6 +435,198 @@ impl BMPWallet {
                 .cmp(right.script_pubkey().as_bytes())
         });
         keys
+    }
+
+    /// Gives a never-synced sub-wallet the transactions the wallet's graphs already hold that
+    /// fund `key` or spend those funds, so that a key imported after its funding was seen (a
+    /// trade payout, whose deposit spent HD coins) shows its coins at once.
+    ///
+    /// When every such funding is confirmed, the sub-wallet's chain starts at the block of the
+    /// lowest one (taken from the graph that confirmed it), so the next sync scans from there on
+    /// and finds a later funding or spend the graphs missed, instead of rescanning from genesis.
+    /// A seeded transaction confirmed higher up shows as pending until then. A funding below the
+    /// lowest known one is not found: this assumes a payout key is fresh for its trade, so the
+    /// trade's own funding is its first. Otherwise, including when no funding is known, the
+    /// chain stays at genesis.
+    fn seed_from_known_history(&self, key: &ImportedKey, sub: &mut Wallet) -> Result<()> {
+        if sub.latest_checkpoint().height() != 0 {
+            return Ok(());
+        }
+        let spk = key.script_pubkey();
+        let graphs = self.graph_wallets();
+        let known = || {
+            graphs
+                .iter()
+                .flat_map(|g| g.transactions().map(move |tx| (*g, tx)))
+        };
+        let funded: BTreeSet<OutPoint> = known()
+            .flat_map(|(_, tx)| {
+                let txid = tx.tx_node.txid;
+                tx.tx_node
+                    .output
+                    .iter()
+                    .zip(0u32..)
+                    .filter(|(out, _)| out.script_pubkey == spk)
+                    .map(move |(_, vout)| OutPoint::new(txid, vout))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if funded.is_empty() {
+            return Ok(());
+        }
+
+        let now = UNIX_EPOCH
+            .elapsed()
+            .map_err(WalletErrorKind::generic)?
+            .as_secs();
+        let mut update = TxUpdate::default();
+        let mut seeded = BTreeSet::new();
+        let mut funding_confirmed = true;
+        // The lowest confirmed funding block, with the chain of the graph that confirmed it.
+        let mut lowest_funding: Option<(&Wallet, BlockId)> = None;
+        for (graph, tx) in known() {
+            let txid = tx.tx_node.txid;
+            let funds = funded.iter().any(|op| op.txid == txid);
+            let spends = tx
+                .tx_node
+                .input
+                .iter()
+                .any(|i| funded.contains(&i.previous_output));
+            if !(funds || spends) || !seeded.insert(txid) {
+                continue;
+            }
+            update.txs.push(Arc::clone(&tx.tx_node.tx));
+            // Keeps the tx canonical even if its block does not make it into the chain below.
+            update.seen_ats.insert((txid, now));
+            match tx.chain_position {
+                ChainPosition::Confirmed { anchor, .. } => {
+                    update.anchors.insert((anchor, txid));
+                    if funds
+                        && lowest_funding.is_none_or(|(_, b)| anchor.block_id.height < b.height)
+                    {
+                        lowest_funding = Some((graph, anchor.block_id));
+                    }
+                }
+                ChainPosition::Unconfirmed { .. } => funding_confirmed &= !funds,
+            }
+        }
+        let chain = lowest_funding
+            .filter(|_| funding_confirmed)
+            .and_then(|(graph, block)| {
+                graph
+                    .latest_checkpoint()
+                    .get(block.height)
+                    .filter(|cp| cp.block_id() == block)
+            });
+        let mut update = bdk_wallet::Update {
+            tx_update: update,
+            chain,
+            ..Default::default()
+        };
+        if sub.apply_update(update.clone()).is_err() {
+            // The chain did not connect to the sub-wallet's genesis: seed the transactions alone
+            // and leave the chain to the next sync.
+            update.chain = None;
+            sub.apply_update(update).map_err(WalletErrorKind::generic)?;
+        }
+        Ok(())
+    }
+
+    /// Creates the wallet of `mnemonic` in `storage`, protected by `password`. It fails with
+    /// [`WalletErrorKind::WalletAlreadyExists`] before touching anything if `storage` holds a
+    /// wallet.
+    ///
+    /// A restored wallet has the HD keys only. Keys imported for trade payouts are not part of
+    /// the seed words; they come back from the trade store (ADR-0004). Nor are the reservations
+    /// of trades still open: an index such a trade holds can be handed to a new trade, so a
+    /// restore with open trades is unsupported until the trade store re-reserves their indices
+    /// on reload (ADR-0004 D5). It has revealed no
+    /// address and has no chain history, so its first sync scans the chain from genesis, with a
+    /// lookahead of [`RESTORE_LOOKAHEAD`] until that sync completes.
+    pub fn restore(
+        storage: DBStorage,
+        mnemonic: &Mnemonic,
+        password: &Password,
+        network: Network,
+    ) -> Result<Self> {
+        Self::create(storage, mnemonic, password, network, RESTORE_LOOKAHEAD)
+    }
+
+    fn create(
+        storage: DBStorage,
+        mnemonic: &Mnemonic,
+        password: &Password,
+        network: Network,
+        lookahead: u32,
+    ) -> Result<Self> {
+        // Never create over an existing wallet.
+        if storage.db_exists(Self::DB_NAME) {
+            return Err(WalletErrorKind::WalletAlreadyExists);
+        }
+        // A failed creation leaves no files, or every retry, a restore included, would find a
+        // wallet that cannot be opened. A crash part way still does.
+        let cleanup = storage.clone();
+        Self::create_files(storage, mnemonic, password, network, lookahead)
+            .inspect_err(|_| cleanup.remove_unfinished(Self::DB_NAME))
+    }
+
+    fn create_files(
+        storage: DBStorage,
+        mnemonic: &Mnemonic,
+        password: &Password,
+        network: Network,
+        lookahead: u32,
+    ) -> Result<Self> {
+        let mut db = storage.open(Self::DB_NAME)?;
+        let salt = storage.persist_salt(Self::DB_NAME)?;
+
+        let key = derive_key_from_password(password, &salt)?;
+        db.pragma_update(None, "key", key.as_str())?;
+
+        Connection::init(
+            &mut db,
+            Some(Self::IMPORTED_KEYS_TABLE_NAME),
+            Some(Self::SEEDS_TABLE_NAME),
+        )?;
+
+        let capacity =
+            mnemonic.words().map(str::len).sum::<usize>() + mnemonic.word_count().saturating_sub(1);
+
+        let mut phrase = Zeroizing::new(String::with_capacity(capacity));
+
+        for (i, word) in mnemonic.words().enumerate() {
+            if i > 0 {
+                phrase.push(' ');
+            }
+            phrase.push_str(word);
+        }
+
+        Connection::persist_seed_phrase(&mut db, Self::SEEDS_TABLE_NAME, &phrase)?;
+
+        let wallet = Self::create_wallet_from_seed(&mut db, network, mnemonic, lookahead)?;
+        let (address_reservations, key_reservations) = Self::load_reservations(&mut db)?;
+
+        Ok(Self {
+            wallet,
+            imported_keys: HashMap::new(),
+            imported_wallets: Vec::new(),
+            signers_loaded: true,
+            db: BMPDatabase::new(storage, db),
+            last_unused_address: None,
+            address_reservations,
+            key_reservations,
+            salt,
+            key_verifier: key_verifier(&key),
+        })
+    }
+
+    /// The tip height of each imported key's sub-wallet.
+    #[cfg(test)]
+    pub(crate) fn imported_tip_heights(&self) -> Vec<u32> {
+        self.imported_wallets
+            .iter()
+            .map(|w| w.wallet.latest_checkpoint().height())
+            .collect()
     }
 
     pub fn imported_balance(&self) -> Balance {
@@ -355,10 +715,24 @@ impl BMPWallet {
         !full_txo.is_mature(wallet.latest_checkpoint().height())
     }
 
-    fn imported_utxos(&self) -> Vec<WeightedUtxo> {
+    /// The unlocked, mature and confirmed imported coins, which every transaction spends (see
+    /// [`AlwaysSpendImportedFirst`]). One spending an unconfirmed coin, such as a half-deposit
+    /// whose txid the trade fixes, fails with its parent if that is replaced (ADR-0003 D4 (b)).
+    fn confirmed_imported_utxos(&self) -> Vec<WeightedUtxo> {
+        self.imported_utxos(false)
+    }
+
+    /// The unlocked, mature imported coins, unconfirmed ones included, which a drain to the
+    /// wallet itself may take.
+    fn drainable_imported_utxos(&self) -> Vec<WeightedUtxo> {
+        self.imported_utxos(true)
+    }
+
+    fn imported_utxos(&self, include_unconfirmed: bool) -> Vec<WeightedUtxo> {
         self.imported_unspent()
             .filter_map(|(wallet, local)| {
                 if self.is_utxo_locked(local.outpoint)
+                    || !(include_unconfirmed || local.chain_position.is_confirmed())
                     || Self::imported_utxo_is_immature(wallet, &local)
                 {
                     return None;
@@ -383,16 +757,36 @@ impl BMPWallet {
                             ..Default::default()
                         }),
                     },
-                    satisfaction_weight: Weight::from_wu_usize(65),
+                    satisfaction_weight: IMPORTED_KEY_SPEND_WEIGHT,
                 })
             })
             .collect()
     }
 
     fn build_tx(&mut self) -> TxBuilder<'_, AlwaysSpendImportedFirst> {
-        let imported_weighted_utxos = self.imported_utxos();
+        let imported_weighted_utxos = self.confirmed_imported_utxos();
+        let held = self.unconfirmed_on_held_addresses();
         let coin_selection = AlwaysSpendImportedFirst(imported_weighted_utxos);
-        self.wallet.build_tx().coin_selection(coin_selection)
+        let mut builder = self.wallet.build_tx().coin_selection(coin_selection);
+        builder.unspendable(held);
+        builder
+    }
+
+    /// Unconfirmed outputs on addresses a trade holds, such as the anchor or payout of a trade
+    /// transaction just published: the trade may need one to bump its parent by a child
+    /// (ADR-0003 D4 (b), (c)), so no other transaction may take it. Once the parent confirms
+    /// the output is spendable. Confirmed ones stay selectable, unlike ADR-0003 D4 (a) asks:
+    /// nothing releases a reservation yet, so excluding them would freeze every trade payout.
+    fn unconfirmed_on_held_addresses(&self) -> Vec<OutPoint> {
+        self.wallet
+            .list_unspent()
+            .filter(|utxo| {
+                utxo.keychain == KeychainKind::External
+                    && !utxo.chain_position.is_confirmed()
+                    && self.address_reservations.get(&utxo.derivation_index) == Some(&false)
+            })
+            .map(|utxo| utxo.outpoint)
+            .collect()
     }
 
     /// The full balance breakdown, combining the HD wallet with any imported keys.
@@ -461,8 +855,7 @@ impl BMPWallet {
         wallet: &PersistedWallet<Connection>,
         block_height: Option<u32>,
     ) -> u32 {
-        let next_height = wallet.latest_checkpoint().height() + 1;
-        block_height.map_or(0, |height| next_height.saturating_sub(height))
+        confirmations(wallet.latest_checkpoint().height(), block_height)
     }
 
     fn num_confirmations(&self, block_height: Option<u32>) -> u32 {
@@ -513,60 +906,98 @@ impl BMPWallet {
         own.chain(imported).collect()
     }
 
-    /// Every wallet-relevant transaction, flattened for display.
+    /// Every transaction relevant to the HD wallet or an imported key, once each.
+    ///
+    /// Each graph records only what is relevant to itself, so a transaction touching imported
+    /// coins may be missing from the HD graph or be only partly visible there. Sent and received
+    /// are summed over all graphs (each counts only its own scripts), and a confirmed position
+    /// in any graph wins over an unconfirmed one.
     pub fn list_transactions(&self) -> Vec<TxInfo> {
-        self.wallet
-            .transactions()
-            .map(|wallet_tx| {
-                let tx = wallet_tx.tx_node.tx.as_ref();
-                let (sent, received) = self.wallet.sent_and_received(tx);
-                // `sent` counts every input we own and `received` every output we own (change
-                // included), so the difference is the true net effect on the wallet.
-                let incoming = received >= sent;
-                let amount = if incoming {
-                    received - sent
-                } else {
-                    sent - received
-                };
-
-                let (block_height, timestamp) = match &wallet_tx.chain_position {
-                    ChainPosition::Confirmed { anchor, .. } => {
-                        (Some(anchor.block_id.height), Some(anchor.confirmation_time))
+        let mut order = Vec::new();
+        let mut entries: HashMap<Txid, TxEntry> = HashMap::new();
+        for wallet in self.graph_wallets() {
+            for wallet_tx in wallet.transactions() {
+                let txid = wallet_tx.tx_node.txid;
+                let (sent, received) = wallet.sent_and_received(&wallet_tx.tx_node.tx);
+                if let Some(entry) = entries.get_mut(&txid) {
+                    entry.sent += sent;
+                    entry.received += received;
+                    if !entry.position.is_confirmed() && wallet_tx.chain_position.is_confirmed() {
+                        entry.position = wallet_tx.chain_position;
+                        entry.tip_height = wallet.latest_checkpoint().height();
                     }
-                    ChainPosition::Unconfirmed { .. } => (None, None),
-                };
-
-                TxInfo {
-                    tx_id: wallet_tx.tx_node.txid,
-                    inputs: tx
-                        .input
-                        .iter()
-                        .map(|txin| TxInputInfo {
-                            prev_out_tx_id: txin.previous_output.txid,
-                            prev_out_index: txin.previous_output.vout,
-                            sequence: txin.sequence.to_consensus_u32(),
-                            script_sig: txin.script_sig.clone(),
-                            witness: consensus::serialize(&txin.witness).to_lower_hex_string(),
-                        })
-                        .collect(),
-                    outputs: tx
-                        .output
-                        .iter()
-                        .map(|txout| TxOutputInfo {
-                            value: txout.value,
-                            address: self.address_for_script(&txout.script_pubkey),
-                            script_pubkey: txout.script_pubkey.clone(),
-                        })
-                        .collect(),
-                    lock_time: tx.lock_time.to_consensus_u32(),
-                    block_height,
-                    timestamp,
-                    num_confirmations: self.num_confirmations(block_height),
-                    amount,
-                    incoming,
+                } else {
+                    order.push(txid);
+                    entries.insert(
+                        txid,
+                        TxEntry {
+                            tx: Arc::clone(&wallet_tx.tx_node.tx),
+                            position: wallet_tx.chain_position,
+                            sent,
+                            received,
+                            tip_height: wallet.latest_checkpoint().height(),
+                        },
+                    );
                 }
+            }
+        }
+        order
+            .into_iter()
+            .filter_map(|txid| {
+                entries
+                    .remove(&txid)
+                    .map(|entry| self.tx_info(txid, &entry))
             })
             .collect()
+    }
+
+    fn tx_info(&self, txid: Txid, entry: &TxEntry) -> TxInfo {
+        let tx = entry.tx.as_ref();
+        // `sent` counts every input we own and `received` every output we own (change
+        // included), so the difference is the true net effect on the wallet.
+        let incoming = entry.received >= entry.sent;
+        let amount = if incoming {
+            entry.received - entry.sent
+        } else {
+            entry.sent - entry.received
+        };
+
+        let (block_height, timestamp) = match &entry.position {
+            ChainPosition::Confirmed { anchor, .. } => {
+                (Some(anchor.block_id.height), Some(anchor.confirmation_time))
+            }
+            ChainPosition::Unconfirmed { .. } => (None, None),
+        };
+
+        TxInfo {
+            tx_id: txid,
+            inputs: tx
+                .input
+                .iter()
+                .map(|txin| TxInputInfo {
+                    prev_out_tx_id: txin.previous_output.txid,
+                    prev_out_index: txin.previous_output.vout,
+                    sequence: txin.sequence.to_consensus_u32(),
+                    script_sig: txin.script_sig.clone(),
+                    witness: consensus::serialize(&txin.witness).to_lower_hex_string(),
+                })
+                .collect(),
+            outputs: tx
+                .output
+                .iter()
+                .map(|txout| TxOutputInfo {
+                    value: txout.value,
+                    address: self.address_for_script(&txout.script_pubkey),
+                    script_pubkey: txout.script_pubkey.clone(),
+                })
+                .collect(),
+            lock_time: tx.lock_time.to_consensus_u32(),
+            block_height,
+            timestamp,
+            num_confirmations: confirmations(entry.tip_height, block_height),
+            amount,
+            incoming,
+        }
     }
 
     /// Checks `password` against the key currently protecting the database, without needing the
@@ -893,6 +1324,28 @@ impl BMPWallet {
             .collect()
     }
 
+    fn load_hd_wallet(
+        db: &mut Connection,
+        network: Network,
+        lookahead: u32,
+    ) -> Result<Option<PersistedWallet<Connection>>> {
+        Wallet::load()
+            .check_network(network)
+            .lookahead(lookahead)
+            .load_wallet(db)
+            .map_err(|e| match e {
+                bdk_wallet::LoadWithPersistError::Persist(rusqlite::Error::SqliteFailure(
+                    sqlite_err,
+                    _,
+                )) if sqlite_err.code == rusqlite::ErrorCode::NotADatabase => {
+                    WalletErrorKind::InvalidPassword
+                }
+                // SQLCipher uses `NotADatabase` for a wrong key; permission failures remain
+                // persistence errors so clients do not mistake filesystem access for a password.
+                other => other.into(),
+            })
+    }
+
     /// Opens the wallet database at `db_path` with the key derived from `password` and `salt`.
     ///
     /// Factored out of [`WalletApi::load_wallet`] so that it can be retried with the *staged* salt
@@ -907,27 +1360,22 @@ impl BMPWallet {
         let key = derive_key_from_password(password, &salt)?;
         db.pragma_update(None, "key", key.as_str())?;
 
-        let wallet_opt = Wallet::load()
-            .check_network(network)
-            .load_wallet(&mut db)
-            .map_err(|e| match e {
-                bdk_wallet::LoadWithPersistError::Persist(rusqlite::Error::SqliteFailure(
-                    sqlite_err,
-                    _,
-                )) if sqlite_err.code == rusqlite::ErrorCode::NotADatabase => {
-                    WalletErrorKind::InvalidPassword
-                }
-                // SQLCipher uses `NotADatabase` for a wrong key; permission failures remain
-                // persistence errors so clients do not mistake filesystem access for a password.
-                other => other.into(),
-            })?;
+        let mut wallet_opt = Self::load_hd_wallet(&mut db, network, LOOKAHEAD)?;
+        // A chain still at genesis means no sync has completed, so this may be a restore whose
+        // recovery scan has not finished (see `ChainDataSource`): it needs its lookahead again.
+        if wallet_opt
+            .as_ref()
+            .is_some_and(|wallet| wallet.latest_checkpoint().height() == 0)
+        {
+            wallet_opt = Self::load_hd_wallet(&mut db, network, RESTORE_LOOKAHEAD)?;
+        }
 
         let wallet = if let Some(wallet) = wallet_opt {
             wallet
         } else if Connection::has_seed_phrase(&db, Self::SEEDS_TABLE_NAME)? {
             tracing::warn!("No wallet found, but seed phrase exists; creating wallet from seed");
             let mnemonic = Self::load_mnemonic(&db)?;
-            Self::create_wallet_from_seed(&mut db, network, &mnemonic)?
+            Self::create_wallet_from_seed(&mut db, network, &mnemonic, RESTORE_LOOKAHEAD)?
         } else {
             return Err(WalletErrorKind::NoWallet);
         };
@@ -943,6 +1391,7 @@ impl BMPWallet {
 
         let imported_wallets =
             Self::load_imported_wallets(imported_keys.values(), &storage, network)?;
+        let (address_reservations, key_reservations) = Self::load_reservations(&mut db)?;
 
         Ok(Self {
             wallet,
@@ -951,6 +1400,8 @@ impl BMPWallet {
             signers_loaded: false,
             db: BMPDatabase::new(storage, db),
             last_unused_address: None,
+            address_reservations,
+            key_reservations,
             salt,
             key_verifier: key_verifier(&key),
         })
@@ -968,23 +1419,35 @@ impl ProtocolWalletApi for BMPWallet {
         self.wallet.network()
     }
 
+    /// A reserved address, never handed out again while a trade holds it.
     fn new_address(&mut self) -> Result<Address> {
-        Ok(self.next_address(KeychainKind::External)?.address)
+        Ok(self.reserve_address()?.address)
     }
 
+    /// The internal key of a reserved external index. The index is never handed out again,
+    /// and has no release, not even through [`BMPWallet::release_address`] of its key-path
+    /// address: the key sits in a key aggregated with a peer's, which a chain scan cannot see
+    /// as a use of the index, so reusing it could tie a later trade to a deposit the peer can
+    /// still broadcast. The key leaves the wallet only once both rows are saved.
     fn new_internal_key(&mut self) -> Result<XOnlyPublicKey> {
-        // Use `next_address` (gap-filling) rather than `reveal_next_address` directly so
-        // that the internal key's index stays in step with what `new_address` would yield.
-        let index = self.next_address(KeychainKind::External)?.index;
+        let index = self.reserve_address()?.index;
+        Connection::store_reserved_address(&mut self.db, Self::RESERVED_KEYS_TABLE, index, false)?;
+        self.key_reservations.insert(index);
         internal_key_at_index(self, index)
     }
 
+    /// Funds a trade from confirmed coins only: a half-deposit spending an unconfirmed coin,
+    /// such as the change of another trade's deposit, fails with its parent if that is replaced,
+    /// and the trade has fixed its txid (ADR-0003 D4 (b)). Imported coins are filtered the same
+    /// way, see [`Self::confirmed_imported_utxos`].
     fn create_psbt(
         &mut self,
         recipients: Vec<(ScriptBuf, Amount)>,
         fee_rate: FeeRate,
     ) -> Result<Psbt> {
-        finish_standard_psbt(self.build_tx(), recipients, fee_rate)
+        let mut builder = self.build_tx();
+        builder.exclude_unconfirmed();
+        finish_standard_psbt(builder, recipients, fee_rate)
     }
 
     fn sign_selected_inputs(
@@ -992,7 +1455,7 @@ impl ProtocolWalletApi for BMPWallet {
         psbt: &mut Psbt,
         is_selected: &dyn Fn(&OutPoint) -> bool,
     ) -> Result<()> {
-        // TODO unify signing
+        // The shared selection logic, with the signer that also covers imported keys.
         sign_selected_inputs_with(self, psbt, is_selected, |w, p, opts| {
             <Self as WalletApi>::sign(w, p, opts)
         })
@@ -1082,6 +1545,9 @@ pub trait WalletApi {
 
     async fn sync_all(&mut self, s: &(impl ChainDataSource + Sync)) -> Result<()>;
 
+    /// A transaction sending the imported coins to the wallet's own change address, unconfirmed
+    /// ones included. Coins worth less than their input at `fee_rate` stay behind, and so do the
+    /// smallest ones beyond the weight one transaction forces in; a later drain takes those.
     fn drain_imported_balance(&mut self, fee_rate: FeeRate) -> Result<Psbt>;
 }
 
@@ -1118,54 +1584,12 @@ impl WalletApi for BMPWallet {
     where
         Self: Sized,
     {
-        // TODO: Make the word size configurable?
+        // 32 bytes of entropy: 24 seed words. Restore accepts every BIP39 length.
         let mut entropy = Zeroizing::new([0u8; 32]);
         rand::rng().fill_bytes(&mut entropy[..]);
-
-        // Never create over an existing wallet.
-        if storage.db_exists(Self::DB_NAME) {
-            return Err(WalletErrorKind::WalletAlreadyExists);
-        }
-
-        let mut db = storage.open(Self::DB_NAME)?;
-        let salt = storage.persist_salt(Self::DB_NAME)?;
-
-        let key = derive_key_from_password(password, &salt)?;
-        db.pragma_update(None, "key", key.as_str())?;
-
-        Connection::init(
-            &mut db,
-            Some(Self::IMPORTED_KEYS_TABLE_NAME),
-            Some(Self::SEEDS_TABLE_NAME),
-        )?;
-
         let mnemonic = Mnemonic::from_entropy(&entropy[..])?;
-        let capacity =
-            mnemonic.words().map(str::len).sum::<usize>() + mnemonic.word_count().saturating_sub(1);
-
-        let mut phrase = Zeroizing::new(String::with_capacity(capacity));
-
-        for (i, word) in mnemonic.words().enumerate() {
-            if i > 0 {
-                phrase.push(' ');
-            }
-            phrase.push_str(word);
-        }
-
-        Connection::persist_seed_phrase(&mut db, Self::SEEDS_TABLE_NAME, &phrase)?;
-
-        let wallet = Self::create_wallet_from_seed(&mut db, network, &mnemonic)?;
-
-        Ok(Self {
-            wallet,
-            imported_keys: HashMap::new(),
-            imported_wallets: Vec::new(),
-            signers_loaded: true,
-            db: BMPDatabase::new(storage, db),
-            last_unused_address: None,
-            salt,
-            key_verifier: key_verifier(&key),
-        })
+        // No history to recover, so the normal lookahead.
+        Self::create(storage, &mnemonic, password, network, LOOKAHEAD)
     }
 
     fn persist(&mut self) -> Result<bool> {
@@ -1204,6 +1628,12 @@ impl WalletApi for BMPWallet {
                 .ok_or(SignerError::MissingWitnessUtxo)?;
 
             if let Some(signing_key) = self.imported_keys.get(&txout.script_pubkey) {
+                // The signer tweaks with these fields, and a PSBT that crossed the wire may lack
+                // them (the protocol redacts them before sending a half-deposit PSBT to the
+                // peer), so take them from the key that controls the output.
+                let input = &mut psbt.inputs[input_index];
+                input.tap_internal_key = Some(signing_key.internal_key());
+                input.tap_merkle_root = signing_key.merkle_root();
                 let signer =
                     PrivateKey::from_slice(&signing_key.secret().serialize(), self.network())
                         .map_err(|_e| SignerError::External("Invalid signing key".to_owned()))?;
@@ -1310,7 +1740,7 @@ impl WalletApi for BMPWallet {
 
     fn drain_imported_balance(&mut self, fee_rate: FeeRate) -> Result<Psbt> {
         let drain_to_address = self.next_address(KeychainKind::Internal)?;
-        let imported_utxos = self.imported_utxos();
+        let imported_utxos = self.drainable_imported_utxos();
         let imported_amount: Amount = imported_utxos
             .iter()
             .map(|utxo| utxo.utxo.txout().value)

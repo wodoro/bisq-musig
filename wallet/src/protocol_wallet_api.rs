@@ -19,6 +19,7 @@ use bdk_wallet::{AddressInfo, KeychainKind, SignOptions, TxBuilder, TxOrdering, 
 use rand::RngCore as _;
 use secp::Scalar;
 
+use crate::bmp_wallet::STOP_GAP;
 use crate::error::WalletErrorKind::MalformedPsbt;
 use crate::error::{Result, WalletErrorKind};
 
@@ -79,8 +80,6 @@ pub struct MemWallet {
     client: BdkElectrumClient<Client>,
 }
 
-// TODO think about stop_gap and batch_size
-const STOP_GAP: usize = 50;
 const BATCH_SIZE: usize = 5;
 
 pub(crate) static LIBSECP256K1_CTX: LazyLock<secp256k1::Secp256k1<secp256k1::All>> =
@@ -217,7 +216,7 @@ impl ProtocolWalletApi for MemWallet {
     ) -> Result<()> {
         // `MemWallet` is an in-memory wallet that doesn't currently support imported keys.
         // If/when this is needed, mirror the `BMPWallet` implementation.
-        todo!("MemWallet does not yet support importing private keys")
+        Err(WalletErrorKind::ImportUnsupported)
     }
 
     fn lock_utxo(&mut self, utxo: OutPoint) -> Result<()> {
@@ -268,7 +267,6 @@ impl ProtocolWalletApi for Wallet {
         psbt: &mut Psbt,
         is_selected: &dyn Fn(&OutPoint) -> bool,
     ) -> Result<()> {
-        // TODO unify signing
         sign_selected_inputs_with(self, psbt, is_selected, |w, p, opts| {
             Self::sign(w, p, opts)?;
             Ok(())
@@ -280,10 +278,8 @@ impl ProtocolWalletApi for Wallet {
         _pk: Scalar,
         _tap_tree: Option<TapTree<XOnlyPublicKey>>,
     ) -> Result<()> {
-        unimplemented!(
-            "bdk_wallet::Wallet does not support importing external private keys; \
-            use BMPWallet for that"
-        )
+        // `bdk_wallet::Wallet` has no place for external keys; `BMPWallet` has.
+        Err(WalletErrorKind::ImportUnsupported)
     }
 
     fn lock_utxo(&mut self, utxo: OutPoint) -> Result<()> {

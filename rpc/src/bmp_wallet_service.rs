@@ -14,6 +14,7 @@
 //! periodically calling [`WalletApi::sync_all`] against a [`ChainDataSource`] (compact block
 //! filters by default), which is how `BMPWallet` is designed to see the chain.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -29,12 +30,14 @@ use ::wallet::wallet_info::{PubAddressInfo, TxInfo, TxOutputInfo, UtxoInfo};
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Client, RpcApi as _};
 use bdk_wallet::Balance;
 use bdk_wallet::bitcoin::address::{NetworkUnchecked, ParseError};
-use bdk_wallet::bitcoin::{Address, Amount, FeeRate, Network, Transaction, Txid};
+use bdk_wallet::bitcoin::{Address, Amount, FeeRate, Network, OutPoint, Transaction, Txid};
+use bdk_wallet::keys::bip39::{Error as Bip39Error, Mnemonic};
 use chain::{ChainApi, ChainApiError};
+use futures_util::future;
 use futures_util::never::Never;
-use futures_util::stream::{BoxStream, StreamExt as _};
+use futures_util::stream::{self, BoxStream, StreamExt as _};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, watch};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, Duration, MissedTickBehavior};
 use tonic::{Request, Response, Result, Status};
@@ -50,10 +53,11 @@ use crate::pb::bmp_wallet::{
     GetWalletAddressesRequest, GetWalletAddressesResponse, IsWalletReadyRequest,
     IsWalletReadyResponse, ListTransactionsRequest, ListTransactionsResponse, ListUtxosRequest,
     ListUtxosResponse, OpenOrCreateWalletRequest, OpenOrCreateWalletResponse,
-    RebroadcastTransactionRequest, RebroadcastTransactionResponse, SendToAddressRequest,
-    SendToAddressResponse, wallet_server,
+    RebroadcastTransactionRequest, RebroadcastTransactionResponse, RestoreWalletRequest,
+    RestoreWalletResponse, SendToAddressRequest, SendToAddressResponse,
+    SubscribeWalletEventsRequest, wallet_server,
 };
-use crate::server::handle_request_async;
+use crate::server::{TracedResultStream, TracedResultStreamExt as _, handle_request_async};
 use crate::trade_wallet::{TradeWallet, TradeWalletGuard};
 use crate::wallet::{Result as WalletResult, TxConfidence, tx_confidence_entries};
 
@@ -75,6 +79,80 @@ const DEFAULT_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(500);
 #[derive(Debug, Error)]
 #[error("wallet is not open; call OpenOrCreateWallet first")]
 pub struct WalletNotOpen;
+
+/// The seed words of a restore are not a valid BIP39 mnemonic. The message names the problem
+/// (an unknown word by position, the word count, the checksum), never a word. Reported to gRPC
+/// clients as `INVALID_ARGUMENT`.
+#[derive(Debug, Error)]
+#[error("invalid seed words")]
+pub struct InvalidSeedWords(#[source] Bip39Error);
+
+/// One message of the wallet event stream: the wallet's balances and tip now, and what changed
+/// since the previous message the same subscriber got. The first message of a stream is the
+/// current state, with every flag set. A message with no flag set means only the tip moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletChange {
+    /// Increases with every change of the wallet's state. Changes are coalesced, so a gap
+    /// means the subscriber got only the latest of several states.
+    pub sequence: u64,
+    pub balance_changed: bool,
+    /// A transaction was added or removed, or its confirmation height changed.
+    pub transactions_changed: bool,
+    /// An unspent output was added or spent, or locked or unlocked.
+    pub utxos_changed: bool,
+    pub available: Balance,
+    pub locked: Balance,
+    pub tip_height: u32,
+}
+
+/// What the wallet event stream compares to tell what changed.
+#[derive(Debug, PartialEq, Eq)]
+struct WalletState {
+    available: Balance,
+    locked: Balance,
+    tip_height: u32,
+    /// Every listed transaction with its confirmation height, if any.
+    transactions: BTreeMap<Txid, Option<u32>>,
+    /// Every unspent output, and whether it is locked.
+    utxos: BTreeMap<OutPoint, bool>,
+}
+
+impl WalletState {
+    fn of(wallet: &BMPWallet) -> Self {
+        Self {
+            available: wallet.available_balance(),
+            locked: wallet.locked_balance(),
+            tip_height: wallet.latest_checkpoint().height(),
+            transactions: wallet
+                .list_transactions()
+                .into_iter()
+                .map(|tx| (tx.tx_id, tx.block_height))
+                .collect(),
+            utxos: wallet
+                .list_utxos()
+                .into_iter()
+                .map(|utxo| (OutPoint::new(utxo.tx_id, utxo.vout), utxo.is_locked))
+                .collect(),
+        }
+    }
+
+    /// `self` as a message to a subscriber whose previous message showed `last`.
+    fn change(&self, sequence: u64, last: Option<&Self>) -> WalletChange {
+        WalletChange {
+            sequence,
+            balance_changed: last
+                .is_none_or(|last| last.available != self.available || last.locked != self.locked),
+            transactions_changed: last.is_none_or(|last| last.transactions != self.transactions),
+            utxos_changed: last.is_none_or(|last| last.utxos != self.utxos),
+            available: self.available.clone(),
+            locked: self.locked.clone(),
+            tip_height: self.tip_height,
+        }
+    }
+}
+
+/// The latest wallet state and its sequence number; `None` until a wallet is open.
+type WalletStateCell = Option<(u64, Arc<WalletState>)>;
 
 /// The GUI-facing wallet operations.
 ///
@@ -113,6 +191,25 @@ pub trait BmpWalletService {
     /// re-opened, a wrong password fails with [`InvalidPassword`]. Every other wallet operation
     /// requires this to have been called first.
     async fn open_or_create_wallet(&self, password: &str) -> anyhow::Result<()>;
+
+    /// Creates the wallet of `seed_words` (a BIP39 mnemonic, English word list) in the wallet
+    /// directory, protected by `password`, and opens it, in place of
+    /// [`Self::open_or_create_wallet`].
+    ///
+    /// Fails with [`WalletErrorKind::WalletAlreadyExists`] if a wallet is open or exists in the
+    /// directory, so a restore never overwrites a wallet; with [`InvalidSeedWords`] or
+    /// [`WeakPassword`] for bad input. All of these are checked before anything is written, and
+    /// a restore that fails while writing removes the files it wrote.
+    /// The restored wallet holds the HD keys only: keys imported for trade payouts are not part
+    /// of the seed words. Its first sync scans the chain from genesis.
+    async fn restore_wallet(&self, seed_words: &[String], password: &str) -> anyhow::Result<()>;
+
+    /// The wallet's changes: first its current state, then one message per change of its
+    /// balances, transactions, unspent outputs or tip, as seen after opening, each sync, each
+    /// payment, publish or abandonment, so a change made through a trade's wallet lock shows
+    /// with the next sync. A slow subscriber gets only the latest state. Fails with
+    /// [`WalletNotOpen`] before the wallet is open.
+    fn wallet_events(&self) -> anyhow::Result<BoxStream<'static, WalletChange>>;
 
     /// Re-keys the wallet from `old_password` to `new_password`.
     ///
@@ -211,6 +308,8 @@ pub struct BMPWalletServiceImpl<S> {
     /// the wallet lock.
     tip_height: AtomicU32,
     poll_period: Duration,
+    /// Feeds [`BmpWalletService::wallet_events`]. Acquire after `wallet`.
+    events: watch::Sender<WalletStateCell>,
 }
 
 /// The open wallet behind `guard`, or [`WalletNotOpen`] if `OpenOrCreateWallet` hasn't
@@ -239,6 +338,7 @@ impl<S> BMPWalletServiceImpl<S> {
             ready: AtomicBool::new(false),
             tip_height: AtomicU32::new(0),
             poll_period: DEFAULT_POLL_PERIOD,
+            events: watch::Sender::new(None),
         }
     }
 
@@ -279,6 +379,61 @@ impl<S> BMPWalletServiceImpl<S> {
     }
 }
 
+impl<S> BMPWalletServiceImpl<S> {
+    /// Makes `wallet` the open wallet.
+    fn install(&self, guard: &mut Option<BMPWallet>, wallet: BMPWallet) {
+        self.refresh(&wallet);
+        self.tip_height
+            .store(wallet.latest_checkpoint().height(), Ordering::Release);
+        *guard = Some(wallet);
+        self.open.store(true, Ordering::Release);
+
+        // With no chain data source there is nothing to sync, so the wallet is ready as soon as
+        // it is open; otherwise the sync loop flips the flag after the first successful sync.
+        if self.chain_data_source.is_none() {
+            self.ready.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl<S> BMPWalletServiceImpl<S> {
+    /// Brings the confidence map and the event stream up to date with `wallet`, after anything
+    /// that may have changed it.
+    fn refresh(&self, wallet: &BMPWallet) {
+        self.tx_confidence_map
+            .lock()
+            .unwrap()
+            .sync(tx_confidence_entries(wallet));
+        let state = WalletState::of(wallet);
+        self.events.send_if_modified(|cell| {
+            if cell.as_ref().is_some_and(|(_, last)| **last == state) {
+                return false;
+            }
+            let sequence = cell.as_ref().map_or(1, |(sequence, _)| sequence + 1);
+            *cell = Some((sequence, Arc::new(state)));
+            true
+        });
+    }
+
+    fn wallet_change_stream(&self) -> anyhow::Result<BoxStream<'static, WalletChange>> {
+        let mut receiver = self.events.subscribe();
+        let current = receiver.borrow_and_update().clone();
+        let (sequence, state) = current.ok_or(WalletNotOpen)?;
+        let first = state.change(sequence, None);
+        let changes = stream::unfold((receiver, state), |(mut receiver, last)| async move {
+            loop {
+                receiver.changed().await.ok()?;
+                let current = receiver.borrow_and_update().clone();
+                if let Some((sequence, state)) = current.filter(|(_, state)| **state != *last) {
+                    let change = state.change(sequence, Some(&last));
+                    return Some((change, (receiver, state)));
+                }
+            }
+        });
+        Ok(stream::once(future::ready(first)).chain(changes).boxed())
+    }
+}
+
 impl<S: ChainDataSource + Sync> BMPWalletServiceImpl<S> {
     /// Syncs the wallet once, returning whether there was an open wallet to sync at all.
     async fn sync_once(&self, chain_data_source: &S) -> anyhow::Result<bool> {
@@ -291,11 +446,7 @@ impl<S: ChainDataSource + Sync> BMPWalletServiceImpl<S> {
         self.tip_height
             .store(wallet.latest_checkpoint().height(), Ordering::Release);
 
-        // TODO: Skip needless map updates if the wallet hasn't actually changed.
-        self.tx_confidence_map
-            .lock()
-            .unwrap()
-            .sync(tx_confidence_entries(wallet));
+        self.refresh(wallet);
         Ok(true)
     }
 }
@@ -388,6 +539,10 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         self.open.load(Ordering::Acquire)
     }
 
+    fn wallet_events(&self) -> anyhow::Result<BoxStream<'static, WalletChange>> {
+        self.wallet_change_stream()
+    }
+
     async fn open_or_create_wallet(&self, password: &str) -> anyhow::Result<()> {
         let mut guard = self.wallet.lock().await;
 
@@ -439,20 +594,40 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             BMPWallet::new(self.wallet_dir.as_path().into(), &password, self.network)?
         };
 
-        self.tx_confidence_map
-            .lock()
-            .unwrap()
-            .sync(tx_confidence_entries(&wallet));
-        self.tip_height
-            .store(wallet.latest_checkpoint().height(), Ordering::Release);
-        *guard = Some(wallet);
-        self.open.store(true, Ordering::Release);
+        self.install(&mut guard, wallet);
+        Ok(())
+    }
 
-        // With no chain data source there is nothing to sync, so the wallet is ready as soon as
-        // it is open; otherwise the sync loop flips the flag after the first successful sync.
-        if self.chain_data_source.is_none() {
-            self.ready.store(true, Ordering::Release);
+    async fn restore_wallet(&self, seed_words: &[String], password: &str) -> anyhow::Result<()> {
+        let mut guard = self.wallet.lock().await;
+        if guard.is_some() {
+            return Err(WalletErrorKind::WalletAlreadyExists.into());
         }
+        // Everything the client sent is checked before anything is written. The phrase is built
+        // in a buffer of its final size, so that no unwiped copy of the words is left behind.
+        let size = seed_words.iter().map(|word| word.trim().len() + 1).sum();
+        let mut phrase = Zeroizing::new(String::with_capacity(size));
+        for word in seed_words {
+            if !phrase.is_empty() {
+                phrase.push(' ');
+            }
+            phrase.push_str(word.trim());
+        }
+        // The English word list is ASCII.
+        phrase.make_ascii_lowercase();
+        let mnemonic = Mnemonic::parse_normalized(&phrase).map_err(InvalidSeedWords)?;
+        let password = Password::new(password)?;
+
+        fs::create_dir_all(&self.wallet_dir)?;
+        // Refuses a directory that holds a wallet before writing to it.
+        let wallet = BMPWallet::restore(
+            self.wallet_dir.as_path().into(),
+            &mnemonic,
+            &password,
+            self.network,
+        )?;
+        info!(dir = %self.wallet_dir.display(), "Restored a BMP wallet from seed words.");
+        self.install(&mut guard, wallet);
         Ok(())
     }
 
@@ -517,6 +692,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
 
         let tx: Transaction =
             wallet.send_to_address(&address, amount, fee_rate.unwrap_or(DEFAULT_FEE_RATE))?;
+        self.refresh(wallet);
 
         // Broadcast while still holding the lock, so a concurrent send can't build a conflicting
         // transaction from the same UTXO set before this one is out. `transaction_broadcast` is
@@ -578,10 +754,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         }
         let result = wallet.abandon_transaction(txid);
         // Resync even on error: the graphs may have changed before saving failed.
-        self.tx_confidence_map
-            .lock()
-            .unwrap()
-            .sync(tx_confidence_entries(wallet));
+        self.refresh(wallet);
         let abandoned = result?;
         warn!(%txid, ?abandoned, "Abandoned wallet transaction locally.");
         Ok(abandoned)
@@ -665,10 +838,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServic
         };
 
         let recorded = wallet.record_unconfirmed_tx(tx);
-        self.tx_confidence_map
-            .lock()
-            .unwrap()
-            .sync(tx_confidence_entries(wallet));
+        self.refresh(wallet);
         // The node has the tx, or may have, so a failure to record it must still name it.
         recorded.map_err(|source| RecordFailed { txid, source })?;
         unknown_outcome.map_or(Ok(txid), |e| Err(e.into()))
@@ -984,6 +1154,44 @@ impl wallet_server::Wallet for BmpWalletImpl {
         .await
     }
 
+    type SubscribeWalletEventsStream = TracedResultStream<bmp_wallet::WalletEvent>;
+
+    #[instrument(skip_all)]
+    async fn subscribe_wallet_events(
+        &self,
+        request: Request<SubscribeWalletEventsRequest>,
+    ) -> Result<Response<Self::SubscribeWalletEventsStream>> {
+        handle_request_async(request, |_request| async {
+            let changes = self
+                .wallet_service
+                .wallet_events()
+                .map_err(|e| status_from(&e))?;
+            Ok(changes.map(|change| Ok(change.into())).box_traced())
+        })
+        .await
+    }
+
+    #[instrument(skip_all)]
+    async fn restore_wallet(
+        &self,
+        request: Request<RestoreWalletRequest>,
+    ) -> Result<Response<RestoreWalletResponse>> {
+        handle_request_async(request, |request| async move {
+            let seed_words = Zeroizing::new(request.seed_words);
+            let password = Zeroizing::new(request.password);
+            self.wallet_service
+                .restore_wallet(&seed_words, &password)
+                .await
+                .map_err(|e| status_from(&e))?;
+
+            Ok(RestoreWalletResponse {
+                success: true,
+                imported_keys_restored: false,
+            })
+        })
+        .await
+    }
+
     #[instrument(skip_all)]
     async fn change_password(
         &self,
@@ -1003,6 +1211,22 @@ impl wallet_server::Wallet for BmpWalletImpl {
     }
 }
 
+impl From<WalletChange> for bmp_wallet::WalletEvent {
+    fn from(change: WalletChange) -> Self {
+        Self {
+            sequence: change.sequence,
+            balance_changed: change.balance_changed,
+            transactions_changed: change.transactions_changed,
+            utxos_changed: change.utxos_changed,
+            balance: Some(GetBalanceResponse::from_balances(
+                &change.available,
+                &change.locked,
+            )),
+            tip_height: change.tip_height,
+        }
+    }
+}
+
 /// Maps a wallet-layer error onto the gRPC status codes a client can distinguish: using the
 /// wallet before opening it is a state error the caller can fix (`FAILED_PRECONDITION`), a
 /// wrong password is the caller's mistake (`PERMISSION_DENIED`), a new password breaking the
@@ -1016,8 +1240,11 @@ pub(crate) fn status_from(error: &anyhow::Error) -> Status {
         Status::failed_precondition(message)
     } else if is_invalid_password(error) {
         Status::permission_denied(message)
-    } else if error.downcast_ref::<WeakPassword>().is_some() {
-        // The message is the password rules in plain English, meant for the user's eyes.
+    } else if error.downcast_ref::<WeakPassword>().is_some()
+        || error.downcast_ref::<InvalidSeedWords>().is_some()
+    {
+        // The message is the password rules in plain English, meant for the user's eyes, or
+        // what is wrong with the seed words, which it never repeats.
         Status::invalid_argument(message)
     } else if error.downcast_ref::<ParseError>().is_some() {
         // A malformed address, or one for another network: the client's fault, not ours.
@@ -1324,10 +1551,6 @@ mod tests {
     struct NoopChainDataSource;
 
     impl ChainDataSource for NoopChainDataSource {
-        const RECOVERY_HEIGHT: usize = 0;
-        const BATCH_SIZE: usize = 1;
-        const STOP_GAP: usize = 1;
-
         #[expect(
             clippy::unused_async_trait_impl,
             reason = "the ChainDataSource trait requires an async method"
@@ -1377,6 +1600,60 @@ mod tests {
         let (dir, service) = service();
         service.open_or_create_wallet(PASSWORD).await.unwrap();
         (dir, service)
+    }
+
+    /// Trades take addresses and multisig keys through the service's wallet lock, concurrently
+    /// with each other and with the GUI, and never get an index another trade or the GUI got.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_trades_and_the_gui_never_share_an_index() {
+        let (_dir, service) = open_service().await;
+        let service = Arc::new(service);
+        let secp = bdk_wallet::bitcoin::secp256k1::Secp256k1::verification_only();
+        let trades = (0..8)
+            .map(|_| {
+                let service = Arc::clone(&service);
+                let secp = secp.clone();
+                tokio::spawn(async move {
+                    let mut taken = Vec::new();
+                    for _ in 0..10 {
+                        let mut wallet = TradeWallet::lock(&*service).await.unwrap();
+                        taken.push(wallet.new_address().unwrap());
+                        // A multisig key is the internal key of an external index, whose
+                        // address is the key's tweak without a script tree.
+                        let key = wallet.new_internal_key().unwrap();
+                        taken.push(Address::p2tr(&secp, key, None, Network::Regtest));
+                    }
+                    taken
+                })
+            })
+            .collect::<Vec<_>>();
+        let gui = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                let mut shown = Vec::new();
+                for _ in 0..80 {
+                    shown.push(service.unused_address().await.unwrap().address);
+                }
+                shown
+            })
+        };
+
+        let mut held = std::collections::BTreeSet::new();
+        for trade in trades {
+            for address in trade.await.unwrap() {
+                assert!(
+                    held.insert(address.to_string()),
+                    "{address} handed out twice"
+                );
+            }
+        }
+        assert_eq!(held.len(), 160);
+        for address in gui.await.unwrap() {
+            assert!(
+                !held.contains(&address.to_string()),
+                "the GUI showed {address}, which a trade holds"
+            );
+        }
     }
 
     #[test]
@@ -1679,7 +1956,152 @@ mod tests {
             .unwrap();
         service.open_or_create_wallet(PASSWORD).await.unwrap();
     }
-    
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_wallet_recreates_the_wallet_of_the_seed_words() {
+        let (_original_dir, original) = open_service().await;
+        let words = original.seed_words(PASSWORD).await.unwrap();
+        let first_address = original.unused_address().await.unwrap();
+
+        let (_dir, service) = service();
+        service.restore_wallet(&words, NEW_PASSWORD).await.unwrap();
+
+        assert!(service.is_open());
+        assert!(service.wallet_exists().unwrap());
+        assert_eq!(service.seed_words(NEW_PASSWORD).await.unwrap(), words);
+        assert_eq!(service.unused_address().await.unwrap(), first_address);
+        // The restored wallet is the wallet of the directory now: it opens with its password.
+        service.open_or_create_wallet(NEW_PASSWORD).await.unwrap();
+    }
+
+    /// Any BIP39 length restores, not only the 24 words of a new wallet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_wallet_accepts_a_twelve_word_mnemonic() {
+        let mnemonic = Mnemonic::from_entropy(&[3u8; 16]).unwrap();
+        let words = mnemonic.words().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(words.len(), 12);
+
+        let (_dir, service) = service();
+        service.restore_wallet(&words, NEW_PASSWORD).await.unwrap();
+
+        assert_eq!(service.seed_words(NEW_PASSWORD).await.unwrap(), words);
+    }
+
+    /// Words typed with capitals or surrounding spaces are the same words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_wallet_normalises_case_and_padding() {
+        let (_original_dir, original) = open_service().await;
+        let words = original.seed_words(PASSWORD).await.unwrap();
+        let typed = words
+            .iter()
+            .enumerate()
+            .map(|(i, word)| match i % 3 {
+                0 => word.to_uppercase(),
+                1 => format!("  {word}\t"),
+                _ => word.clone(),
+            })
+            .collect::<Vec<_>>();
+
+        let (_dir, service) = service();
+        service.restore_wallet(&typed, NEW_PASSWORD).await.unwrap();
+
+        assert_eq!(service.seed_words(NEW_PASSWORD).await.unwrap(), words);
+        assert_eq!(
+            service.unused_address().await.unwrap(),
+            original.unused_address().await.unwrap()
+        );
+    }
+
+    #[test]
+    fn restore_wallet_request_is_redacted_in_the_request_log() {
+        let request = RestoreWalletRequest {
+            seed_words: vec!["zebra".to_owned(), "yellow".to_owned()],
+            password: PASSWORD.to_owned(),
+        };
+        let json = bdk_wallet::serde_json::to_string(&request).unwrap();
+        for secret in ["zebra", "yellow", PASSWORD] {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
+        assert!(json.contains("<redacted>"), "{json}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_wallet_never_overwrites_a_wallet() {
+        let (dir, service) = open_service().await;
+        let words = service.seed_words(PASSWORD).await.unwrap();
+        let other_words = Mnemonic::from_entropy(&[9u8; 32])
+            .unwrap()
+            .words()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+
+        // Open, and existing but not open.
+        let err = service
+            .restore_wallet(&other_words, PASSWORD)
+            .await
+            .unwrap_err();
+        assert_eq!(status_from(&err).code(), tonic::Code::AlreadyExists);
+        drop(service);
+        let service =
+            BMPWalletServiceImpl::<NoopChainDataSource>::new(dir.path(), Network::Regtest);
+        let err = service
+            .restore_wallet(&other_words, PASSWORD)
+            .await
+            .unwrap_err();
+        assert_eq!(status_from(&err).code(), tonic::Code::AlreadyExists);
+
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert_eq!(service.seed_words(PASSWORD).await.unwrap(), words);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restore_wallet_rejects_bad_input_before_writing_anything() {
+        let (_dir, service) = service();
+        let mut words = Mnemonic::from_entropy(&[3u8; 32])
+            .unwrap()
+            .words()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+
+        let weak = service.restore_wallet(&words, "weak").await.unwrap_err();
+        assert!(weak.downcast_ref::<WeakPassword>().is_some(), "{weak:#}");
+        assert_eq!(status_from(&weak).code(), tonic::Code::InvalidArgument);
+
+        let last = words.len() - 1;
+        let bad_lists = [
+            vec![],
+            words[..last].to_vec(),
+            {
+                words[last] = "zzzz".to_owned();
+                words.clone()
+            },
+            {
+                // A known word with a wrong checksum.
+                words[last] = if words[last] == "abandon" {
+                    "ability"
+                } else {
+                    "abandon"
+                }
+                .to_owned();
+                words.clone()
+            },
+        ];
+        for bad in bad_lists {
+            let err = service.restore_wallet(&bad, PASSWORD).await.unwrap_err();
+            let status = status_from(&err);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{err:#}");
+            for word in &bad {
+                assert!(
+                    !status.message().contains(word.as_str()),
+                    "{}",
+                    status.message()
+                );
+            }
+        }
+        assert!(!service.wallet_exists().unwrap(), "nothing may be written");
+        assert!(!service.is_open());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn send_to_address_requires_the_wallet_password() {
         let (_dir, service) = open_service().await;
@@ -2042,10 +2464,6 @@ mod tests {
     struct FundingChainDataSource;
 
     impl ChainDataSource for FundingChainDataSource {
-        const RECOVERY_HEIGHT: usize = 0;
-        const BATCH_SIZE: usize = 1;
-        const STOP_GAP: usize = 1;
-
         #[expect(
             clippy::unused_async_trait_impl,
             reason = "the ChainDataSource trait requires an async method"
@@ -2079,6 +2497,71 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wallet_events_need_an_open_wallet() {
+        let (_dir, service) = service();
+        let err = service.wallet_events().err().expect("no wallet is open");
+        assert_eq!(status_from(&err).code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// The next event of `events`, or `None` if none is ready.
+    fn next_now(events: &mut BoxStream<'static, WalletChange>) -> Option<WalletChange> {
+        events.next().now_or_never().flatten()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wallet_events_start_with_the_current_state_then_report_each_change() {
+        let dir = tempdir().unwrap();
+        let service =
+            BMPWalletServiceImpl::<FundingChainDataSource>::new(dir.path(), Network::Regtest);
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+        let mut events = service.wallet_events().unwrap();
+
+        let first = next_now(&mut events).expect("the current state comes first");
+        assert!(first.balance_changed && first.transactions_changed && first.utxos_changed);
+        assert_eq!(first.available.total(), Amount::ZERO);
+        assert_eq!(next_now(&mut events), None, "nothing changed yet");
+
+        service.sync_once(&FundingChainDataSource).await.unwrap();
+        let funded = next_now(&mut events).expect("the payment is an event");
+        assert!(funded.balance_changed && funded.transactions_changed && funded.utxos_changed);
+        assert_eq!(
+            funded.available.untrusted_pending,
+            Amount::from_sat(100_000)
+        );
+        assert!(funded.sequence > first.sequence);
+
+        // The same payment again changes nothing, so it is no event.
+        service.sync_once(&FundingChainDataSource).await.unwrap();
+        assert_eq!(next_now(&mut events), None);
+
+        // A late subscriber starts with the state as it is now.
+        let mut late = service.wallet_events().unwrap();
+        let now = next_now(&mut late).unwrap();
+        assert_eq!(now.available, funded.available);
+        assert_eq!(now.sequence, funded.sequence);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn wallet_events_report_a_locked_coin_as_a_utxo_and_balance_change() {
+        let (_dir, service) = funded_service().await;
+        let mut events = service.wallet_events().unwrap();
+        next_now(&mut events).unwrap();
+
+        let utxo = &service.utxos().await.unwrap()[0];
+        let outpoint = OutPoint::new(utxo.tx_id, utxo.vout);
+        service.lock().await.unwrap().lock_utxo(outpoint).unwrap();
+        // Trade operations become visible with the next refresh, at the latest the next sync.
+        service.sync_once(&FundingChainDataSource).await.unwrap();
+        let locked = next_now(&mut events).expect("the lock is an event");
+        assert!(locked.balance_changed && locked.utxos_changed && !locked.transactions_changed);
+        assert_eq!(
+            locked.locked.total(),
+            Amount::from_sat(100_000),
+            "{outpoint}"
+        );
     }
 
     async fn funded_service() -> (

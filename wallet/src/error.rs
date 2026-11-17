@@ -31,6 +31,8 @@ pub enum WalletErrorKind {
     KeyDerivation(#[from] argon2::Error),
     #[error("an imported key with this internal key already exists")]
     DuplicateKey,
+    #[error("this wallet cannot import private keys")]
+    ImportUnsupported,
     #[error("Invalid Password provided")]
     InvalidPassword,
     Signer(#[from] bdk_wallet::signer::SignerError),

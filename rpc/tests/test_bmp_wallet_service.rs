@@ -24,7 +24,7 @@ use rpc::pb::bmp_wallet::wallet_client::WalletClient;
 use rpc::pb::bmp_wallet::{
     ChangePasswordRequest, GetBalanceRequest, GetSeedWordsRequest, GetUnusedAddressRequest,
     GetWalletAddressesRequest, IsWalletReadyRequest, OpenOrCreateWalletRequest, PubAddressInfo,
-    SendToAddressRequest,
+    RestoreWalletRequest, SendToAddressRequest,
 };
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -325,6 +325,65 @@ async fn wallet_lifecycle_over_grpc() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn restore_wallet_over_grpc() -> anyhow::Result<()> {
+    let original_dir = tempfile::tempdir()?;
+    let mut original = WalletServiceFixture::start(original_dir.path()).await?;
+    original.open(PASSWORD).await?;
+    let words = original.seed_words(PASSWORD).await?;
+    let first_address = original
+        .client
+        .get_unused_address(GetUnusedAddressRequest {})
+        .await?
+        .into_inner()
+        .address;
+
+    let dir = tempfile::tempdir()?;
+    let mut fixture = WalletServiceFixture::start(dir.path()).await?;
+    let restore = |words: Vec<String>| RestoreWalletRequest {
+        seed_words: words,
+        password: NEW_PASSWORD.to_owned(),
+    };
+    let bad = fixture
+        .client
+        .restore_wallet(restore(words[1..].to_vec()))
+        .await
+        .expect_err("a word short");
+    assert_eq!(bad.code(), Code::InvalidArgument);
+    assert_eq!(fixture.status().await?, (false, Some(false), Some(false)));
+
+    let restored = fixture
+        .client
+        .restore_wallet(restore(words.clone()))
+        .await?
+        .into_inner();
+    assert!(restored.success);
+    assert!(
+        !restored.imported_keys_restored,
+        "the client must be told that imported keys are missing"
+    );
+    assert_eq!(fixture.status().await?, (true, Some(true), Some(true)));
+    assert_eq!(fixture.seed_words(NEW_PASSWORD).await?, words);
+    let restored_address = fixture
+        .client
+        .get_unused_address(GetUnusedAddressRequest {})
+        .await?
+        .into_inner()
+        .address;
+    assert_eq!(restored_address, first_address);
+
+    let again = fixture
+        .client
+        .restore_wallet(restore(words))
+        .await
+        .expect_err("a restore over the open wallet");
+    assert_eq!(again.code(), Code::AlreadyExists);
+
+    original.stop();
+    fixture.stop();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn addresses_travel_as_address_infos_over_grpc() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut fixture = WalletServiceFixture::start(dir.path()).await?;
@@ -395,10 +454,6 @@ impl CountingChainSource {
 }
 
 impl ChainDataSource for CountingChainSource {
-    const RECOVERY_HEIGHT: usize = 0;
-    const BATCH_SIZE: usize = 1;
-    const STOP_GAP: usize = 1;
-
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "the ChainDataSource trait requires an async method"
@@ -463,10 +518,6 @@ async fn background_sync_needs_only_the_chain_data_source() -> anyhow::Result<()
 struct FlakyChainSource(Arc<AtomicUsize>);
 
 impl ChainDataSource for FlakyChainSource {
-    const RECOVERY_HEIGHT: usize = 0;
-    const BATCH_SIZE: usize = 1;
-    const STOP_GAP: usize = 1;
-
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "the ChainDataSource trait requires an async method"
@@ -542,10 +593,6 @@ impl FailingChainSource {
 }
 
 impl ChainDataSource for FailingChainSource {
-    const RECOVERY_HEIGHT: usize = 0;
-    const BATCH_SIZE: usize = 1;
-    const STOP_GAP: usize = 1;
-
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "the ChainDataSource trait requires an async method"

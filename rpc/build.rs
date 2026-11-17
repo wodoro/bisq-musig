@@ -131,6 +131,9 @@ fn configure_bmp_wallet_serde(builder: tonic_prost_build::Builder) -> tonic_pros
             ".wallet.GetBalanceResponse",
             ".wallet.OpenOrCreateWalletResponse",
             ".wallet.ChangePasswordResponse",
+            ".wallet.RestoreWalletResponse",
+            ".wallet.SubscribeWalletEventsRequest",
+            ".wallet.WalletEvent",
             ".wallet.PubAddressInfo",
             ".wallet.TransactionInput",
             ".wallet.TransactionOutput",
@@ -160,6 +163,10 @@ fn configure_bmp_wallet_serde(builder: tonic_prost_build::Builder) -> tonic_pros
         .serde_serialized_type(
             ".wallet.ChangePasswordRequest",
             &[redacted_string("oldPassword"), redacted_string("newPassword")],
+        )
+        .serde_serialized_type(
+            ".wallet.RestoreWalletRequest",
+            &[redacted_string_vec("seedWords"), redacted_string("password")],
         )
 }
 

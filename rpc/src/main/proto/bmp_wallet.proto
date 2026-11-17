@@ -32,8 +32,9 @@ syntax = "proto3";
 // longer needs the password on its command line. `GetNewAddress` is gone (`GetUnusedAddress` is
 // the one way to obtain a receive address), and `GetSeedWords` takes the wallet password.
 // Addresses are carried as `PubAddressInfo` messages rather than as bare strings.
-// `RebroadcastTransaction` and `AbandonTransaction` are additions with no bisq2 counterpart yet;
-// they are new methods and messages only, so bisq2's existing client is unaffected.
+// `RebroadcastTransaction`, `AbandonTransaction`, `RestoreWallet` and `SubscribeWalletEvents` are
+// additions with no bisq2 counterpart yet; they are new methods and messages only, so bisq2's
+// existing client is unaffected.
 //
 // NOTE: this is a *different* service from `walletrpc.Wallet` in `wallet.proto`. That one is the
 // low-level wallet the trade protocol drives; this one is the user-facing wallet backed by
@@ -72,6 +73,33 @@ service Wallet {
     // rules (INVALID_ARGUMENT otherwise). The wallet is always password-protected: a password can
     // only be replaced, never removed.
     rpc ChangePassword (ChangePasswordRequest) returns (ChangePasswordResponse);
+    // Creates the wallet of the given BIP39 seed words in the server's wallet directory and
+    // opens it, in place of `OpenOrCreateWallet`. Restoring never overwrites a wallet: if one is
+    // open or exists in the directory, it fails with ALREADY_EXISTS. Seed words that are not a
+    // valid mnemonic of the English word list fail with INVALID_ARGUMENT, whose message names the
+    // problem but never a word; a password breaking the rules fails with INVALID_ARGUMENT too.
+    // The ADR-0009 reasons (WALLET_ALREADY_EXISTS, INVALID_REQUEST, WEAK_PASSWORD) are planned:
+    // the daemon sends only the gRPC code until the status detail lands (WP-07). These are checked before anything is written; a restore that fails later,
+    // while writing the wallet, removes what it wrote, so it can be retried.
+    // The restored wallet holds the keys of the seed words only: keys imported for trade payouts
+    // are not part of them and come back from the trade store (see `importedKeysRestored`).
+    // Nor does it know the addresses and keys that trades still open hold, so a new trade may
+    // get one of them: restoring while trades are open is unsupported for now. Its first sync
+    // scans the chain from genesis, so `IsWalletReady` reports `ready` only once that is done;
+    // until then every other wallet call waits for that scan, which is long on mainnet.
+    // Another BIP39 wallet restoring the same words may miss funds: trades leave gaps of unused
+    // addresses beyond the usual gap limit of 20 or 50.
+    rpc RestoreWallet (RestoreWalletRequest) returns (RestoreWalletResponse);
+    // Streams the wallet's changes: first its current state, with every flag set, then one
+    // event per change of its balances, transactions, unspent outputs or tip, as the server sees
+    // them after opening, each sync, each payment, trade transaction or abandonment (a change
+    // made by a trade without a transaction, such as locking a coin, shows with the next sync).
+    // Events are coalesced: a slow client gets the latest state, and `sequence` shows the gap.
+    // Fails with FAILED_PRECONDITION (reason WALLET_NOT_OPEN, planned as above) before the
+    // wallet is open, so a client subscribing at startup retries once `OpenOrCreateWallet` or
+    // `RestoreWallet` succeeded; the stream ends when the server stops. Compact block filters do not show unconfirmed incoming
+    // payments, so those appear when they confirm.
+    rpc SubscribeWalletEvents (SubscribeWalletEventsRequest) returns (stream WalletEvent);
 }
 
 
@@ -217,6 +245,41 @@ message ChangePasswordRequest {
 
 message ChangePasswordResponse {
     bool success = 1;
+}
+
+message RestoreWalletRequest {
+    // The seed words in order, as `GetSeedWords` returns them.
+    repeated string seedWords = 1;
+    // The password of the restored wallet; subject to the same rules as
+    // `OpenOrCreateWalletRequest.password`.
+    string password = 2;
+}
+
+message RestoreWalletResponse {
+    bool success = 1;
+    // Whether the keys imported for trade payouts came back too. Always false for now: they are
+    // not part of the seed words, and no backup carries them yet (ADR-0004 D8, D10). A client
+    // must then warn that the unswept payouts of closed trades are missing until the trade
+    // store imports their keys again.
+    bool importedKeysRestored = 2;
+}
+
+message SubscribeWalletEventsRequest {}
+
+message WalletEvent {
+    // Increases with every change of the wallet's state.
+    uint64 sequence = 1;
+    // What changed since the previous event of this stream. An event with no flag set means
+    // only the tip moved, which changes the confirmation counts of `ListTransactions`.
+    bool balanceChanged = 2;
+    // A transaction was added or removed, or its confirmation height changed.
+    bool transactionsChanged = 3;
+    // An unspent output was added or spent, or locked or unlocked.
+    bool utxosChanged = 4;
+    // The balances now, as `GetBalance` returns them.
+    GetBalanceResponse balance = 5;
+    // The height of the best block the wallet has synced to.
+    uint32 tipHeight = 6;
 }
 
 // A bitcoin address.

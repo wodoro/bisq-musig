@@ -42,7 +42,7 @@ mod tests {
     use secp::Scalar;
     use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
-    use crate::bmp_wallet::{BMPWallet, ImportedKey, STOP_GAP, WalletApi as _};
+    use crate::bmp_wallet::{BMPWallet, ImportedKey, RESTORE_LOOKAHEAD, STOP_GAP, WalletApi as _};
     use crate::error::WalletErrorKind;
     use crate::error::WalletErrorKind::InvalidUTXO;
     use crate::password::Password;
@@ -926,6 +926,80 @@ mod tests {
         Ok(())
     }
 
+    /// The protocol redacts the taproot fields of its half-deposit PSBT inputs before it sends
+    /// the PSBT to the peer (`protocol::psbt::Redact`), so a trade funded with an earlier trade's
+    /// imported payout must still be signable from the bare `witness_utxo`.
+    #[tokio::test]
+    async fn sign_selected_inputs_restores_redacted_taproot_fields_of_imported_inputs()
+    -> anyhow::Result<()> {
+        let (a, b) = (
+            derive_public_key(&new_private_key()),
+            derive_public_key(&new_private_key()),
+        );
+        signs_an_imported_input_with_redacted_fields(Some(sample_tap_tree(&a, &b))).await
+    }
+
+    /// The same for a key-path-only import, the shape of a cooperative payout key, whose tweak
+    /// has no merkle root.
+    #[tokio::test]
+    async fn sign_selected_inputs_restores_redacted_fields_of_a_key_path_only_import()
+    -> anyhow::Result<()> {
+        signs_an_imported_input_with_redacted_fields(None).await
+    }
+
+    async fn signs_an_imported_input_with_redacted_fields(
+        tap_tree: Option<TapTree<XOnlyPublicKey>>,
+    ) -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        wallet.import_private_key(new_private_key(), tap_tree)?;
+        let imported_spk = wallet.imported_keys()[0].script_pubkey();
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+
+        // 1.5 BTC needs the imported coin and an HD coin (1 BTC each).
+        let mut psbt = wallet.create_psbt(
+            vec![(payee().script_pubkey(), Amount::from_btc(1.5)?)],
+            FeeRate::from_sat_per_kwu(250),
+        )?;
+        assert_eq!(psbt.inputs.len(), 2);
+        // What `protocol::psbt::Redact` removes from an input.
+        for input in &mut psbt.inputs {
+            input.tap_key_origins.clear();
+            input.tap_scripts.clear();
+            input.tap_script_sigs.clear();
+            input.tap_internal_key = None;
+            input.tap_merkle_root = None;
+        }
+
+        wallet.sign_selected_inputs(&mut psbt, &|_| true)?;
+
+        let imported_index = psbt
+            .inputs
+            .iter()
+            .position(|i| i.witness_utxo.as_ref().unwrap().script_pubkey == imported_spk)
+            .expect("the imported coin should be spent");
+        assert!(
+            psbt.inputs.iter().all(|i| i.final_script_witness.is_some()),
+            "every input should be signed, the imported one at {imported_index} included"
+        );
+        let prevouts = psbt
+            .inputs
+            .iter()
+            .map(|i| i.witness_utxo.clone().unwrap())
+            .collect::<Vec<_>>();
+        let tx = psbt.extract_tx()?;
+        let secp = Secp256k1::new();
+        let sig = taproot::Signature::from_slice(&tx.input[imported_index].witness[0])?;
+        let sighash = SighashCache::new(&tx).taproot_key_spend_signature_hash(
+            imported_index,
+            &Prevouts::All(&prevouts),
+            sig.sighash_type,
+        )?;
+        let output_key = XOnlyPublicKey::from_slice(&imported_spk.as_bytes()[2..])?;
+        secp.verify_schnorr(&sig.signature, &Message::from(sighash), &output_key)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_selection_with_main_and_imported() -> anyhow::Result<()> {
         let client = MockedBDKElectrum {};
@@ -1672,6 +1746,512 @@ mod tests {
         Ok(())
     }
 
+    /// An unsigned transaction paying 1 BTC to `script_pubkey`, spending output `vout` of a
+    /// made-up transaction.
+    fn payment_to(script_pubkey: ScriptBuf, vout: u32) -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                previous_output: OutPoint::new(Txid::all_zeros(), vout),
+                ..Default::default()
+            }],
+            output: vec![bdk_wallet::bitcoin::TxOut {
+                value: Amount::ONE_BTC,
+                script_pubkey,
+            }],
+        }
+    }
+
+    /// The GUI hands out up to `STOP_GAP` unused addresses before it cycles, so a chain source
+    /// must watch that many unrevealed addresses past the last revealed one: a restored wallet
+    /// has revealed none, and its first payment may sit at any index below `STOP_GAP`.
+    #[test]
+    fn the_wallet_watches_stop_gap_unrevealed_addresses() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let last = u32::try_from(STOP_GAP)? - 1;
+        // The boundary: the first index past the lookahead is not watched.
+        let beyond = wallet.peek_address(KeychainKind::External, last + 1);
+        wallet.record_unconfirmed_tx(&payment_to(beyond.script_pubkey(), 2))?;
+        assert_eq!(wallet.full_balance().total(), Amount::ZERO);
+        let far = wallet.peek_address(KeychainKind::External, last);
+        wallet.record_unconfirmed_tx(&payment_to(far.script_pubkey(), 0))?;
+        assert_eq!(wallet.full_balance().total(), Amount::ONE_BTC);
+
+        // The lookahead is not persisted, so loading must set it again.
+        let mut wallet = reload(&mem_storage, wallet)?;
+        let far = wallet.peek_address(KeychainKind::Internal, last);
+        wallet.record_unconfirmed_tx(&payment_to(far.script_pubkey(), 1))?;
+        assert_eq!(wallet.full_balance().total(), Amount::ONE_BTC * 2);
+        Ok(())
+    }
+
+    /// A plain BDK wallet cannot hold imported keys. The protocol imports the payout key when a
+    /// trade closes, so this must be an error the trade can report, not a panic of the daemon.
+    #[test]
+    fn a_plain_wallet_refuses_key_imports_with_an_error() {
+        let (descriptor, change) =
+            bdk_wallet::test_utils::get_test_tr_single_sig_xprv_and_change_desc();
+        let (mut wallet, _) = bdk_wallet::test_utils::get_funded_wallet(descriptor, change);
+        let result = crate::protocol_wallet_api::ProtocolWalletApi::import_private_key(
+            &mut wallet,
+            new_private_key(),
+            None,
+        );
+        assert!(
+            matches!(result, Err(WalletErrorKind::ImportUnsupported)),
+            "{result:?}"
+        );
+    }
+
+    // --- restore from seed words (RW-27) ----------------------------------------------------
+
+    #[test]
+    fn restore_recreates_the_wallet_of_the_seed_words() -> anyhow::Result<()> {
+        let original_storage = MemDbHandle::new()?;
+        let original = BMPWallet::new(
+            original_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let words = original.get_seed_phrase(&test_password())?;
+
+        let restored_storage = MemDbHandle::new()?;
+        let other_password: Password = "Other-Passw0rd".parse()?;
+        let restored = BMPWallet::restore(
+            restored_storage.store.clone(),
+            &words,
+            &other_password,
+            Network::Regtest,
+        )?;
+
+        for kind in [KeychainKind::External, KeychainKind::Internal] {
+            for index in [0, 7, 70] {
+                assert_eq!(
+                    restored.peek_address(kind, index),
+                    original.peek_address(kind, index)
+                );
+            }
+        }
+        assert_eq!(restored.get_seed_phrase(&other_password)?, words);
+        assert!(
+            restored.list_wallet_addresses().is_empty(),
+            "nothing revealed yet"
+        );
+
+        // The restored wallet is an ordinary wallet: it opens with its new password.
+        drop(restored);
+        let reopened = BMPWallet::load_wallet(
+            restored_storage.store.clone(),
+            Network::Regtest,
+            &other_password,
+        )?;
+        assert_eq!(
+            reopened.peek_address(KeychainKind::External, 0),
+            original.peek_address(KeychainKind::External, 0)
+        );
+        Ok(())
+    }
+
+    /// The restore lookahead is not persisted. A wallet whose first sync has not completed may
+    /// be a restore still recovering, so it gets that lookahead again when it is reopened; once
+    /// a sync has completed, it gets the normal one.
+    #[tokio::test]
+    async fn a_wallet_reopened_before_its_first_sync_keeps_the_restore_lookahead()
+    -> anyhow::Result<()> {
+        let original = BMPWallet::new(
+            MemDbHandle::new()?.store,
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let words = original.get_seed_phrase(&test_password())?;
+        let mem_storage = MemDbHandle::new()?;
+        let restored = BMPWallet::restore(
+            mem_storage.store.clone(),
+            &words,
+            &test_password(),
+            Network::Regtest,
+        )?;
+        assert_eq!(restored.spk_index().lookahead(), RESTORE_LOOKAHEAD);
+
+        let mut reopened = reload(&mem_storage, restored)?;
+        assert_eq!(reopened.spk_index().lookahead(), RESTORE_LOOKAHEAD);
+
+        reopened.sync_all(&MockedBDKElectrum {}).await?;
+        assert_ne!(reopened.latest_checkpoint().height(), 0);
+        let synced = reload(&mem_storage, reopened)?;
+        assert_eq!(synced.spk_index().lookahead(), u32::try_from(STOP_GAP)?);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_never_overwrites_an_existing_wallet() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = DBStorage::from(dir.path());
+        let existing = BMPWallet::new(storage.clone(), &test_password(), Network::Regtest)?;
+        let first_address = existing.peek_address(KeychainKind::External, 0);
+        drop(existing);
+
+        let other_words = Mnemonic::from_entropy(&[7u8; 32])?;
+        let err = BMPWallet::restore(
+            storage.clone(),
+            &other_words,
+            &test_password(),
+            Network::Regtest,
+        )
+        .err()
+        .expect("restore over an existing wallet must fail");
+        assert!(
+            matches!(err, WalletErrorKind::WalletAlreadyExists),
+            "{err:?}"
+        );
+
+        let kept = BMPWallet::load_wallet(storage, Network::Regtest, &test_password())?;
+        assert_eq!(kept.peek_address(KeychainKind::External, 0), first_address);
+        Ok(())
+    }
+
+    /// A restore that fails part way, here on writing the salt, leaves no wallet files, so
+    /// that it can be retried instead of failing for good with `WalletAlreadyExists`. A stale
+    /// staged salt goes too: with no database it belongs to no wallet.
+    #[test]
+    fn a_failed_restore_can_be_retried() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let storage = DBStorage::from(dir.path());
+        let words = Mnemonic::from_entropy(&[7u8; 32])?;
+        let salt_path = storage
+            .committed_salt_path(BMPWallet::DB_NAME)
+            .expect("a file storage");
+        std::fs::create_dir(&salt_path)?;
+        let staged_salt_path = storage
+            .staged_salt_path(BMPWallet::DB_NAME)
+            .expect("a file storage");
+        std::fs::write(&staged_salt_path, "stale")?;
+
+        let failed =
+            BMPWallet::restore(storage.clone(), &words, &test_password(), Network::Regtest);
+        assert!(failed.is_err(), "the salt cannot be written");
+        assert!(!storage.db_exists(BMPWallet::DB_NAME));
+        assert!(!staged_salt_path.exists());
+
+        std::fs::remove_dir(&salt_path)?;
+        let restored =
+            BMPWallet::restore(storage.clone(), &words, &test_password(), Network::Regtest)?;
+        drop(restored);
+        BMPWallet::load_wallet(storage, Network::Regtest, &test_password())?;
+        Ok(())
+    }
+
+    // --- address reservation for trades (ADR-0003 D4 (a)) -----------------------------------
+
+    fn external_index(wallet: &BMPWallet, address: &Address) -> u32 {
+        wallet
+            .derivation_of_spk(address.script_pubkey())
+            .filter(|(kind, _)| *kind == KeychainKind::External)
+            .expect("an external address of this wallet")
+            .1
+    }
+
+    fn internal_key_index(wallet: &BMPWallet, key: XOnlyPublicKey) -> u32 {
+        (0..=wallet.derivation_index(KeychainKind::External).unwrap())
+            .find(|&i| {
+                let spk = wallet
+                    .peek_address(KeychainKind::External, i)
+                    .script_pubkey();
+                // The output key of index `i` is its internal key tweaked without a script tree.
+                spk == ScriptBuf::new_p2tr(&Secp256k1::new(), key, None)
+            })
+            .expect("the internal key of an external index")
+    }
+
+    /// Many trades in sequence, each taking addresses and multisig keys, never share an index,
+    /// also after more than `STOP_GAP` unused addresses exist. Concurrent trades go through the
+    /// service's wallet lock (`rpc` test `concurrent_trades_and_the_gui_never_share_an_index`).
+    #[test]
+    fn protocol_addresses_are_never_handed_out_twice() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        let mut seen = BTreeSet::new();
+        for _ in 0..(STOP_GAP + 20) {
+            let address = wallet.new_address()?;
+            assert!(
+                seen.insert(external_index(&wallet, &address)),
+                "index reused"
+            );
+            let key = wallet.new_internal_key()?;
+            assert!(
+                seen.insert(internal_key_index(&wallet, key)),
+                "index reused"
+            );
+        }
+        Ok(())
+    }
+
+    /// The GUI cycles through unused addresses once `STOP_GAP` are unused, but never hands out
+    /// one a trade holds.
+    #[test]
+    fn gui_address_cycling_skips_reserved_addresses() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        let reserved = (0..3)
+            .map(|_| wallet.new_address().map(|a| external_index(&wallet, &a)))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        for _ in 0..(3 * STOP_GAP) {
+            let info = wallet.get_new_address()?;
+            assert!(
+                !reserved.contains(&info.index),
+                "handed out reserved {}",
+                info.index
+            );
+        }
+        Ok(())
+    }
+
+    /// When every unused address is held by a trade, the GUI gets a fresh one.
+    #[test]
+    fn gui_gets_a_fresh_address_when_trades_hold_all_unused_ones() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        for _ in 0..STOP_GAP {
+            wallet.new_address()?;
+        }
+        let gui = wallet.get_new_address()?;
+        assert_eq!(gui.index, u32::try_from(STOP_GAP)?);
+        Ok(())
+    }
+
+    #[test]
+    fn address_reservations_survive_reload() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let reserved = wallet.new_address()?;
+        let mut wallet = reload(&mem_storage, wallet)?;
+        assert_eq!(
+            wallet
+                .reserved_addresses()
+                .into_iter()
+                .map(|a| a.address)
+                .collect::<Vec<_>>(),
+            vec![reserved.clone()]
+        );
+        for _ in 0..(2 * STOP_GAP) {
+            assert_ne!(wallet.get_new_address()?.address, reserved);
+            assert_ne!(wallet.new_address()?, reserved);
+        }
+        Ok(())
+    }
+
+    /// A trade that ends without using its address releases it, and the next trade takes it
+    /// again, which keeps the gap of unused addresses bounded. A used one is not taken again,
+    /// and neither is the index of a multisig key, which has no release.
+    #[test]
+    fn a_released_unused_address_is_reused_by_the_next_trade() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let first = wallet.new_address()?;
+        let key = wallet.new_internal_key()?;
+        assert!(wallet.release_address(&first.script_pubkey())?);
+        assert!(
+            !wallet.release_address(&first.script_pubkey())?,
+            "released twice"
+        );
+        let mut wallet = reload(&mem_storage, wallet)?;
+        let again = [wallet.new_address()?, wallet.new_address()?];
+        assert!(again.contains(&first));
+        let key_index = internal_key_index(&wallet, key);
+        assert!(
+            again
+                .iter()
+                .all(|address| external_index(&wallet, address) != key_index),
+            "the multisig key's index was handed out again"
+        );
+        assert_eq!(wallet.reserved_addresses().len(), 3);
+        Ok(())
+    }
+
+    /// Trade reservations widen the gap of unused external indices that a restore must cross;
+    /// the wallet tracks it to warn before it nears what a restore finds.
+    #[tokio::test]
+    async fn trade_reservations_widen_the_unused_external_gap() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        assert_eq!(wallet.unused_external_gap(), 0);
+        wallet.new_address()?;
+        wallet.new_internal_key()?;
+        assert_eq!(wallet.unused_external_gap(), 2);
+
+        // MockedBDKElectrum pays to index 0, the first reservation.
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        assert_eq!(wallet.unused_external_gap(), 1);
+        wallet.new_address()?;
+        assert_eq!(wallet.unused_external_gap(), 2);
+        Ok(())
+    }
+
+    /// The key-path script of a multisig key is the address of its index, but releasing that
+    /// address must not free the index: a chain scan cannot see the key in an aggregated key,
+    /// so the next trade would reuse it. Also after a reload.
+    #[test]
+    fn releasing_the_address_of_a_multisig_key_frees_nothing() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let key = wallet.new_internal_key()?;
+        let key_path_script = ScriptBuf::new_p2tr(&Secp256k1::new(), key, None);
+        assert!(!wallet.release_address(&key_path_script)?);
+
+        let mut wallet = reload(&mem_storage, wallet)?;
+        assert!(!wallet.release_address(&key_path_script)?);
+        let next = wallet.new_address()?;
+        assert_ne!(
+            external_index(&wallet, &next),
+            internal_key_index(&wallet, key)
+        );
+        Ok(())
+    }
+
+    /// A reservation that cannot be saved hands out nothing: the trade gets an error, not an
+    /// address that the next trade or the GUI could get too.
+    #[test]
+    fn a_failed_reservation_write_hands_out_nothing() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let db = mem_storage.store.open(BMPWallet::DB_NAME)?;
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_reservation BEFORE INSERT ON {} \
+             BEGIN SELECT RAISE(ABORT, 'reservation write failed'); END",
+            BMPWallet::RESERVED_ADDRESSES_TABLE
+        ))?;
+
+        assert!(wallet.new_address().is_err());
+        assert!(wallet.new_internal_key().is_err());
+        assert_eq!(wallet.reserved_addresses().len(), 0);
+
+        db.execute_batch("DROP TRIGGER fail_reservation")?;
+        drop(db);
+        let address = wallet.new_address()?;
+        let wallet = reload(&mem_storage, wallet)?;
+        assert_eq!(
+            wallet
+                .reserved_addresses()
+                .into_iter()
+                .map(|a| a.address)
+                .collect::<Vec<_>>(),
+            vec![address]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_released_used_address_is_not_reused() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        let address = wallet.new_address()?;
+        receive_output_to_address(
+            &mut wallet,
+            address.clone(),
+            Amount::ONE_BTC,
+            ReceiveTo::Mempool(1),
+        );
+        assert!(wallet.release_address(&address.script_pubkey())?);
+        assert_ne!(wallet.new_address()?, address);
+        Ok(())
+    }
+
+    /// An unconfirmed output on an address a trade holds, such as the anchor of a trade
+    /// transaction just published, is not spent by another transaction: the trade may need it
+    /// to bump its parent. Once confirmed it is spendable, since nothing releases a reservation
+    /// yet (a recorded deviation from ADR-0003 D4 (a)).
+    #[tokio::test]
+    async fn an_unconfirmed_output_on_a_trade_address_is_not_spent() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        // 1 BTC, confirmed, on a GUI address.
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let held = wallet.new_address()?;
+        receive_output_to_address(
+            &mut wallet,
+            held.clone(),
+            Amount::from_int_btc(2),
+            ReceiveTo::Mempool(1),
+        );
+        let needs_the_held_coin = Amount::from_btc(1.5)?;
+        let result = wallet.send_to_address(&payee(), needs_the_held_coin, FEE_RATE);
+        assert!(
+            matches!(
+                result,
+                Err(WalletErrorKind::CreateTx(
+                    bdk_wallet::error::CreateTxError::CoinSelection(_)
+                ))
+            ),
+            "{result:?}"
+        );
+
+        let block_id = wallet.latest_checkpoint().block_id();
+        receive_output_to_address(
+            &mut wallet,
+            held,
+            Amount::from_int_btc(2),
+            ReceiveTo::Block(chain::ConfirmationBlockTime {
+                block_id,
+                confirmation_time: 1,
+            }),
+        );
+        wallet.send_to_address(&payee(), needs_the_held_coin, FEE_RATE)?;
+        Ok(())
+    }
+
+    /// Trade funding never spends an unconfirmed coin, such as the change of a payment or of
+    /// another trade's deposit: if that parent is replaced, the half-deposit, whose txid the
+    /// trade fixes, is invalid (ADR-0003 D4 (b)). A payment may still spend its own change.
+    #[tokio::test]
+    async fn trade_funding_leaves_unconfirmed_change_alone() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        // 1 BTC, confirmed, then spent by a payment whose change is unconfirmed.
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        wallet.send_to_address(&payee(), Amount::from_btc(0.3)?, FEE_RATE)?;
+        let change = wallet.list_utxos();
+        assert_eq!(change.len(), 1, "{change:?}");
+        assert_eq!(change[0].num_confirmations, 0);
+
+        let funding = wallet.create_psbt(
+            vec![(payee().script_pubkey(), Amount::from_btc(0.5)?)],
+            FEE_RATE,
+        );
+        assert!(
+            matches!(
+                funding,
+                Err(WalletErrorKind::CreateTx(
+                    bdk_wallet::error::CreateTxError::CoinSelection(_)
+                ))
+            ),
+            "{funding:?}"
+        );
+        wallet.send_to_address(&payee(), Amount::from_btc(0.5)?, FEE_RATE)?;
+        Ok(())
+    }
+
     // --- the GUI-facing query/mutation surface ---------------------------------------------
 
     #[tokio::test]
@@ -1718,6 +2298,327 @@ mod tests {
             "timestamp must be in seconds"
         );
 
+        Ok(())
+    }
+
+    /// The fee of a spend of imported coins pays for the weight of the signed transaction: the
+    /// estimate of an imported key-path input must not be lighter than its real witness.
+    #[tokio::test]
+    async fn spending_imported_coins_pays_the_requested_fee_rate() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet) = wallet_with_imported_key().await?;
+        let fee_rate = FeeRate::from_sat_per_vb(100).unwrap();
+        let mut psbt = wallet.drain_imported_balance(fee_rate)?;
+        wallet.sign(&mut psbt, SignOptions::default())?;
+        let fee = psbt.fee()?;
+        let tx = psbt.extract_tx()?;
+        assert_eq!(tx.input.len(), 1);
+        assert!(
+            fee >= fee_rate.fee_wu(tx.weight()).unwrap(),
+            "fee {fee} is below {fee_rate} for weight {}",
+            tx.weight()
+        );
+        Ok(())
+    }
+
+    const PAYOUT: Amount = Amount::from_sat(40_000_000);
+
+    /// A wallet whose HD graph already holds a payment of [`PAYOUT`] from HD coins to a key that
+    /// is not imported yet: the trade case, where the deposit is known and the payout key is
+    /// imported when the trade closes. The payment is confirmed at height 2001 if `confirmed`.
+    async fn wallet_that_paid_an_unimported_key(
+        confirmed: bool,
+    ) -> anyhow::Result<(MemDbHandle, BMPWallet, Scalar, Transaction)> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let pk = new_private_key();
+        let spk = ImportedKey::new(pk, None)?.script_pubkey();
+        let address = Address::from_script(&spk, Network::Regtest)?;
+        let tx = wallet.send_to_address(&address, PAYOUT, FEE_RATE)?;
+        if confirmed {
+            wallet
+                .sync_all(&MockedBDKElectrumWithConfirmedTx { tx: tx.clone() })
+                .await?;
+        }
+        Ok((mem_storage, wallet, pk, tx))
+    }
+
+    #[tokio::test]
+    async fn imported_key_sees_a_known_confirmed_funding_at_import() -> anyhow::Result<()> {
+        let (mut mem_storage, mut wallet, pk, _tx) =
+            wallet_that_paid_an_unimported_key(true).await?;
+        mem_storage.anchor_imported_key(&ImportedKey::new(pk, None)?)?;
+        wallet.import_private_key(pk, None)?;
+
+        let check = |wallet: &BMPWallet| {
+            assert_eq!(wallet.imported_balance().confirmed, PAYOUT);
+            assert_eq!(imported_amounts(wallet), vec![PAYOUT]);
+            // The sub-wallet starts at the funding block, so the next sync scans from there and
+            // still finds a spend of the payout, instead of rescanning from genesis.
+            assert_eq!(wallet.imported_tip_heights(), vec![2_001]);
+        };
+        check(&wallet);
+        check(&reload(&mem_storage, wallet)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn imported_key_sees_a_known_pending_funding_at_import() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet, pk, _tx) = wallet_that_paid_an_unimported_key(false).await?;
+        wallet.import_private_key(pk, None)?;
+
+        assert_eq!(wallet.imported_balance().total(), PAYOUT);
+        assert_eq!(imported_amounts(&wallet), vec![PAYOUT]);
+        // No confirmed funding bounds the history, so the next sync scans from genesis.
+        assert_eq!(wallet.imported_tip_heights(), vec![0]);
+        Ok(())
+    }
+
+    /// A payout still pending at import is shown, but no payment spends it: the payment, a
+    /// half-deposit for instance, would fail with it if the payout were replaced. A drain to
+    /// the wallet itself may (`drain_imported_balance_updates_the_spent_balance`).
+    #[tokio::test]
+    async fn a_pending_imported_coin_is_not_spent() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet, pk, funding) =
+            wallet_that_paid_an_unimported_key(false).await?;
+        wallet.import_private_key(pk, None)?;
+        assert_eq!(wallet.imported_balance().total(), PAYOUT);
+
+        let spk = ImportedKey::new(pk, None)?.script_pubkey();
+        let vout = funding
+            .output
+            .iter()
+            .position(|o| o.script_pubkey == spk)
+            .unwrap();
+        let payout = OutPoint::new(funding.compute_txid(), u32::try_from(vout)?);
+
+        let payment = wallet.send_to_address(&payee(), Amount::from_sat(10_000), FEE_RATE)?;
+        assert!(
+            payment
+                .input
+                .iter()
+                .all(|input| input.previous_output != payout),
+            "spent the pending payout: {payment:#?}"
+        );
+        Ok(())
+    }
+
+    /// An unsigned spend of the payout of `pk` in `funding` back to the HD wallet.
+    fn payout_spend_to_hd(
+        wallet: &mut BMPWallet,
+        pk: Scalar,
+        funding: &Transaction,
+    ) -> anyhow::Result<Transaction> {
+        let spk = ImportedKey::new(pk, None)?.script_pubkey();
+        let vout = funding
+            .output
+            .iter()
+            .position(|o| o.script_pubkey == spk)
+            .unwrap();
+        let back_to_hd = wallet.get_new_address()?;
+        Ok(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                previous_output: OutPoint::new(funding.compute_txid(), u32::try_from(vout)?),
+                ..Default::default()
+            }],
+            output: vec![bdk_wallet::bitcoin::TxOut {
+                value: PAYOUT - Amount::from_sat(1_000),
+                script_pubkey: back_to_hd.script_pubkey(),
+            }],
+        })
+    }
+
+    /// A known spend of the payout is seeded too, or the spent coin would look spendable.
+    #[tokio::test]
+    async fn imported_key_sees_a_known_spend_of_its_funding_at_import() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet, pk, funding) =
+            wallet_that_paid_an_unimported_key(true).await?;
+        let spend = payout_spend_to_hd(&mut wallet, pk, &funding)?;
+        wallet.record_unconfirmed_tx(&spend)?;
+
+        wallet.import_private_key(pk, None)?;
+
+        assert_eq!(wallet.imported_balance().total(), Amount::ZERO);
+        assert_eq!(imported_amounts(&wallet), Vec::<Amount>::new());
+        Ok(())
+    }
+
+    /// A known spend confirmed above the funding block does not move the sub-wallet's chain past
+    /// the funding, so the next sync scans from the funding on and still finds a later funding
+    /// or spend that the graphs missed.
+    #[tokio::test]
+    async fn imported_key_chain_starts_at_its_lowest_funding_block() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet, pk, funding) =
+            wallet_that_paid_an_unimported_key(true).await?;
+        let spend = payout_spend_to_hd(&mut wallet, pk, &funding)?;
+        let block_id = BlockId {
+            height: 2_005,
+            hash: BlockHash::all_zeros(),
+        };
+        let mut tx_update = chain::TxUpdate::default();
+        tx_update.anchors.insert((
+            chain::ConfirmationBlockTime {
+                block_id,
+                confirmation_time: 2_005,
+            },
+            spend.compute_txid(),
+        ));
+        tx_update.txs.push(std::sync::Arc::new(spend));
+        let chain = Some(wallet.latest_checkpoint().insert(block_id));
+        wallet.apply_update(bdk_wallet::Update {
+            tx_update,
+            chain,
+            ..Default::default()
+        })?;
+
+        wallet.import_private_key(pk, None)?;
+
+        assert_eq!(wallet.imported_tip_heights(), vec![2_001]);
+        assert_eq!(wallet.imported_balance().total(), Amount::ZERO);
+        Ok(())
+    }
+
+    /// Negative case: a key funded by a transaction the wallet has not seen keeps an empty
+    /// sub-wallet at genesis, so that the next sync scans the whole chain for it.
+    #[tokio::test]
+    async fn imported_key_with_unknown_funding_is_scanned_from_genesis() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet, _pk, _tx) = wallet_that_paid_an_unimported_key(true).await?;
+        wallet.import_private_key(new_private_key(), None)?;
+
+        assert_eq!(wallet.imported_balance().total(), Amount::ZERO);
+        assert_eq!(wallet.imported_tip_heights(), vec![0]);
+        Ok(())
+    }
+
+    /// The signed net amount of `tx`: positive when the wallet gained.
+    fn net_sats(tx: &crate::wallet_info::TxInfo) -> i64 {
+        let amount = i64::try_from(tx.amount.to_sat()).unwrap();
+        if tx.incoming { amount } else { -amount }
+    }
+
+    /// Every coin the wallet holds came from a listed transaction, and every coin it gave away
+    /// went out in one, so the listed net amounts add up to the total balance, and the UTXO
+    /// list adds up to it too. Checked for HD and imported funds alike.
+    fn assert_views_agree(wallet: &BMPWallet) {
+        let total = wallet.full_balance().total();
+        let utxo_sum: Amount = wallet.list_utxos().iter().map(|u| u.amount).sum();
+        assert_eq!(utxo_sum, total, "UTXO list and balance disagree");
+        let listed = wallet.list_transactions();
+        let net: i64 = listed.iter().map(net_sats).sum();
+        assert_eq!(
+            net,
+            i64::try_from(total.to_sat()).unwrap(),
+            "transaction list and balance disagree: {listed:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_transactions_includes_the_funding_of_an_imported_key() -> anyhow::Result<()> {
+        // MockedBDKElectrum confirms 1 BTC to the HD wallet and 1 BTC to the imported key.
+        let (_mem_storage, wallet) = wallet_with_imported_key().await?;
+        let incoming = wallet
+            .list_transactions()
+            .into_iter()
+            .filter(|t| t.incoming && t.amount == Amount::ONE_BTC)
+            .count();
+        assert_eq!(incoming, 2);
+        assert_views_agree(&wallet);
+        Ok(())
+    }
+
+    /// Moves the chain tip of each imported key's sub-wallet 5 blocks up, not the HD wallet's.
+    struct AdvanceImportedTips;
+
+    impl crate::chain_data_source::ChainDataSource for AdvanceImportedTips {
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "the ChainDataSource trait requires an async method"
+        )]
+        async fn sync(
+            &self,
+            persister: Vec<
+                &mut bdk_wallet::PersistedWallet<impl crate::persisted::BMPWalletPersister>,
+            >,
+        ) -> Result<(), crate::error::ChainDataSourceError> {
+            for wallet in persister.into_iter().skip(1) {
+                let height = wallet.latest_checkpoint().height() + 5;
+                bdk_wallet::test_utils::insert_checkpoint(
+                    wallet,
+                    BlockId {
+                        height,
+                        hash: BlockHash::all_zeros(),
+                    },
+                );
+            }
+            Ok(())
+        }
+    }
+
+    /// A transaction confirmed in an imported key's sub-wallet counts its confirmations up to
+    /// that sub-wallet's tip, as its UTXO does, not up to the HD wallet's.
+    #[tokio::test]
+    async fn list_transactions_counts_confirmations_in_the_graph_that_confirmed()
+    -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet) = wallet_with_imported_key().await?;
+        wallet.sync_all(&AdvanceImportedTips).await?;
+        let imported_utxo = wallet
+            .list_utxos()
+            .into_iter()
+            .find(|utxo| utxo.imported)
+            .expect("the imported coin");
+        assert_eq!(imported_utxo.num_confirmations, 6);
+        let funding = wallet
+            .list_transactions()
+            .into_iter()
+            .find(|tx| tx.tx_id == imported_utxo.tx_id)
+            .expect("the imported coin's funding");
+        assert_eq!(funding.num_confirmations, 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_transactions_includes_an_imported_only_spend() -> anyhow::Result<()> {
+        let (_mem_storage, wallet, txid) = imported_only_spend().await?;
+        let spend = wallet
+            .list_transactions()
+            .into_iter()
+            .find(|t| t.tx_id == txid)
+            .expect("a spend of imported coins without HD change must be listed");
+        assert!(!spend.incoming);
+        assert_eq!(
+            spend.amount,
+            Amount::ONE_BTC,
+            "the whole imported coin left"
+        );
+        assert_views_agree(&wallet);
+        Ok(())
+    }
+
+    /// Draining an imported coin to the HD wallet only moves funds between the wallet's own
+    /// keys, so the net effect is the fee, not an incoming payment.
+    #[tokio::test]
+    async fn list_transactions_nets_a_drain_of_imported_coins() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet) = wallet_with_imported_key().await?;
+        let mut psbt = wallet.drain_imported_balance(FEE_RATE)?;
+        wallet.sign(&mut psbt, SignOptions::default())?;
+        let fee = psbt.fee()?;
+        let tx = psbt.extract_tx()?;
+        wallet.record_unconfirmed_tx(&tx)?;
+
+        let drain = wallet
+            .list_transactions()
+            .into_iter()
+            .find(|t| t.tx_id == tx.compute_txid())
+            .expect("listed");
+        assert!(!drain.incoming);
+        assert_eq!(drain.amount, fee);
+        assert_views_agree(&wallet);
         Ok(())
     }
 

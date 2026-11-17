@@ -150,6 +150,29 @@ impl DBStorage {
         }
     }
 
+    /// Removes the database `db_name`, its journal, its salt and any staged salt, after creating
+    /// the wallet in it failed. Best effort: a file that cannot be removed is logged.
+    pub fn remove_unfinished(&self, db_name: &str) {
+        let Some(base) = self.base_path() else {
+            return;
+        };
+        let files = [
+            Some(base.join(db_name)),
+            Some(base.join(format!("{db_name}-journal"))),
+            self.committed_salt_path(db_name),
+            self.staged_salt_path(db_name),
+        ];
+        for file in files.into_iter().flatten() {
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(path = %file.display(), "Cannot remove an unfinished wallet file: {e}");
+                }
+            }
+        }
+    }
+
     /// Path to the staged salt file (`<db>.salt.new`) for file-backed storage.
     pub fn staged_salt_path(&self, db_name: &str) -> Option<PathBuf> {
         self.base_path()
@@ -309,6 +332,20 @@ pub trait BMPWalletPersister: WalletPersister {
     fn has_seed_phrase(db: &Self::DB, seeds_table_name: &str) -> Result<bool>;
 
     fn persist_staged_changes(db: &mut Self::DB, cs: &ChangeSet) -> Result<()>;
+
+    /// Creates the address reservation table unless it exists, so that wallets made before it
+    /// get it on load.
+    fn init_reserved_addresses(db: &mut Self::DB, table: &str) -> Result<()>;
+
+    /// Every reservation row as `(external index, released)`.
+    fn load_reserved_addresses(db: &mut Self::DB, table: &str) -> Result<Vec<(u32, bool)>>;
+
+    fn store_reserved_address(
+        db: &mut Self::DB,
+        table: &str,
+        index: u32,
+        released: bool,
+    ) -> Result<()>;
 }
 
 impl BMPWalletPersister for Connection {
@@ -430,5 +467,36 @@ impl BMPWalletPersister for Connection {
     fn has_seed_phrase(db: &Self::DB, seeds_table_name: &str) -> Result<bool> {
         let mut stmt = db.prepare(&format!("SELECT 1 FROM {seeds_table_name}"))?;
         Ok(stmt.exists([])?)
+    }
+
+    fn init_reserved_addresses(db: &mut Self::DB, table: &str) -> Result<()> {
+        db.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {table} ( \
+                idx INTEGER PRIMARY KEY NOT NULL, \
+                released INTEGER NOT NULL \
+            ) STRICT"
+        ))?;
+        Ok(())
+    }
+
+    fn load_reserved_addresses(db: &mut Self::DB, table: &str) -> Result<Vec<(u32, bool)>> {
+        let mut statement = db.prepare(&format!("SELECT idx, released FROM {table}"))?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, u32>("idx")?, row.get::<_, bool>("released")?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn store_reserved_address(
+        db: &mut Self::DB,
+        table: &str,
+        index: u32,
+        released: bool,
+    ) -> Result<()> {
+        db.execute(
+            &format!("INSERT OR REPLACE INTO {table} (idx, released) VALUES (:idx, :released)"),
+            named_params! { ":idx": index, ":released": released },
+        )?;
+        Ok(())
     }
 }

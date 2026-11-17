@@ -706,16 +706,16 @@ impl ChainScanner for Testchain {
     }
 }
 
+/// Full-scan parameters of [`Testchain`], the values the live Electrum-backed implementation
+/// used.
+const ELECTRUM_STOP_GAP: usize = 10;
+const ELECTRUM_BATCH_SIZE: usize = 16;
+
 /// `ChainDataSource` implementation for the Electrum-backed [`testenv::Testchain`] handle.
 ///
 /// `Testchain` lives in the `testenv` crate alongside `TestEnv`; this impl ties it into the
-/// wallet's sync routine. It mirrors the values previously used by the live Electrum-backed
-/// implementation.
+/// wallet's sync routine.
 impl ChainDataSource for Testchain {
-    const RECOVERY_HEIGHT: usize = 190_000;
-    const BATCH_SIZE: usize = 16;
-    const STOP_GAP: usize = 10;
-
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "the ChainDataSource trait requires an async method"
@@ -729,7 +729,7 @@ impl ChainDataSource for Testchain {
             self.populate_tx_cache(tx_nodes);
             let request = wallet.start_full_scan();
 
-            let updates = self.full_scan(request, Self::STOP_GAP, Self::BATCH_SIZE, false)?;
+            let updates = self.full_scan(request, ELECTRUM_STOP_GAP, ELECTRUM_BATCH_SIZE, false)?;
 
             wallet.apply_update(updates)?;
         }

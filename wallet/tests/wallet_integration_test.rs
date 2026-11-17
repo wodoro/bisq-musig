@@ -15,8 +15,8 @@ use secp::Scalar;
 use tempfile::{TempDir, tempdir};
 use testenv::TestEnv;
 use wallet::bmp_wallet::*;
-use wallet::password::Password;
 use wallet::error::WalletErrorKind;
+use wallet::password::Password;
 use wallet::persisted::DBStorage;
 use wallet::utils::derive_key_from_password;
 
@@ -270,6 +270,62 @@ async fn test_cbf_main_wallet() -> anyhow::Result<()> {
     )];
     wallet.sync_all(&CBFScanner::new(peers.to_vec())).await?;
     assert_eq!(wallet.balance(), Amount::from_sat(100_000));
+    Ok(())
+}
+
+/// A wallet restored from its seed words finds the funds of the original over compact block
+/// filters: on addresses past the normal lookahead, and on one past the restore lookahead, which
+/// the repeated scan reaches because a used address sits near the edge of the first one.
+#[tokio::test]
+async fn restored_wallet_sees_the_funds_of_the_original() -> anyhow::Result<()> {
+    restore_and_find_the_funds_of_the_original(false).await
+}
+
+/// The same when the restored wallet is reopened before its first sync, as after a restart
+/// during a long scan: the restore lookahead is not persisted, but still applies.
+#[tokio::test]
+async fn restored_wallet_reopened_before_its_first_sync_still_finds_all_funds() -> anyhow::Result<()>
+{
+    restore_and_find_the_funds_of_the_original(true).await
+}
+
+async fn restore_and_find_the_funds_of_the_original(reopen: bool) -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let original = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let words = original.get_seed_phrase(&test_password())?;
+
+    let used = [3, 75, RESTORE_LOOKAHEAD - 10, RESTORE_LOOKAHEAD + 30];
+    let amount = Amount::from_sat(100_000);
+    for index in used {
+        let address = original.peek_address(KeychainKind::External, index).address;
+        env.fund_address(&address, amount)?;
+    }
+    env.mine_blocks(2)?;
+    drop(original);
+
+    let path = env.new_temp_path();
+    let mut restored = BMPWallet::restore(path.into(), &words, &test_password(), Network::Regtest)?;
+    assert_eq!(restored.balance(), Amount::ZERO);
+    if reopen {
+        drop(restored);
+        restored = BMPWallet::load_wallet(path.into(), Network::Regtest, &test_password())?;
+    }
+    let peers = vec![TrustedPeer::from_socket_addr(
+        env.p2p_socket_addr().unwrap(),
+    )];
+    restored.sync_all(&CBFScanner::new(peers)).await?;
+
+    assert_eq!(restored.balance(), amount * 4);
+    assert_eq!(
+        restored.derivation_index(KeychainKind::External),
+        Some(RESTORE_LOOKAHEAD + 30),
+        "the restored wallet must reveal up to its highest used address"
+    );
     Ok(())
 }
 
