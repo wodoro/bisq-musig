@@ -236,6 +236,7 @@ public class BmpWalletLifecycleIntegrationTest {
                 null, 1, walletDir);
         channel = ManagedChannelBuilder.forAddress("127.0.0.1", MUSIGD_PORT)
                 .usePlaintext()
+                .intercept(musigd.authInterceptor())
                 .build();
         stub = WalletGrpc.newBlockingStub(channel);
     }

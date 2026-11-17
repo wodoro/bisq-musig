@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 // Leading `::` disambiguates the `wallet` *crate* from this crate's own `wallet` module.
@@ -31,7 +31,6 @@ use bdk_bitcoind_rpc::bitcoincore_rpc::{Client, RpcApi as _};
 use bdk_wallet::Balance;
 use bdk_wallet::bitcoin::address::{NetworkUnchecked, ParseError};
 use bdk_wallet::bitcoin::{Address, Amount, FeeRate, Network, OutPoint, Transaction, Txid};
-use bdk_wallet::error::CreateTxError;
 use bdk_wallet::keys::bip39::{Error as Bip39Error, Mnemonic};
 use chain::{ChainApi, ChainApiError};
 use futures_util::future;
@@ -45,6 +44,7 @@ use tonic::{Request, Response, Result, Status};
 use tracing::{debug, error, info, instrument, warn};
 use zeroize::Zeroizing;
 
+use crate::error::{self, DaemonError, Outcome, Reason, class, wallet_reason};
 use crate::observable::ObservableHashMap;
 pub use crate::pb::bmp_wallet::wallet_server::WalletServer as BmpWalletServer;
 use crate::pb::bmp_wallet::{
@@ -376,7 +376,15 @@ impl<S> BMPWalletServiceImpl<S> {
     }
 
     pub fn get_tx_confidence_stream(&self, txid: Txid) -> BoxStream<'static, Option<TxConfidence>> {
-        self.tx_confidence_map.lock().unwrap().observe(txid).boxed()
+        self.tx_confidence_map().observe(txid).boxed()
+    }
+
+    /// A panic while the map was locked leaves it usable: every sync rebuilds it from the wallet,
+    /// so the worst a half-done update leaves is a stale entry until the next sync (RD-26).
+    fn tx_confidence_map(&self) -> MutexGuard<'_, ObservableHashMap<Txid, TxConfidence>> {
+        self.tx_confidence_map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -403,7 +411,7 @@ impl<S> BMPWalletServiceImpl<S> {
     fn refresh(&self, wallet: &BMPWallet) {
         self.tx_confidence_map
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .sync(tx_confidence_entries(wallet));
         let state = WalletState::of(wallet);
         self.events.send_if_modified(|cell| {
@@ -1051,7 +1059,9 @@ impl wallet_server::Wallet for BmpWalletImpl {
         handle_request_async(request, |request| async move {
             let address = request
                 .address
-                .ok_or_else(|| Status::invalid_argument("address is required"))?;
+                .ok_or_else(|| {
+                    error::status(Reason::InvalidRequest, "address is required")
+                })?;
             let address = Address::<NetworkUnchecked>::try_from(address)
                 .map_err(|e| status_from(&e.into()))?;
 
@@ -1083,7 +1093,7 @@ impl wallet_server::Wallet for BmpWalletImpl {
             let txid = request
                 .tx_id
                 .parse::<Txid>()
-                .map_err(|e| Status::invalid_argument(format!("invalid txId: {e}")))?;
+                .map_err(|e| error::status(Reason::InvalidRequest, format!("invalid txId: {e}")))?;
             let broadcast = self
                 .wallet_service
                 .rebroadcast_transaction(txid)
@@ -1105,7 +1115,7 @@ impl wallet_server::Wallet for BmpWalletImpl {
             let txid = request
                 .tx_id
                 .parse::<Txid>()
-                .map_err(|e| Status::invalid_argument(format!("invalid txId: {e}")))?;
+                .map_err(|e| error::status(Reason::InvalidRequest, format!("invalid txId: {e}")))?;
             let passphrase = Zeroizing::new(request.passphrase);
             let abandoned = self
                 .wallet_service
@@ -1228,74 +1238,86 @@ impl From<WalletChange> for bmp_wallet::WalletEvent {
     }
 }
 
-/// Maps a wallet-layer error onto the gRPC status codes a client can distinguish: using the
-/// wallet before opening it is a state error the caller can fix (`FAILED_PRECONDITION`), a
-/// wrong password is the caller's mistake (`PERMISSION_DENIED`), a new password breaking the
-/// password rules is a bad argument whose message tells the user how to fix it
-/// (`INVALID_ARGUMENT`), too few spendable coins is a state the user can change
-/// (`FAILED_PRECONDITION`), and everything else is a server fault (`INTERNAL`).
+/// Maps a wallet-layer error onto its reason (ADR-0009 D3), which fixes the gRPC code: using the
+/// wallet before opening it is `WALLET_NOT_OPEN`, a wrong password `WRONG_PASSWORD`, a new
+/// password breaking the password rules `WEAK_PASSWORD` (its description tells the user how to
+/// fix it), seed words that are no BIP39 mnemonic `INVALID_REQUEST`, and an error of no known
+/// type the daemon's own `INTERNAL_ERROR`.
+///
+/// The description is the typed error's own text, never the `anyhow` context around it, which
+/// can name the wallet's directory (RW-22). An error that is the daemon's own is logged in full
+/// here and described by its reason only.
 pub(crate) fn status_from(error: &anyhow::Error) -> Status {
-    // The alternate form includes the causes, e.g. "failed to open the existing wallet at …:
-    // invalid wallet password", where `to_string()` would stop at the context.
-    let message = format!("{error:#}");
-    if error.downcast_ref::<WalletNotOpen>().is_some() {
-        Status::failed_precondition(message)
-    } else if is_invalid_password(error) {
-        Status::permission_denied(message)
-    } else if error.downcast_ref::<WeakPassword>().is_some()
-        || error.downcast_ref::<InvalidSeedWords>().is_some()
-    {
-        // The message is the password rules in plain English, meant for the user's eyes, or
-        // what is wrong with the seed words, which it never repeats.
-        Status::invalid_argument(message)
-    } else if error.downcast_ref::<ParseError>().is_some() {
-        // A malformed address, or one for another network: the client's fault, not ours.
-        Status::invalid_argument(format!("invalid address: {message}"))
-    } else if matches!(
-        error.downcast_ref::<WalletErrorKind>(),
-        Some(WalletErrorKind::WalletAlreadyExists)
-    ) {
-        Status::already_exists(message)
-    } else if let Some(failed) = error.downcast_ref::<BroadcastFailed>() {
-        warn!(txid = %failed.txid, "{message}");
-        with_failed_txid(Status::internal(message), failed.txid)
-    } else if let Some(failed) = error.downcast_ref::<RecordFailed>() {
-        error!(txid = %failed.txid, "{message}");
-        with_failed_txid(Status::internal(message), failed.txid)
-    } else if let Some(rejected) = error.downcast_ref::<BroadcastRejected>() {
-        warn!(txid = %rejected.txid, "{message}");
-        let status = if rejected.is_node_warming_up() {
-            Status::unavailable(message)
-        } else {
-            Status::failed_precondition(message)
-        };
-        with_failed_txid(status, rejected.txid)
-    } else if matches!(
-        error.downcast_ref::<WalletErrorKind>(),
-        Some(WalletErrorKind::CreateTx(CreateTxError::CoinSelection(_)))
-    ) {
-        // Too few spendable coins (RW-17): the user can fund the wallet or ask for less.
-        Status::failed_precondition(message)
-    } else if matches!(
-        error.downcast_ref::<WalletErrorKind>(),
-        Some(WalletErrorKind::TransactionNotFound(_))
-    ) {
-        Status::not_found(message)
-    } else if matches!(
-        error.downcast_ref::<WalletErrorKind>(),
-        Some(WalletErrorKind::TransactionConfirmed(_))
-    ) || matches!(
-        error.downcast_ref::<WalletErrorKind>(),
-        Some(WalletErrorKind::TransactionNotPending(_))
-    ) || matches!(
-        error.downcast_ref::<RebroadcastError>(),
-        Some(RebroadcastError::AlreadyInUtxoSet(_))
-    ) {
-        Status::failed_precondition(message)
-    } else {
-        error!("Wallet operation failed: {message}");
-        Status::internal(message)
+    let (failure, txid) = wallet_failure(error);
+    let status = Status::from(failure);
+    match txid {
+        Some(txid) => with_failed_txid(status, txid),
+        None => status,
     }
+}
+
+fn wallet_failure(error: &anyhow::Error) -> (DaemonError, Option<Txid>) {
+    let failure = if let Some(e) = error.downcast_ref::<WalletNotOpen>() {
+        DaemonError::new(Reason::WalletNotOpen, e.to_string())
+    } else if is_invalid_password(error) {
+        DaemonError::new(Reason::WrongPassword, InvalidPassword.to_string())
+    } else if let Some(e) = error.downcast_ref::<WeakPassword>() {
+        // The rules in plain English, meant for the user's eyes.
+        DaemonError::new(Reason::WeakPassword, e.to_string())
+    } else if let Some(e) = error.downcast_ref::<InvalidSeedWords>() {
+        // What is wrong with the words (a position, the count, the checksum), never a word.
+        DaemonError::new(Reason::InvalidRequest, format!("{e}: {}", e.0)).with_field("seedWords")
+    } else if let Some(e) = error.downcast_ref::<ParseError>() {
+        // A malformed address, or one for another network: the client's fault, not ours.
+        DaemonError::new(Reason::InvalidRequest, format!("invalid address: {e}"))
+            .with_field("address")
+    } else if let Some(failed) = error.downcast_ref::<BroadcastFailed>() {
+        warn!(txid = %failed.txid, "{failed}");
+        let failure = DaemonError::new(Reason::BroadcastFailed, failed.description());
+        return (failure.with_txid(&failed.txid), Some(failed.txid));
+    } else if let Some(failed) = error.downcast_ref::<RecordFailed>() {
+        error!(txid = %failed.txid, "{failed}");
+        let failure = DaemonError::new(Reason::RecordFailed, failed.description());
+        return (failure.with_txid(&failed.txid), Some(failed.txid));
+    } else if let Some(rejected) = error.downcast_ref::<BroadcastRejected>() {
+        warn!(txid = %rejected.txid, "{rejected}");
+        let reason = if rejected.is_node_warming_up() {
+            Reason::ChainBackendUnavailable
+        } else {
+            Reason::BroadcastRejected
+        };
+        let failure = DaemonError::new(reason, rejected.description());
+        return (failure.with_txid(&rejected.txid), Some(rejected.txid));
+    } else if let Some(e) = error.downcast_ref::<RebroadcastError>() {
+        match e {
+            RebroadcastError::AlreadyInUtxoSet(_) => {
+                DaemonError::new(Reason::TxAlreadyConfirmed, e.to_string())
+            }
+            // The node may have taken any of them.
+            RebroadcastError::Failed {
+                failed, broadcast, ..
+            } => {
+                warn!(txid = %failed, "{e}");
+                let failure = DaemonError::new(
+                    Reason::BroadcastFailed,
+                    format!("broadcasting {failed} failed after broadcasting {broadcast:?}"),
+                );
+                return (failure.with_txid(failed), Some(*failed));
+            }
+        }
+    } else if let Some(e) = error.downcast_ref::<WalletErrorKind>() {
+        let reason = wallet_reason(e);
+        if class(reason).1 == Outcome::MaybeApplied {
+            error!("Wallet operation failed: {error:#}");
+            DaemonError::new(reason, "the wallet operation failed")
+        } else {
+            DaemonError::new(reason, e.to_string())
+        }
+    } else {
+        error!("Wallet operation failed: {error:#}");
+        DaemonError::new(Reason::InternalError, "the wallet operation failed")
+    };
+    (failure, None)
 }
 
 fn with_failed_txid(mut status: Status, txid: Txid) -> Status {
@@ -1325,14 +1347,22 @@ fn is_invalid_password(error: &anyhow::Error) -> bool {
 /// may have accepted it. The transaction stays tracked and its inputs stay unavailable until it
 /// is rebroadcast and confirms, or the user abandons it.
 #[derive(Debug, Error)]
-#[error(
-    "transaction {txid} was recorded by the wallet but broadcasting it failed (it may still \
-         have reached the network; use RebroadcastTransaction or AbandonTransaction): {source}"
-)]
+#[error("{}: {source}", self.description())]
 pub struct BroadcastFailed {
     pub txid: Txid,
     #[source]
     pub source: ChainApiError,
+}
+
+impl BroadcastFailed {
+    /// Without the backend's error, whose text can name the node's URL or a local path (RW-22).
+    pub fn description(&self) -> String {
+        format!(
+            "transaction {} was recorded by the wallet but broadcasting it failed (it may still \
+             have reached the network; use RebroadcastTransaction or AbandonTransaction)",
+            self.txid
+        )
+    }
 }
 
 /// The node did not take the transaction, so it was not recorded by the wallet and its inputs
@@ -1347,6 +1377,19 @@ pub struct BroadcastRejected {
 }
 
 impl BroadcastRejected {
+    /// With the node's own reject reason, which tells the user what to fix, but nothing of a
+    /// transport error, whose text can name the node's URL (RW-22).
+    pub fn description(&self) -> String {
+        let refused = format!(
+            "transaction {} was refused by the node and not recorded",
+            self.txid
+        );
+        match rpc_error_message(&self.source) {
+            Some(why) => format!("{refused}: {why}"),
+            None => refused,
+        }
+    }
+
     /// Whether the node refused only because it is still starting up, so the same transaction
     /// is worth retrying shortly.
     pub fn is_node_warming_up(&self) -> bool {
@@ -1357,14 +1400,22 @@ impl BroadcastRejected {
 /// The node took a trade transaction, or may have, but the wallet failed to record it. It may
 /// be on the network. Publishing the same transaction again is safe and records it.
 #[derive(Debug, Error)]
-#[error(
-    "transaction {txid} was sent to the node, but the wallet failed to record it (it may be on \
-         the network; publishing it again is safe): {source}"
-)]
+#[error("{}: {source}", self.description())]
 pub struct RecordFailed {
     pub txid: Txid,
     #[source]
     pub source: WalletErrorKind,
+}
+
+impl RecordFailed {
+    /// Without the wallet's error, whose text can name the wallet's directory (RW-22).
+    pub fn description(&self) -> String {
+        format!(
+            "transaction {} was sent to the node, but the wallet failed to record it (it may be \
+             on the network; publishing it again is safe)",
+            self.txid
+        )
+    }
 }
 
 #[non_exhaustive]
@@ -1392,6 +1443,17 @@ const RPC_IN_WARMUP: i32 = -28;
 
 /// The JSON-RPC error code the node answered with, if it answered with one.
 fn rpc_error_code(error: &ChainApiError) -> Option<i32> {
+    rpc_error(error).map(|rpc| rpc.code)
+}
+
+/// The message of the node's RPC error answer, if the node answered with one.
+fn rpc_error_message(error: &ChainApiError) -> Option<&str> {
+    rpc_error(error).map(|rpc| rpc.message.as_str())
+}
+
+fn rpc_error(
+    error: &ChainApiError,
+) -> Option<&bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::RpcError> {
     use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
     use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
 
@@ -1399,7 +1461,7 @@ fn rpc_error_code(error: &ChainApiError) -> Option<i32> {
         return None;
     };
     match inner.downcast_ref::<CoreError>() {
-        Some(CoreError::JsonRpc(JsonRpcError::Rpc(rpc))) => Some(rpc.code),
+        Some(CoreError::JsonRpc(JsonRpcError::Rpc(rpc))) => Some(rpc),
         _ => None,
     }
 }
@@ -1554,6 +1616,7 @@ mod tests {
     use bdk_wallet::PersistedWallet;
     use bdk_wallet::bitcoin::Network;
     use bdk_wallet::bitcoin::hashes::Hash as _;
+    use bdk_wallet::error::CreateTxError;
     use bdk_wallet::rusqlite::Connection;
     use futures_util::FutureExt as _;
     use tempfile::tempdir;
@@ -1832,8 +1895,8 @@ mod tests {
 
         Connection::init(
             &mut db,
-            Some(BMPWallet::IMPORTED_KEYS_TABLE_NAME),
-            Some(BMPWallet::SEEDS_TABLE_NAME),
+            BMPWallet::IMPORTED_KEYS_TABLE_NAME,
+            BMPWallet::SEEDS_TABLE_NAME,
         )
         .unwrap();
         let seed_phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -2193,6 +2256,28 @@ mod tests {
         assert_eq!(service.utxos().await.unwrap().len(), 0);
     }
 
+    /// RD-26: a panic while the confidence map was locked must not make every later sync and
+    /// confirmation stream panic, which would end the sync task and with it the daemon.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_confidence_map_still_serves_after_a_panic_while_it_was_locked() {
+        let (_dir, service) = service();
+        let service = service.with_chain_data_source(NoopChainDataSource);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = service.tx_confidence_map.lock().unwrap();
+            panic!("a panic while the map is locked");
+        }));
+        assert!(panicked.is_err() && service.tx_confidence_map.is_poisoned());
+
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert!(service.sync_once(&NoopChainDataSource).await.unwrap());
+        let mut stream = service.get_tx_confidence_stream(unknown_txid());
+        assert_eq!(
+            stream.next().await,
+            Some(None),
+            "an unknown tx is observed as absent"
+        );
+    }
+
     // --- protobuf mapping ---------------------------------------------------------------------
     //
     // These are the seams where a units or signedness mistake would reach bisq2 silently, so
@@ -2421,6 +2506,151 @@ mod tests {
         assert!(status.message().contains(&txid.to_string()));
     }
 
+    /// RW-22, INV-0009-09: every branch of `status_from` gets its reason, and no description
+    /// carries the `anyhow` context around the error, a local path, or the text of a backend
+    /// error, which can name the node's URL with its credentials.
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one row per branch")]
+    fn wallet_failures_map_to_their_reason_and_scrub_context() {
+        use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
+        use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
+        use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::simple_http::Error as HttpError;
+        use bdk_wallet::bitcoin::address::NetworkUnchecked;
+
+        use crate::error::{self, Outcome as O};
+
+        const SECRET: &str = "/home/user/.bisq2/wallet.sqlite http://alice:s3cret@127.0.0.1:18443";
+        let txid = unknown_txid();
+        let backend = || ChainApiError::backend(std::io::Error::other(SECRET));
+        let auth_refused = || {
+            ChainApiError::backend(CoreError::JsonRpc(JsonRpcError::Transport(Box::new(
+                HttpError::HttpErrorCode(401),
+            ))))
+        };
+        let persistence = || WalletErrorKind::Persistence(std::io::Error::other(SECRET).into());
+        let address_error = "no address"
+            .parse::<Address<NetworkUnchecked>>()
+            .unwrap_err();
+        let cases: Vec<(anyhow::Error, Reason, O, Option<Txid>)> = vec![
+            (
+                WalletNotOpen.into(),
+                Reason::WalletNotOpen,
+                O::NotAppliedRetryable,
+                None,
+            ),
+            (
+                InvalidPassword.into(),
+                Reason::WrongPassword,
+                O::NotAppliedPermanent,
+                None,
+            ),
+            (
+                WeakPassword.into(),
+                Reason::WeakPassword,
+                O::NotAppliedPermanent,
+                None,
+            ),
+            (
+                address_error.into(),
+                Reason::InvalidRequest,
+                O::NotAppliedPermanent,
+                None,
+            ),
+            (
+                BroadcastFailed {
+                    txid,
+                    source: backend(),
+                }
+                .into(),
+                Reason::BroadcastFailed,
+                O::MaybeApplied,
+                Some(txid),
+            ),
+            (
+                RecordFailed {
+                    txid,
+                    source: persistence(),
+                }
+                .into(),
+                Reason::RecordFailed,
+                O::MaybeApplied,
+                Some(txid),
+            ),
+            (
+                BroadcastRejected {
+                    txid,
+                    source: auth_refused(),
+                }
+                .into(),
+                Reason::BroadcastRejected,
+                O::NotAppliedPermanent,
+                Some(txid),
+            ),
+            (
+                RebroadcastError::Failed {
+                    failed: txid,
+                    broadcast: vec![],
+                    source: backend(),
+                }
+                .into(),
+                Reason::BroadcastFailed,
+                O::MaybeApplied,
+                Some(txid),
+            ),
+            (
+                RebroadcastError::AlreadyInUtxoSet(txid).into(),
+                Reason::TxAlreadyConfirmed,
+                O::NotAppliedPermanent,
+                None,
+            ),
+            (
+                persistence().into(),
+                Reason::StoreFailure,
+                O::MaybeApplied,
+                None,
+            ),
+            (
+                WalletErrorKind::InvalidUTXO.into(),
+                Reason::InputsSpent,
+                O::NotAppliedPermanent,
+                None,
+            ),
+            (
+                anyhow::anyhow!("{SECRET}"),
+                Reason::InternalError,
+                O::MaybeApplied,
+                None,
+            ),
+        ];
+        for (error, reason, outcome, failed_txid) in cases {
+            let error = error.context(format!("while opening {SECRET}"));
+            let status = status_from(&error);
+            let detail = error::detail(&status).expect("a detail");
+            assert_eq!(
+                (detail.reason(), detail.outcome()),
+                (reason, outcome),
+                "{error:#}"
+            );
+            for text in [
+                status.message().to_owned(),
+                format!("{:?}", status.details()),
+            ] {
+                assert!(
+                    !text.contains("/home") && !text.contains("s3cret"),
+                    "{text}"
+                );
+            }
+            assert_eq!(detail.txid, failed_txid.map(|t| t.to_string()), "{error:#}");
+        }
+
+        // The node's own reject reason stays: it tells the user what to fix.
+        let rejected = anyhow::Error::new(BroadcastRejected {
+            txid,
+            source: rpc_error(-26),
+        });
+        assert!(status_from(&rejected).message().ends_with(": test"));
+    }
+
     #[test]
     fn transaction_state_errors_map_to_grpc_codes() {
         let txid = unknown_txid();
@@ -2451,9 +2681,11 @@ mod tests {
             available: Amount::from_sat(1),
         };
         let error = WalletErrorKind::CreateTx(CreateTxError::CoinSelection(short));
+        let status = status_from(&error.into());
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         assert_eq!(
-            status_from(&error.into()).code(),
-            tonic::Code::FailedPrecondition
+            error::detail(&status).map(|d| d.reason()),
+            Some(Reason::InsufficientFunds)
         );
     }
 

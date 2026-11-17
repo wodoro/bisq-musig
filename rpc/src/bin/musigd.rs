@@ -1,23 +1,29 @@
-use std::error::Error;
-use std::path::PathBuf;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, fs};
 
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Auth, Client as BitcoinCoreClient};
 use bdk_wallet::bitcoin::Network;
+use bmp_tracing::LogConfig;
 use bmp_tracing::tracing::{error, info, warn};
 use chain::CBFScanner;
 use chain::observe::ChainSource as _;
 use clap::Parser;
-use rpc::bmp_wallet_service::{
-    BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, BmpWalletServer,
-};
+use futures_util::never::Never;
+use rpc::auth::{self, AuthToken, BindPolicy, Cookie, InstanceId};
+use rpc::bmp_wallet_service::{BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl};
 use rpc::chain_backend::CoreRpcChain;
 use rpc::chain_engine::{ChainEngine, MemoryOutbox};
-use rpc::server::{MusigImpl, MusigServer, WalletImpl, WalletServer, trades_allowed_on};
+use rpc::daemon::{self, DaemonImpl, DaemonWallet, Services};
+use rpc::lifecycle::{self, DataDir, DataDirError, OwnerWatch, exit_code};
+use rpc::server::{MusigImpl, WalletImpl, trades_allowed_on};
 use rpc::wallet::WalletServiceImpl;
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-use tonic::transport::Server;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(version, about, long_about = None)]
@@ -26,21 +32,36 @@ use tonic::transport::Server;
     reason = "doc comments are used verbatim by Clap and not intended to be markdown"
 )]
 struct Cli {
-    /// The port of the MuSig daemon
+    /// The port of the MuSig daemon on 127.0.0.1. With 0 the system picks a free port; the cookie
+    /// names the port bound.
     #[arg(short, long, default_value_t = 50051)]
     port: u16,
 
-    /// Bitcoin Core RPC URL.
+    /// Directory of the daemon's lock and cookie files, created owner-only. One daemon per
+    /// directory: a second one exits with code 75. After binding the port, musigd writes
+    /// musigd.cookie here with the port, its pid, a random instance id and the token that every
+    /// call must send as `authorization: Bearer <token>`.
+    #[arg(long)]
+    data_dir: PathBuf,
+
+    /// Append the log to this file, created owner-only, instead of writing it to stdout.
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+
+    /// Exit when the process with this pid ends, so that the daemon does not outlive the
+    /// application that started it. Normally the pid of the parent.
+    #[arg(long)]
+    owner_pid: Option<u32>,
+
+    /// Bitcoin Core RPC URL, without credentials (see --bitcoin-rpc-credentials-file).
     #[arg(long, default_value = "http://localhost:18443")]
     bitcoin_rpc_url: String,
 
-    /// Bitcoin Core RPC username
+    /// File with the Bitcoin Core RPC credentials as `user:password`, such as the node's .cookie
+    /// file. Without it no credentials are sent. (No password on the command line, where every
+    /// local user can read it.)
     #[arg(long)]
-    bitcoin_rpc_user: Option<String>,
-
-    /// Bitcoin Core RPC password
-    #[arg(long)]
-    bitcoin_rpc_pass: Option<String>,
+    bitcoin_rpc_credentials_file: Option<PathBuf>,
 
     /// Directory holding the BMP wallet database. When set, the bisq2-facing wallet.Wallet
     /// service is served from a BMPWallet in this directory. The wallet itself is opened (or
@@ -63,6 +84,11 @@ struct Cli {
     #[arg(long)]
     wallet_poll_secs: Option<u64>,
 
+    /// Developer only: also serve the legacy walletrpc.Wallet service for musig-cli, backed by
+    /// the Bitcoin Core node's wallet.
+    #[arg(long)]
+    dev_legacy_wallet_rpc: bool,
+
     /// Run the daemon's chain engine on the Bitcoin Core RPC node (ADR-0005 D3 (d)): it watches
     /// every trade's deposit and outputs, resubmits the trade txs it broadcast until they are
     /// final, closes the buyer's trade from a Swap Tx on chain, and serves
@@ -83,16 +109,22 @@ const DEFAULT_CHAIN_WATCH_SECS: u64 = 10;
 async fn core_rpc_chain_engine(
     rpc_client: &Arc<BitcoinCoreClient>,
     network: Network,
-) -> Result<Arc<ChainEngine>, Box<dyn Error>> {
+) -> Result<Arc<ChainEngine>, Failure> {
     let core = Arc::new(CoreRpcChain::new(Arc::clone(rpc_client)));
-    let node_network = core.network().await?;
+    let node_network = core
+        .network()
+        .await
+        .map_err(|e| Failure::other(format!("--chain-watch: {e}")))?;
     if node_network != network {
-        return Err(format!(
+        return Err(Failure::config(format!(
             "--chain-watch: the Bitcoin Core node is on {node_network}, the wallet on {network}"
-        )
-        .into());
+        )));
     }
-    let base_height = core.tip().await?.height;
+    let base_height = core
+        .tip()
+        .await
+        .map_err(|e| Failure::other(format!("--chain-watch: {e}")))?
+        .height;
     info!(
         base_height,
         "Chain engine on Bitcoin Core RPC; its outbox is not persisted."
@@ -111,7 +143,7 @@ async fn with_chain_watch(
     musig: MusigImpl,
     cli: &Cli,
     rpc_client: &Arc<BitcoinCoreClient>,
-) -> Result<(MusigImpl, Option<JoinHandle<()>>), Box<dyn Error>> {
+) -> Result<(MusigImpl, Option<JoinHandle<()>>), Failure> {
     if !cli.chain_watch {
         if trades_allowed_on(cli.wallet_network) {
             warn!(
@@ -123,7 +155,9 @@ async fn with_chain_watch(
     }
     let secs = cli.wallet_poll_secs.unwrap_or(DEFAULT_CHAIN_WATCH_SECS);
     if secs == 0 {
-        return Err("--chain-watch needs a --wallet-poll-secs of at least 1".into());
+        return Err(Failure::config(
+            "--chain-watch needs a --wallet-poll-secs of at least 1",
+        ));
     }
     let engine = core_rpc_chain_engine(rpc_client, cli.wallet_network).await?;
     let (musig, driver) = musig.with_chain_engine(engine, Duration::from_secs(secs));
@@ -138,57 +172,241 @@ async fn ended<T>(task: Option<JoinHandle<T>>, why: impl FnOnce(T) -> String) ->
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let cli: Cli = Cli::parse();
-    bmp_tracing::init("info");
-    // Create RPC client. (No connection is made at this point.)
-    let rpc_client = {
-        let auth = if let (Some(user), Some(pass)) = (&cli.bitcoin_rpc_user, &cli.bitcoin_rpc_pass)
-        {
-            Auth::UserPass(user.clone(), pass.clone())
-        } else {
-            Auth::None
-        };
-        Arc::new(BitcoinCoreClient::new(&cli.bitcoin_rpc_url, auth)?)
-    };
+/// Why musigd stopped, with the exit code bisq2 acts on.
+enum Failure {
+    Config(String),
+    DataDirInUse(String),
+    Other(String),
+}
 
-    let addr = format!("127.0.0.1:{}", cli.port).parse()?;
-    let wallet = WalletImpl {
-        wallet_service: Arc::new(WalletServiceImpl::new()),
+impl Failure {
+    fn other(error: impl fmt::Display) -> Self {
+        Self::Other(error.to_string())
+    }
+
+    fn config(error: impl fmt::Display) -> Self {
+        Self::Config(error.to_string())
+    }
+
+    const fn exit_code(&self) -> u8 {
+        match self {
+            Self::Config(_) => exit_code::CONFIG,
+            Self::DataDirInUse(_) => exit_code::DATA_DIR_IN_USE,
+            Self::Other(_) => exit_code::FAILURE,
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(why) | Self::DataDirInUse(why) | Self::Other(why) => f.write_str(why),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // Help and version go to stdout and are no failure; a usage error is exit 78.
+            let _printed = e.print();
+            return ExitCode::from(if e.use_stderr() {
+                exit_code::CONFIG
+            } else {
+                exit_code::OK
+            });
+        }
     };
-    wallet
-        .wallet_service
+    match run(cli) {
+        Ok(()) => ExitCode::from(exit_code::OK),
+        Err(failure) => {
+            error!("musigd stops: {failure}");
+            eprintln!("musigd: {failure}");
+            ExitCode::from(failure.exit_code())
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), Failure> {
+    // Before anything else, so that a second daemon on the same directory touches nothing.
+    let data_dir = DataDir::lock(&cli.data_dir).map_err(|e| match e {
+        DataDirError::InUse(_) => Failure::DataDirInUse(e.to_string()),
+        DataDirError::Io { .. } => Failure::other(e),
+        _ => Failure::config(e),
+    })?;
+    // From here on a cookie in the directory is one this run wrote.
+    Cookie::remove_stale(data_dir.path())
+        .map_err(|e| Failure::other(format!("cannot remove the stale cookie file: {e}")))?;
+    let log = cli
+        .log_file
         .clone()
-        .spawn_connection(Arc::clone(&rpc_client));
+        .map_or(LogConfig::Stdout, LogConfig::File);
+    let logging = bmp_tracing::init_with_config("info", log)
+        .map_err(|e| Failure::config(format!("log file: {e}")))?;
+    if !logging && cli.log_file.is_some() {
+        eprintln!("musigd: RUST_LOG turns logging off, so --log-file is not written");
+    }
+    let owner = cli
+        .owner_pid
+        .map(OwnerWatch::new)
+        .transpose()
+        .map_err(Failure::config)?;
+    if has_userinfo(&cli.bitcoin_rpc_url) {
+        return Err(Failure::config(
+            "--bitcoin-rpc-url must not carry credentials, which every local user can read on \
+             the command line: use --bitcoin-rpc-credentials-file",
+        ));
+    }
+    let auth = bitcoin_rpc_auth(cli.bitcoin_rpc_credentials_file.as_deref())?;
+    if !matches!(auth, Auth::None) && !is_loopback_url(&cli.bitcoin_rpc_url) {
+        warn!(
+            "The Bitcoin Core RPC credentials go unencrypted to a host that is not this machine: \
+             reach the node through a tunnel or a loopback address."
+        );
+    }
+    let peers = CBFScanner::from_hostnames(&cli.wallet_peers).map_err(Failure::config)?;
 
-    // The bisq2-facing wallet service is optional: without --wallet-dir there is no BMPWallet to
-    // serve, and so no wallet to fund trades from either.
-    let (bmp_wallet, wallet_sync) = if let Some(dir) = &cli.wallet_dir {
+    lifecycle::block_on_bounded(
+        serve(cli, &data_dir, owner, auth, peers),
+        lifecycle::SHUTDOWN_GRACE,
+    )
+    .map_err(Failure::other)?
+}
+
+/// The `[userinfo@]host[:port]` part of `url`.
+fn authority(url: &str) -> &str {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+}
+
+/// Whether `url` has a `user:password@` part before its host.
+fn has_userinfo(url: &str) -> bool {
+    authority(url).contains('@')
+}
+
+/// Whether the host of `url` is this machine. Plain HTTP basic authentication sends the
+/// password readable, so it is safe only over loopback.
+fn is_loopback_url(url: &str) -> bool {
+    let host_port = authority(url).rsplit('@').next().unwrap_or_default();
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The Bitcoin Core RPC credentials of `file`, or none without a file. A file without both a
+/// user and a password is refused rather than silently ignored.
+fn bitcoin_rpc_auth(file: Option<&Path>) -> Result<Auth, Failure> {
+    let Some(file) = file else {
+        return Ok(Auth::None);
+    };
+    let text = Zeroizing::new(fs::read_to_string(file).map_err(|e| {
+        Failure::config(format!(
+            "cannot read the Bitcoin Core RPC credentials file: {e}"
+        ))
+    })?);
+    warn_if_readable_by_others(file);
+    let (user, pass) = parse_credentials(&text).ok_or_else(|| {
+        Failure::config(
+            "the Bitcoin Core RPC credentials file must hold one line user:password, both non-empty",
+        )
+    })?;
+    // These copies live as long as the RPC client, which takes plain strings.
+    Ok(Auth::UserPass(user.to_owned(), pass.to_owned()))
+}
+
+/// Moving the password off the command line only helps if other users cannot read the file
+/// instead. A warning, not a refusal: the node's own .cookie may be group-readable on purpose.
+fn warn_if_readable_by_others(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if fs::metadata(file).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0) {
+            warn!(
+                file = %file.display(),
+                "The Bitcoin Core RPC credentials file can be read by other users; make it \
+                 owner-only (chmod 600)."
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
+fn parse_credentials(text: &str) -> Option<(&str, &str)> {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let (user, pass) = line.trim_end_matches('\r').split_once(':')?;
+    (!user.is_empty() && !pass.is_empty()).then_some((user, pass))
+}
+
+type BmpWallet = Arc<BMPWalletServiceImpl<CBFScanner>>;
+type WalletSync = JoinHandle<rpc::wallet::Result<Never>>;
+
+/// The bisq2-facing wallet service is optional: without `--wallet-dir` there is no `BMPWallet` to
+/// serve, and so no wallet to fund trades from either.
+fn bmp_wallet(
+    cli: &Cli,
+    rpc_client: &Arc<BitcoinCoreClient>,
+    peers: CBFScanner,
+) -> Option<(BmpWallet, WalletSync)> {
+    cli.wallet_dir.as_ref().map(|dir| {
         let mut service = BMPWalletServiceImpl::new(dir.clone(), cli.wallet_network)
-            .with_broadcaster(Arc::new(BitcoinCoreChainApi::new(Arc::clone(&rpc_client))));
+            .with_broadcaster(Arc::new(BitcoinCoreChainApi::new(Arc::clone(rpc_client))));
 
         if let Some(secs) = cli.wallet_poll_secs {
             service = service.with_poll_period(Duration::from_secs(secs));
         }
 
-        let peers = &cli.wallet_peers;
-        if peers.is_empty() {
+        if peers.peers.is_empty() {
             warn!("No --wallet-peer given: the BMP wallet will not sync with the chain.");
         } else {
             info!(
-                peer_count = peers.len(),
+                peer_count = peers.peers.len(),
                 "Syncing the BMP wallet over compact block filters once it has been opened."
             );
-            service = service.with_chain_data_source(CBFScanner::from_hostnames(&peers.clone()));
+            service = service.with_chain_data_source(peers);
         }
 
         let service = Arc::new(service);
         let wallet_sync = Arc::clone(&service).spawn_connection();
-        (Some(service), Some(wallet_sync))
-    } else {
-        (None, None)
-    };
+        (service, wallet_sync)
+    })
+}
+
+async fn serve(
+    cli: Cli,
+    data_dir: &DataDir,
+    owner: Option<OwnerWatch>,
+    auth: Auth,
+    peers: CBFScanner,
+) -> Result<(), Failure> {
+    // No connection is made at this point.
+    let rpc_client =
+        Arc::new(BitcoinCoreClient::new(&cli.bitcoin_rpc_url, auth).map_err(Failure::config)?);
+
+    let legacy_wallet = cli.dev_legacy_wallet_rpc.then(|| {
+        warn!("Serving the legacy walletrpc.Wallet service: for development only.");
+        let wallet = WalletImpl {
+            wallet_service: Arc::new(WalletServiceImpl::new()),
+        };
+        Arc::clone(&wallet.wallet_service).spawn_connection(Arc::clone(&rpc_client));
+        wallet
+    });
+
+    let (bmp_wallet, wallet_sync) = bmp_wallet(&cli, &rpc_client, peers).unzip();
 
     // Trades are funded from, signed by and paid out to the same BMPWallet the user sees.
     let (musig, chain_driver) = if let Some(service) = &bmp_wallet {
@@ -198,8 +416,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 "MuSig trades are disabled on this network until open trades survive a restart."
             );
         }
-        // SR-23: loopback only, but no authentication yet.
-        warn!("Any local process that can reach the gRPC port can trade with the wallet's funds.");
         let musig = MusigImpl::with_trade_wallet(Arc::clone(service) as _);
         with_chain_watch(musig, &cli, &rpc_client).await?
     } else {
@@ -210,37 +426,192 @@ async fn main() -> Result<(), Box<dyn Error>> {
         (MusigImpl::default(), None)
     };
 
-    let mut server = Server::builder()
-        .add_service(MusigServer::new(musig))
-        .add_service(WalletServer::new(wallet));
+    let instance_id = InstanceId::generate();
+    let services = Services {
+        musig,
+        daemon: DaemonImpl::new(
+            cli.wallet_network,
+            instance_id,
+            bmp_wallet.as_ref().map(|service| DaemonWallet {
+                service: Arc::clone(service) as _,
+                trade_wallet: Arc::clone(service) as _,
+            }),
+        ),
+        wallet: bmp_wallet.map(|wallet_service| BmpWalletImpl { wallet_service }),
+        legacy_wallet,
+    };
 
-    if let Some(service) = bmp_wallet {
-        server = server.add_service(BmpWalletServer::new(BmpWalletImpl {
-            wallet_service: service,
-        }));
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cli.port));
+    auth::check_listen_addr(addr, BindPolicy::LoopbackOnly).map_err(Failure::config)?;
+    // Exit 1, not 78: a port in use or a full disk is no configuration error, and a restart
+    // can succeed (ADR-0009 D8).
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| Failure::other(format!("cannot listen on {addr}: {e}")))?;
+    let port = listener.local_addr().map_err(Failure::other)?.port();
+    let token = AuthToken::generate();
+    // Written only now, so that the cookie never names a port that is not ours.
+    let cookie = Cookie {
+        pid: std::process::id(),
+        port,
+        instance_id,
+        token: token.clone(),
     }
+    .write_into(data_dir.path())
+    .map_err(|e| Failure::other(format!("cannot write the cookie file: {e}")))?;
+    info!(port, cookie = %cookie.path().display(), "Serving gRPC.");
 
-    info!(port = cli.port, "Starting gRPC server.");
-    let serve = server.serve(addr);
+    let owner_ended = async move {
+        match owner {
+            Some(owner) => owner.ended().await,
+            None => std::future::pending().await,
+        }
+    };
+    let wallet_sync_ended = async move {
+        match wallet_sync {
+            Some(task) => match task.await {
+                Ok(Ok(never)) => match never {},
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            },
+            None => std::future::pending().await,
+        }
+    };
+    let chain_driver_ended = ended(chain_driver, |()| "it returned".to_owned());
+    // Steps already started run on to their end, within the grace of `block_on_bounded`.
+    let server = daemon::serve(listener, token, services, std::future::pending());
+
     // Trades and their confirmation streams rely on the wallet seeing the chain, and open trades
     // on the chain engine watching it, so the daemon stops rather than serve on with either task
     // silently gone.
-    let wallet_sync = ended(wallet_sync, |result| match result {
-        Ok(never) => match never {},
-        Err(e) => e.to_string(),
-    });
-    let chain_driver = ended(chain_driver, |()| "it returned".to_owned());
-    tokio::select! {
-        result = serve => result?,
-        reason = wallet_sync => {
-            error!("The BMP wallet sync task ended ({reason}); stopping.");
-            return Err(format!("the BMP wallet sync task ended: {reason}").into());
+    let outcome = tokio::select! {
+        result = server => result.map_err(Failure::other),
+        () = owner_ended => {
+            info!("The owner process ended; stopping.");
+            Ok(())
         }
-        reason = chain_driver => {
-            error!("The chain engine task ended ({reason}); stopping.");
-            return Err(format!("the chain engine task ended: {reason}").into());
+        reason = wallet_sync_ended => {
+            Err(Failure::Other(format!("the BMP wallet sync task ended: {reason}")))
+        }
+        reason = chain_driver_ended => {
+            Err(Failure::Other(format!("the chain engine task ended: {reason}")))
+        }
+    };
+    drop(cookie);
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    /// INV-0009-07: every option is reviewed, and none carries a secret.
+    #[test]
+    fn the_options_are_the_reviewed_ones_and_carry_no_secret() {
+        let mut options: Vec<String> = Cli::command()
+            .get_arguments()
+            .filter_map(|arg| arg.get_long().map(str::to_owned))
+            .filter(|option| option != "help" && option != "version")
+            .collect();
+        options.sort_unstable();
+        assert_eq!(
+            options,
+            [
+                "bitcoin-rpc-credentials-file",
+                "bitcoin-rpc-url",
+                "chain-watch",
+                "data-dir",
+                "dev-legacy-wallet-rpc",
+                "log-file",
+                "owner-pid",
+                "port",
+                "wallet-dir",
+                "wallet-network",
+                "wallet-peer",
+                "wallet-poll-secs",
+            ]
+        );
+        for option in &options {
+            for secret in ["pass", "token", "key", "seed", "secret"] {
+                assert!(!option.contains(secret), "{option}");
+            }
         }
     }
 
-    Ok(())
+    #[test]
+    fn a_url_with_credentials_is_recognised() {
+        for with in [
+            "http://alice:s3cret@127.0.0.1:18443",
+            "http://alice@localhost",
+            "alice:s3cret@localhost:8332/wallet",
+        ] {
+            assert!(has_userinfo(with), "{with}");
+        }
+        for without in [
+            "http://localhost:18443",
+            "http://127.0.0.1:18443/wallet/a@b",
+            "http://[::1]:8332?x=@",
+            "localhost:8332",
+        ] {
+            assert!(!has_userinfo(without), "{without}");
+        }
+    }
+
+    #[test]
+    fn only_a_loopback_host_is_this_machine() {
+        for loopback in [
+            "http://localhost:18443",
+            "http://127.0.0.1:18443/wallet/a",
+            "http://127.1.2.3",
+            "http://[::1]:8332",
+            "LOCALHOST:8332",
+        ] {
+            assert!(is_loopback_url(loopback), "{loopback}");
+        }
+        for remote in [
+            "http://10.0.0.5:8332",
+            "http://node.example:8332",
+            "http://localhost.example:8332",
+            "http://[2001:db8::1]:8332",
+        ] {
+            assert!(!is_loopback_url(remote), "{remote}");
+        }
+    }
+
+    #[test]
+    fn credentials_need_a_user_and_a_password() {
+        assert_eq!(
+            parse_credentials("alice:s3cret\n"),
+            Some(("alice", "s3cret"))
+        );
+        assert_eq!(
+            parse_credentials("__cookie__:ab:cd\r\n"),
+            Some(("__cookie__", "ab:cd")),
+            "a Bitcoin Core cookie file, whose password may hold a colon"
+        );
+        for partial in ["", "alice", "alice:", ":s3cret", "alice:s3cret\nbob:x\n"] {
+            assert_eq!(parse_credentials(partial), None, "{partial:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_partial_credentials_file_is_a_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("partial");
+        fs::write(&partial, "alice\n").unwrap();
+        for file in [partial, dir.path().join("missing")] {
+            let failure = bitcoin_rpc_auth(Some(&file)).expect_err("refused");
+            assert_eq!(failure.exit_code(), exit_code::CONFIG);
+            assert!(!failure.to_string().contains("alice"));
+        }
+        assert!(matches!(bitcoin_rpc_auth(None), Ok(Auth::None)));
+        let full = dir.path().join("full");
+        fs::write(&full, "alice:s3cret\n").unwrap();
+        assert!(matches!(
+            bitcoin_rpc_auth(Some(&full)),
+            Ok(Auth::UserPass(user, pass)) if user == "alice" && pass == "s3cret"
+        ));
+    }
 }

@@ -3,7 +3,7 @@
     expect(clippy::ignored_unit_patterns, reason = "macro-generated code")
 )]
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use bdk_bitcoind_rpc::Emitter;
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Client, RpcApi as _};
@@ -94,7 +94,10 @@ impl WalletServiceImpl {
 
     fn sync_tx_confidence_map(&self) {
         let wallet = self.wallet.read().unwrap();
-        self.tx_confidence_map.lock().unwrap().sync(tx_confidence_entries(&wallet));
+        self.tx_confidence_map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sync(tx_confidence_entries(&wallet));
     }
 
     fn sync_from_rpc_emitter(&self, emitter: &mut Emitter<&Client>) -> Result<()> {
@@ -182,7 +185,7 @@ impl WalletService for WalletServiceImpl {
     }
 
     fn get_tx_confidence_stream(&self, txid: Txid) -> BoxStream<'static, Option<TxConfidence>> {
-        self.tx_confidence_map.lock().unwrap().observe(txid)
+        self.tx_confidence_map.lock().unwrap_or_else(PoisonError::into_inner).observe(txid)
             .on_drop(move || debug!(%txid, "Confidence stream has been dropped."))
             .boxed()
     }

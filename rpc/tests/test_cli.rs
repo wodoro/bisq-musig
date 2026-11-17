@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,11 +11,13 @@ use bdk_wallet::{KeychainKind, LocalOutput};
 use const_format::str_replace;
 use futures_util::stream::{self, BoxStream, StreamExt as _};
 use predicates::str;
+use rpc::auth::{AuthInterceptor, AuthToken, Cookie, CookieGuard, InstanceId};
 use rpc::server::{WalletImpl, WalletServer};
 use rpc::wallet::{TxConfidence, WalletService, WalletServiceImpl, WalletServiceMock, WalletTx};
 use testenv::TestEnv;
 use tokio::net::TcpListener;
 use tokio::task::{self, JoinHandle};
+use tonic::service::interceptor::InterceptorLayer;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{self, Server};
 use unimock::{MockFn as _, Unimock, matching};
@@ -92,21 +95,36 @@ fn test_cli_usage() {
 
 #[test]
 fn test_cli_no_connection() {
-    assert_cli_with_port(50050, ["wallet-balance"])
+    let target = CliTarget::new(50050, &AuthToken::generate());
+    assert_cli_with_cookie(target.cookie(), ["wallet-balance"])
         .code(1)
         .stdout(str::is_empty())
         .stderr(str::contains("ConnectError"));
 }
 
+/// The CLI is refused without the daemon's token (SR-23).
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cli_wrong_token() {
+    let (port, listener) = TestEnv::get_bound_port().await.expect("listener");
+    spawn_wallet_grpc_service(listener, WalletServiceImpl::new(), AuthToken::generate());
+    let target = CliTarget::new(port, &AuthToken::generate());
+
+    task::spawn_blocking(move || assert_cli_with_cookie(target.cookie(), ["wallet-balance"]))
+        .await
+        .unwrap()
+        .code(1)
+        .stdout(str::is_empty())
+        .stderr(str::contains("Unauthenticated"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cli_wallet_balance() {
     let (port, listener) = TestEnv::get_bound_port().await.expect("listener");
-    spawn_wallet_grpc_service(
-        listener,
-        WalletServiceImpl::new(),
-    );
+    let token = AuthToken::generate();
+    spawn_wallet_grpc_service(listener, WalletServiceImpl::new(), token.clone());
+    let target = Arc::new(CliTarget::new(port, &token));
 
-    task::spawn_blocking(move || assert_cli_with_port(port, ["wallet-balance"]))
+    task::spawn_blocking(move || assert_cli_with_cookie(target.cookie(), ["wallet-balance"]))
         .await.unwrap()
         .success()
         .stdout(EXPECTED_WALLET_BALANCE_RESPONSE)
@@ -116,18 +134,18 @@ async fn test_cli_wallet_balance() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cli_new_address() {
     let (port, listener) = TestEnv::get_bound_port().await.expect("listener");
-    spawn_wallet_grpc_service(
-        listener,
-        WalletServiceImpl::new(),
-    );
+    let token = AuthToken::generate();
+    spawn_wallet_grpc_service(listener, WalletServiceImpl::new(), token.clone());
+    let target = Arc::new(CliTarget::new(port, &token));
 
-    task::spawn_blocking(move || assert_cli_with_port(port, ["new-address"]))
+    let first = Arc::clone(&target);
+    task::spawn_blocking(move || assert_cli_with_cookie(first.cookie(), ["new-address"]))
         .await.unwrap()
         .success()
         .stdout(EXPECTED_NEW_ADDRESS_RESPONSE_1)
         .stderr(str::is_empty());
 
-    task::spawn_blocking(move || assert_cli_with_port(port, ["new-address"]))
+    task::spawn_blocking(move || assert_cli_with_cookie(target.cookie(), ["new-address"]))
         .await.unwrap()
         .success()
         .stdout(EXPECTED_NEW_ADDRESS_RESPONSE_2)
@@ -141,9 +159,11 @@ async fn test_cli_list_unspent() {
     let mock_wallet_service = Unimock::new(clause).no_verify_in_drop();
 
     let (port, listener) = TestEnv::get_bound_port().await.expect("listener");
-    spawn_wallet_grpc_service(listener, mock_wallet_service);
+    let token = AuthToken::generate();
+    spawn_wallet_grpc_service(listener, mock_wallet_service, token.clone());
+    let target = Arc::new(CliTarget::new(port, &token));
 
-    task::spawn_blocking(move || assert_cli_with_port(port, ["list-unspent"]))
+    task::spawn_blocking(move || assert_cli_with_cookie(target.cookie(), ["list-unspent"]))
         .await.unwrap()
         .success()
         .stdout(EXPECTED_LIST_UNSPENT_RESPONSE)
@@ -159,9 +179,11 @@ async fn test_cli_notify_confidence() {
     let mock_wallet_service = Unimock::new(clause).no_verify_in_drop();
 
     let (port, listener) = TestEnv::get_bound_port().await.expect("listener");
-    spawn_wallet_grpc_service(listener, mock_wallet_service);
+    let token = AuthToken::generate();
+    spawn_wallet_grpc_service(listener, mock_wallet_service, token.clone());
+    let target = Arc::new(CliTarget::new(port, &token));
 
-    task::spawn_blocking(move || assert_cli_with_port(port, ["notify-confidence",
+    task::spawn_blocking(move || assert_cli_with_cookie(target.cookie(), ["notify-confidence",
         "37b560334094515cfdaa0146bfd4ce19e940064c505082031858b0aba3218990"]))
         .await.unwrap()
         .interrupted()
@@ -225,11 +247,37 @@ fn assert_cli<'a>(args: impl IntoIterator<Item = &'a str>) -> Assert {
         .assert()
 }
 
-fn assert_cli_with_port<'a>(port: u16, args: impl IntoIterator<Item = &'a str>) -> Assert {
-    let port = port.to_string();
+/// A cookie naming `port` and `token`, as musigd writes it, removed with this value.
+struct CliTarget {
+    // Dropped before the directory that holds it.
+    cookie: CookieGuard,
+    _dir: tempfile::TempDir,
+}
+
+impl CliTarget {
+    fn new(port: u16, token: &AuthToken) -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cookie = Cookie {
+            pid: std::process::id(),
+            port,
+            instance_id: InstanceId::generate(),
+            token: token.clone(),
+        }
+        .write_into(dir.path())
+        .expect("cookie");
+        Self { cookie, _dir: dir }
+    }
+
+    fn cookie(&self) -> &Path {
+        self.cookie.path()
+    }
+}
+
+fn assert_cli_with_cookie<'a>(cookie: &Path, args: impl IntoIterator<Item = &'a str>) -> Assert {
+    let cookie = cookie.to_str().expect("UTF-8 temp path");
     #[expect(clippy::map_identity, reason = "change-of-lifetime false positive; see \
         https://github.com/rust-lang/rust-clippy/issues/9280")]
-    let args = ["--port", &port].into_iter()
+    let args = ["--cookie", cookie].into_iter()
         .chain(args.into_iter().map(|s| s));
     assert_cli(args)
 }
@@ -237,12 +285,14 @@ fn assert_cli_with_port<'a>(port: u16, args: impl IntoIterator<Item = &'a str>) 
 fn spawn_wallet_grpc_service(
     listener: TcpListener,
     wallet_service: impl WalletService + Send + Sync + 'static,
+    token: AuthToken,
 ) -> JoinHandle<Result<(), transport::Error>> {
     let wallet = WalletImpl { wallet_service: Arc::new(wallet_service) };
     let incoming = TcpIncoming::from(listener);
 
     task::spawn(async move {
         Server::builder()
+            .layer(InterceptorLayer::new(AuthInterceptor::new(token)))
             .add_service(WalletServer::new(wallet))
             .serve_with_incoming(incoming)
             .await

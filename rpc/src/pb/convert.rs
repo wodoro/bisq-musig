@@ -4,7 +4,6 @@ use bdk_wallet::bitcoin::{
     Address, Amount, Psbt, TapSighash, Transaction, Txid, XOnlyPublicKey, consensus,
 };
 use bdk_wallet::chain::ChainPosition;
-use bdk_wallet::error::CreateTxError;
 use bdk_wallet::{Balance, LocalOutput};
 use musig2::PubNonce;
 use musig2::secp::{MaybeScalar, Point, Scalar};
@@ -12,6 +11,7 @@ use prost::UnknownEnumValue;
 use protocol::receiver::Receiver;
 use tonic::{Result, Status};
 
+use crate::error::{self, DaemonError, Reason};
 use crate::pb::musigrpc::{
     self, NonceSharesMessage, PartialSignaturesMessage, ReceiverAddressAndAmount,
 };
@@ -84,7 +84,7 @@ pub trait CheckInSignedRange: Sized {
 impl CheckInSignedRange for u64 {
     fn check_in_signed_range(self) -> Result<Self> {
         if self > i64::MAX as Self {
-            return Err(Status::invalid_argument(format!("out of signed range: {self}")));
+            return Err(error::status(Reason::InvalidRequest, format!("out of signed range: {self}")));
         }
         Ok(self)
     }
@@ -96,16 +96,23 @@ pub trait TryProtoInto<T> {
     fn try_proto_into(self) -> Result<T>;
 }
 
+// Skipped: rustfmt over changed lines only re-indents a macro body on every run.
+#[rustfmt::skip]
 macro_rules! impl_try_proto_into_for_slice {
     ($into_type:ty, $try_from_fn:expr, $err_msg:literal) => {
         impl TryProtoInto<$into_type> for &[u8] {
             fn try_proto_into(self) -> Result<$into_type> {
-                $try_from_fn(self).map_err(|e| {
-                    Status::invalid_argument(format!("could not decode {}: {e}", $err_msg))
-                })
+                $try_from_fn(self).map_err(|e| undecodable($err_msg, e))
             }
         }
     };
+}
+
+fn undecodable(what: &str, error: impl std::fmt::Display) -> Status {
+    error::status(
+        Reason::InvalidPeerData,
+        format!("could not decode {what}: {error}"),
+    )
 }
 
 impl_try_proto_into_for_slice!(Point, Point::try_from, "nonzero point");
@@ -123,7 +130,7 @@ impl_try_proto_into_for_slice!(Psbt, Psbt::deserialize, "PSBT");
 impl TryProtoInto<Role> for i32 {
     fn try_proto_into(self) -> Result<Role> {
         TryInto::<musigrpc::Role>::try_into(self)
-            .map_err(|UnknownEnumValue(i)| Status::out_of_range(format!("unknown enum value: {i}")))
+            .map_err(|UnknownEnumValue(i)| error::status(Reason::InvalidRequest, format!("unknown enum value: {i}")))
             .map(Into::into)
     }
 }
@@ -131,7 +138,7 @@ impl TryProtoInto<Role> for i32 {
 impl TryProtoInto<Address<NetworkUnchecked>> for &str {
     fn try_proto_into(self) -> Result<Address<NetworkUnchecked>> {
         self.parse::<Address<_>>()
-            .map_err(|e| Status::invalid_argument(format!("could not parse address: {e}")))
+            .map_err(|e| error::status(Reason::InvalidRequest, format!("could not parse address: {e}")))
     }
 }
 
@@ -354,34 +361,8 @@ impl From<TxConfidence> for ConfEvent {
 }
 
 impl From<ProtocolErrorKind> for Status {
-    /// The client or the peer sent something the trade cannot use, so that a client can tell it
-    /// from a daemon failure. Everything else stays INTERNAL until RD-22 sorts it.
     fn from(value: ProtocolErrorKind) -> Self {
-        use ProtocolErrorKind as P;
-        use protocol::multisig::MultisigErrorKind as M;
-        use protocol::transaction::TransactionErrorKind as T;
-        use wallet::error::WalletErrorKind as W;
-        let message = value.to_string();
-        match value {
-            P::OutOfBounds(_)
-            | P::NonTaprootAddress
-            | P::SharedOutputScript
-            | P::MalformedPreparedTx(_)
-            | P::SwapTxSighashMismatch
-            | P::MissingSwapTxOutputsHash
-            | P::Multisig(M::InvalidPeersPartialSig)
-            | P::Transaction(T::NonstandardOutputScript(_)) => Self::invalid_argument(message),
-            // A retry that differs from what this trade already took.
-            P::ConflictingValue(_)
-            | P::Multisig(M::ConflictingValue)
-            | P::Transaction(T::ConflictingValue(_)) => Self::failed_precondition(message),
-            // Too few spendable coins to fund the trade (RW-17): the user can fund the wallet.
-            P::Wallet(W::CreateTx(CreateTxError::CoinSelection(_)))
-            | P::Transaction(T::Wallet(W::CreateTx(CreateTxError::CoinSelection(_)))) => {
-                Self::failed_precondition(message)
-            }
-            _ => Self::internal(message),
-        }
+        DaemonError::from(value).into()
     }
 }
 
@@ -550,7 +531,8 @@ mod tests {
             Code::FailedPrecondition
         );
         assert_eq!(code(P::MiswiredSigningContext), Code::Internal);
-        assert_eq!(code(P::AccessDenied), Code::Internal);
+        // A value asked for before the trade has it is a call out of order, not a daemon fault.
+        assert_eq!(code(P::AccessDenied), Code::FailedPrecondition);
         let status = Status::from(P::OutOfBounds("fee rate"));
         assert_eq!(status.message(), "fee rate out of bounds");
     }

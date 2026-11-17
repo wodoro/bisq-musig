@@ -87,7 +87,8 @@ public class BmpWalletServiceIntegrationTest {
         musigd = MusigdProcess.start(MUSIGD_PORT, testenv.getRpcUrl(), testenv.getRpcUser(),
                 testenv.getRpcPass(), p2pAddr, POLL_SECONDS);
 
-        channel = ManagedChannelBuilder.forAddress("127.0.0.1", MUSIGD_PORT).usePlaintext().build();
+        channel = ManagedChannelBuilder.forAddress("127.0.0.1", MUSIGD_PORT).usePlaintext()
+                .intercept(musigd.authInterceptor()).build();
         stub = WalletGrpc.newBlockingStub(channel);
 
         // musigd no longer creates the wallet at startup: the client opens (or creates) it over

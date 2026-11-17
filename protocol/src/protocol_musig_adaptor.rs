@@ -170,7 +170,7 @@ impl BMPProtocol {
     }
 
     pub fn round1(&mut self) -> anyhow::Result<Round1Parameter> {
-        self.check_round(1);
+        self.check_round(1)?;
 
         let dep_part_psbt = self.deposit_tx.generate_part_tx(&mut self.ctx)?;
         let swap_script = self.swap_tx.spend_condition(&mut self.ctx)?;
@@ -203,13 +203,12 @@ impl BMPProtocol {
 
     #[expect(clippy::similar_names, reason = "easy to distinguish local variable names in this case")]
     pub fn round2(&mut self, bob: Round1Parameter) -> anyhow::Result<Round2Parameter> {
-        self.check_round(2);
-        assert_ne!(bob.p_a, bob.q_a, "Bob is sending the same point for P' and Q'.");
-        tracing::debug!(
-            "The {:?} sellers secret for P_Tik is {:?}.",
-            self.ctx.role,
-            self.p_tik.my_key_share()?.prv_key()?
+        // Before `check_round`, so that a refused peer message does not use up the round.
+        anyhow::ensure!(
+            bob.p_a != bob.q_a,
+            "Bob is sending the same point for P' and Q'."
         );
+        self.check_round(2)?;
 
         // key Aggregation -----
         self.p_tik.set_peers_pub_key(bob.p_a)?;
@@ -276,11 +275,17 @@ impl BMPProtocol {
     }
 
     pub fn round3(&mut self, bob: Round2Parameter) -> anyhow::Result<Round3Parameter> {
-        self.check_round(3);
+        self.check_round(3)?;
         // actually this next test is not necessary, but double-checking and fast fail is always good
         // TODO since we are sending this only to validate, we could use a hash of it as well, optimization
-        assert_eq!(bob.p_agg, *self.p_tik.aggregated_key()?.pub_key(), "Bob is sending the wrong P' for his aggregated key.");
-        assert_eq!(bob.q_agg, *self.q_tik.aggregated_key()?.pub_key(), "Bob is sending the wrong Q' for his aggregated key.");
+        anyhow::ensure!(
+            bob.p_agg == *self.p_tik.aggregated_key()?.pub_key(),
+            "Bob is sending the wrong P' for his aggregated key."
+        );
+        anyhow::ensure!(
+            bob.q_agg == *self.q_tik.aggregated_key()?.pub_key(),
+            "Bob is sending the wrong Q' for his aggregated key."
+        );
 
         let txid = self.deposit_tx.txid()?;
         // here we are building the partial signature of the SwapTx, note that there is only one SwapTx (for Alice)
@@ -309,8 +314,7 @@ impl BMPProtocol {
 
     #[expect(clippy::needless_pass_by_value, reason = "gives a safer & more consistent API")]
     pub fn round4(&mut self, bob: Round3Parameter) -> anyhow::Result<Round4Parameter> {
-        self.check_round(4);
-        dbg!(&bob);
+        self.check_round(4)?;
         self.swap_tx.aggregate_sigs(bob.swap_part_sig)?;
         self.warning_tx_me.aggregate_sigs(bob.p_part_peer, bob.q_part_peer)?;
         self.claim_tx_me.aggregate_sigs(bob.claim_part_sig)?;
@@ -323,7 +327,7 @@ impl BMPProtocol {
     }
 
     pub fn round5(&mut self, bob: Round4Parameter) -> anyhow::Result<()> {
-        self.check_round(5);
+        self.check_round(5)?;
         self.deposit_tx.transfer_sig_and_broadcast(&mut self.ctx, bob.deposit_tx_signed)?;
         Ok(())
     }
@@ -336,9 +340,10 @@ impl BMPProtocol {
         }))().ok_or_else(|| anyhow::anyhow!("Missing script key"))
     }
 
-    fn check_round(&mut self, round: u8) {
-        assert_eq!(self.round, round - 1, "round already done");
+    fn check_round(&mut self, round: u8) -> anyhow::Result<()> {
+        anyhow::ensure!(self.round + 1 == round, "round {round} out of order");
         self.round = round;
+        Ok(())
     }
 
     // ------- Debug --------
@@ -549,7 +554,13 @@ impl WarningTx {
         }
     }
 
-    fn build(&mut self, ctx: &mut BMPContext, p_tik: &KeyCtx, q_tik: &KeyCtx, deposit_tx: &DepositTx) -> anyhow::Result<()> {
+    fn build(
+        &mut self,
+        ctx: &mut BMPContext,
+        p_tik: &KeyCtx,
+        q_tik: &KeyCtx,
+        deposit_tx: &DepositTx,
+    ) -> anyhow::Result<()> {
         self.sig_p.set_tweaked_key_ctx(p_tik.with_taproot_tweak(deposit_tx.merkle_root.as_ref())?);
         self.sig_p.init_my_nonce_share()?;
         self.sig_q.set_tweaked_key_ctx(q_tik.with_taproot_tweak(deposit_tx.merkle_root.as_ref())?);
@@ -571,7 +582,7 @@ impl WarningTx {
             .compute_unsigned_tx()?
             .txid()?;
 
-        dbg!(ctx.role, self.role, txid);
+        tracing::debug!(ctx_role = ?ctx.role, role = ?self.role, %txid, "Built the Warning Tx.");
         Ok(())
     }
 
@@ -594,10 +605,8 @@ impl WarningTx {
         p_part_sig: PartialSignature,
         q_part_sig: PartialSignature,
     ) -> anyhow::Result<()> {
-        dbg!("agg p");
         self.sig_p.set_peers_partial_sig(p_part_sig)?;
         self.sig_p.aggregate_partial_signatures()?;
-        dbg!("agg q");
         self.sig_q.set_peers_partial_sig(q_part_sig)?;
         self.sig_q.aggregate_partial_signatures()?;
 
@@ -712,7 +721,6 @@ impl SwapTx {
         if self.role == ProtocolRole::Buyer {
             p_tik.set_peers_prv_key(self.fund_sig.reveal_adaptor_secret(signature)?)?;
             p_tik.aggregate_prv_key_shares()?;
-            tracing::debug!("revealed p_tik aggregated secret key: {:?}", p_tik.peers_key_share()?.prv_key()?);
             // p_tik shall have the other sec key and the aggregated secret key.
             // TODO Bob can import now the aggregated key into his wallet. there is no risk that
             //  Alice may publish any transaction messing with it.
@@ -806,7 +814,7 @@ impl DepositTx {
         let tx = self.builder.signed_tx()?;
         // TODO both alice and bob will broadcast, is that a bug or a feature?
         let deposit_txid = ctx.chain.transaction_broadcast(&tx)?;
-        dbg!("DepositTx txid: {:?}", &deposit_txid);
+        tracing::debug!(%deposit_txid, "Broadcast the Deposit Tx.");
         Ok(deposit_txid)
     }
 

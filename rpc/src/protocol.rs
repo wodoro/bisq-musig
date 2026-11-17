@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bdk_wallet::bitcoin::address::{NetworkChecked, NetworkUnchecked, NetworkValidation};
 use bdk_wallet::bitcoin::hashes::sha256;
@@ -39,7 +39,13 @@ pub type TradeModelMemoryStore = Mutex<BTreeMap<String, Arc<Mutex<TradeModel>>>>
 
 impl TradeModelStore for TradeModelMemoryStore {
     fn add_trade_model(&self, trade_model: TradeModel) -> bool {
-        match self.lock().unwrap().entry(trade_model.trade_id.clone()) {
+        // Each access is one map operation, so a lock poisoned by a panic elsewhere still guards
+        // a whole map; refusing it would make every trade unusable.
+        match self
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(trade_model.trade_id.clone())
+        {
             Entry::Occupied(_) => false,
             Entry::Vacant(entry) => {
                 entry.insert(Arc::new(Mutex::new(trade_model)));
@@ -49,7 +55,10 @@ impl TradeModelStore for TradeModelMemoryStore {
     }
 
     fn get_trade_model(&self, trade_id: &str) -> Option<Arc<Mutex<TradeModel>>> {
-        self.lock().unwrap().get(trade_id).map(Arc::clone)
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(trade_id)
+            .map(Arc::clone)
     }
 }
 
@@ -1607,6 +1616,34 @@ mod tests {
 
     fn has_odd_y(key: Scalar) -> bool {
         key.base_point_mul().serialize()[0] == 0x03
+    }
+
+    /// RW-21: a panic while the store was locked made every later trade call panic too.
+    #[test]
+    fn the_trade_store_still_serves_after_a_panic_while_it_was_locked() {
+        let store = TradeModelMemoryStore::default();
+        assert!(store.add_trade_model(TradeModel::new(
+            "a".to_owned(),
+            Role::SellerAsMaker,
+            Network::Regtest
+        )));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.lock().unwrap();
+            panic!("a panic while the store is locked");
+        }));
+        assert!(panicked.is_err() && store.is_poisoned());
+
+        assert!(store.get_trade_model("a").is_some());
+        assert!(!store.add_trade_model(TradeModel::new(
+            "a".to_owned(),
+            Role::BuyerAsTaker,
+            Network::Regtest
+        )));
+        assert!(store.add_trade_model(TradeModel::new(
+            "b".to_owned(),
+            Role::BuyerAsTaker,
+            Network::Regtest
+        )));
     }
 
     #[test]

@@ -103,6 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "src/main/proto/wallet.proto",
                 "src/main/proto/bmp_wallet.proto",
                 "src/main/proto/bmp_protocol.proto",
+                "src/main/proto/daemon.proto",
             ],
             &["src/main/proto"],
         )?;

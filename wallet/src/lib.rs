@@ -346,8 +346,8 @@ mod tests {
         db.pragma_update(None, "key", key.as_str())?;
         Connection::init(
             &mut db,
-            Some(BMPWallet::IMPORTED_KEYS_TABLE_NAME),
-            Some(BMPWallet::SEEDS_TABLE_NAME),
+            BMPWallet::IMPORTED_KEYS_TABLE_NAME,
+            BMPWallet::SEEDS_TABLE_NAME,
         )?;
         Connection::persist_seed_phrase(&mut db, BMPWallet::SEEDS_TABLE_NAME, seed_phrase)?;
         drop(db);
@@ -379,8 +379,8 @@ mod tests {
         db.pragma_update(None, "key", key.as_str())?;
         Connection::init(
             &mut db,
-            Some(BMPWallet::IMPORTED_KEYS_TABLE_NAME),
-            Some(BMPWallet::SEEDS_TABLE_NAME),
+            BMPWallet::IMPORTED_KEYS_TABLE_NAME,
+            BMPWallet::SEEDS_TABLE_NAME,
         )?;
         Connection::persist_seed_phrase(&mut db, BMPWallet::SEEDS_TABLE_NAME, ABANDON)?;
         drop(db);

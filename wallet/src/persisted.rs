@@ -304,11 +304,7 @@ pub trait BMPWalletPersister: WalletPersister {
 
     fn new(db_location: DBStorage, db_name: &str) -> Result<Self::DB>;
 
-    fn init(
-        db: &mut Self::DB,
-        imported_keys_table: Option<&str>,
-        seeds_table_name: Option<&str>,
-    ) -> Result<()>;
+    fn init(db: &mut Self::DB, imported_keys_table: &str, seeds_table_name: &str) -> Result<()>;
 
     fn persist_seed_phrase(
         db: &mut Self::DB,
@@ -359,24 +355,18 @@ impl BMPWalletPersister for Connection {
         Ok(Self::persist(db, cs)?)
     }
 
-    fn init(
-        db: &mut Self::DB,
-        imported_keys_table: Option<&str>,
-        seeds_table_name: Option<&str>,
-    ) -> Result<()> {
+    fn init(db: &mut Self::DB, imported_keys_table: &str, seeds_table_name: &str) -> Result<()> {
         let create_imported_keys_table = format!(
-            "CREATE TABLE {} ( \
+            "CREATE TABLE {imported_keys_table} ( \
                     key TEXT PRIMARY KEY NOT NULL,
                     descriptor TEXT NOT NULL
-                ) STRICT",
-            imported_keys_table.unwrap(),
+                ) STRICT"
         );
 
         let create_seeds_table = format!(
-            "CREATE TABLE {} ( \
+            "CREATE TABLE {seeds_table_name} ( \
                     seed TEXT PRIMARY KEY NOT NULL
-                ) STRICT",
-            seeds_table_name.unwrap(),
+                ) STRICT"
         );
 
         let query = format!("{create_imported_keys_table}; {create_seeds_table}");

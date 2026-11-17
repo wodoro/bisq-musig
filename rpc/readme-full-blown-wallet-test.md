@@ -84,7 +84,7 @@ What a successful run prints, abbreviated:
 Starting testenv-server: /…/target/debug/testenv-server
 testenv-server is up: RPC http://127.0.0.1:…, P2P 127.0.0.1:…, electrum 127.0.0.1:…
 Mining 101 blocks so the node has spendable coins...
-Starting musigd: /…/target/debug/musigd --port 50063 --wallet-dir /tmp/bmp-wallet-e2e-it-… --wallet-network regtest --wallet-poll-secs 2 --bitcoin-rpc-url http://127.0.0.1:… --bitcoin-rpc-user bitcoin --bitcoin-rpc-pass … --wallet-peer 127.0.0.1:…
+Starting musigd: /…/target/debug/musigd --port 50063 --data-dir /tmp/musigd-it-…/data --wallet-dir /tmp/bmp-wallet-e2e-it-… --wallet-network regtest --wallet-poll-secs 2 --bitcoin-rpc-url http://127.0.0.1:… --bitcoin-rpc-credentials-file /tmp/musigd-it-…/bitcoind-rpc.credentials --wallet-peer 127.0.0.1:…
 musigd is accepting connections on port 50063
 tx1: node pays bcrt1p… and bcrt1p… in one tx
 tx2: wallet pays 30000000 sat to bcrt1q…
@@ -124,8 +124,7 @@ Final balance: 99600 sat after 3 transactions
   of its output for the log tail, and on close stops it with `Process.destroy()` (SIGTERM), on
   which it shuts down cleanly, taking `bitcoind` and `electrs` with it. Any daemon that is
   nevertheless left behind is killed.
-- `MusigdProcess` (shared with the other wallet tests) launches `musigd --wallet-dir … --wallet-peer
-  <P2P addr> --wallet-poll-secs 2` and waits for the gRPC port.
+- `MusigdProcess` (shared with the other wallet tests) launches `musigd --data-dir … --wallet-dir … --wallet-peer <P2P addr> --wallet-poll-secs 2` and waits for its cookie, which it writes after binding the port, and sends the cookie's token on every call.
 - `TestEnvClient` (shared) is the JSON-RPC client for `bitcoind`: mining, `sendmany`, mempool
   entries, `getrawtransaction`/`gettransaction` views used to cross-check the wallet's claims.
 - The `musigd.bin` and `testenv.bin` locations are Maven properties in `pom.xml`, passed to the

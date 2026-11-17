@@ -9,30 +9,32 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use bdk_wallet::bitcoin::Network;
 use chain::CBFScanner;
-use rpc::bmp_wallet_service::{
-    BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, BmpWalletServer,
-};
+use rpc::auth::{AuthToken, BearerAuth, InstanceId};
+use rpc::bmp_wallet_service::{BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl};
+use rpc::daemon::{self, DaemonImpl, Services};
 use rpc::pb::bmp_wallet::wallet_client::WalletClient;
 use rpc::pb::bmp_wallet::{
     GetBalanceRequest, GetSeedWordsRequest, GetUnusedAddressRequest, IsWalletReadyRequest,
     OpenOrCreateWalletRequest, PubAddressInfo, RestoreWalletRequest, SendToAddressRequest,
     SubscribeWalletEventsRequest, WalletEvent,
 };
+use rpc::server::MusigImpl;
 use testenv::TestEnv;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tonic::Streaming;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
-use tonic::transport::server::TcpIncoming;
 
 const PASSWORD: &str = "Regtest-Passw0rd";
 const POLL_PERIOD: Duration = Duration::from_millis(200);
 /// How long a wallet may take to see a change on the chain.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A daemon serving `wallet.Wallet` over a CBF-synced wallet in `wallet_dir`.
+/// A daemon serving `wallet.Wallet` over a CBF-synced wallet in `wallet_dir`, behind the token
+/// check as musigd serves it.
 struct Daemon {
-    wallet: WalletClient<Channel>,
+    wallet: WalletClient<InterceptedService<Channel, BearerAuth>>,
     server: JoinHandle<Result<(), tonic::transport::Error>>,
     sync: JoinHandle<rpc::wallet::Result<futures_util::never::Never>>,
 }
@@ -43,22 +45,34 @@ impl Daemon {
         let broadcaster = BitcoinCoreChainApi::new(Arc::new(env.bitcoin_core_rpc_client()?));
         let service = Arc::new(
             BMPWalletServiceImpl::new(wallet_dir, Network::Regtest)
-                .with_chain_data_source(CBFScanner::from_hostnames(&[peer.to_string()]))
+                .with_chain_data_source(CBFScanner::from_hostnames(&[peer.to_string()])?)
                 .with_broadcaster(Arc::new(broadcaster))
                 .with_poll_period(POLL_PERIOD),
         );
         let sync = Arc::clone(&service).spawn_connection();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(BmpWalletServer::new(BmpWalletImpl {
-                    wallet_service: service,
-                }))
-                .serve_with_incoming(TcpIncoming::from(listener)),
-        );
+        let token = AuthToken::generate();
+        let auth = BearerAuth::new(&token);
+        let services = Services {
+            musig: MusigImpl::default(),
+            daemon: DaemonImpl::new(Network::Regtest, InstanceId::generate(), None),
+            wallet: Some(BmpWalletImpl {
+                wallet_service: service,
+            }),
+            legacy_wallet: None,
+        };
+        let server = tokio::spawn(daemon::serve(
+            listener,
+            token,
+            services,
+            std::future::pending(),
+        ));
+        let channel = Channel::from_shared(format!("http://{addr}"))?
+            .connect()
+            .await?;
         Ok(Self {
-            wallet: WalletClient::connect(format!("http://{addr}")).await?,
+            wallet: WalletClient::with_interceptor(channel, auth),
             server,
             sync,
         })

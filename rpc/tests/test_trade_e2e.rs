@@ -23,16 +23,19 @@ use bdk_wallet::bitcoin::{
 };
 use chain::CBFScanner;
 use protocol::receiver::Receiver;
-use rpc::bmp_wallet_service::{
-    BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, BmpWalletServer,
-};
+use rpc::auth::{AuthToken, BearerAuth, InstanceId};
+use rpc::bmp_wallet_service::{BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl};
 use rpc::chain_backend::CoreRpcChain;
 use rpc::chain_engine::{ChainEngine, MemoryOutbox};
+use rpc::daemon::{self, DaemonImpl, DaemonWallet, Services};
+use rpc::error::{Outcome, Reason};
 use rpc::pb::bmp_wallet::wallet_client::WalletClient;
 use rpc::pb::bmp_wallet::{
     GetBalanceRequest, GetBalanceResponse, GetUnusedAddressRequest, ListTransactionsRequest,
     ListUtxosRequest, OpenOrCreateWalletRequest, PubAddressInfo, SendToAddressRequest, Utxo,
 };
+use rpc::pb::musigd::daemon_client::DaemonClient;
+use rpc::pb::musigd::{GetInfoRequest, Readiness};
 use rpc::pb::musigrpc::musig_client::MusigClient;
 use rpc::pb::musigrpc::{
     CloseTradeRequest, CustomCloseTradeRequest, CustomPayoutPsbt, CustomPayoutPsbtRequest,
@@ -42,12 +45,13 @@ use rpc::pb::musigrpc::{
     SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, TradeChainStatus,
     TradeOutputSpend, TxConfirmationStatus,
 };
-use rpc::server::{MusigImpl, MusigServer};
+use rpc::server::MusigImpl;
+use rpc::trade_wallet::TradeWallet as _;
 use testenv::TestEnv;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tonic::codegen::InterceptedService;
 use tonic::transport::Channel;
-use tonic::transport::server::TcpIncoming;
 use tonic::{Code, Streaming};
 use wallet::chain_data_source::ChainDataSource;
 
@@ -134,10 +138,43 @@ enum ChainSource {
     Cbf,
 }
 
+type AuthChannel = InterceptedService<Channel, BearerAuth>;
+
+/// Serves `services` as musigd does, behind the token check, and connects with the token.
+async fn serve_authenticated(
+    services: Services,
+) -> anyhow::Result<(AuthChannel, JoinHandle<Result<(), tonic::transport::Error>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let token = AuthToken::generate();
+    let auth = BearerAuth::new(&token);
+    let server = tokio::spawn(daemon::serve(
+        listener,
+        token,
+        services,
+        std::future::pending(),
+    ));
+    let channel = Channel::from_shared(format!("http://{addr}"))?
+        .connect()
+        .await?;
+    Ok((InterceptedService::new(channel, auth), server))
+}
+
 /// One trader's daemon: the `Musig` and `wallet.Wallet` services sharing one `BMPWallet`.
+/// Asserts the reason of `err`, and that its code and outcome are the ones of the reason's class.
+#[track_caller]
+fn assert_reason(err: &tonic::Status, reason: Reason) {
+    let detail = rpc::error::detail(err).unwrap_or_else(|| panic!("no detail in {err}"));
+    assert_eq!(detail.reason(), reason, "got: {err}");
+    let (code, outcome) = rpc::error::class(reason);
+    assert_eq!(err.code(), code, "got: {err}");
+    assert_eq!(detail.outcome(), outcome, "got: {err}");
+}
+
 struct Daemon {
-    musig: MusigClient<Channel>,
-    wallet: WalletClient<Channel>,
+    musig: MusigClient<AuthChannel>,
+    wallet: WalletClient<AuthChannel>,
+    info: DaemonClient<AuthChannel>,
     server: JoinHandle<Result<(), tonic::transport::Error>>,
     sync: JoinHandle<rpc::wallet::Result<futures_util::never::Never>>,
 }
@@ -159,23 +196,30 @@ impl Daemon {
         S: ChainDataSource + Send + Sync + 'static,
     {
         let sync = Arc::clone(&wallet_service).spawn_connection();
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
+        let network = wallet_service.network();
         let mut musig = MusigImpl::with_trade_wallet(Arc::clone(&wallet_service) as _);
         if let Some(engine) = engine {
             // The driver runs until the test's runtime ends.
             musig = musig.with_chain_engine(engine, WALLET_POLL_PERIOD).0;
         }
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(MusigServer::new(musig))
-                .add_service(BmpWalletServer::new(BmpWalletImpl { wallet_service }))
-                .serve_with_incoming(TcpIncoming::from(listener)),
-        );
-        let url = format!("http://{addr}");
+        let (channel, server) = serve_authenticated(Services {
+            musig,
+            daemon: DaemonImpl::new(
+                network,
+                InstanceId::generate(),
+                Some(DaemonWallet {
+                    service: Arc::clone(&wallet_service) as _,
+                    trade_wallet: Arc::clone(&wallet_service) as _,
+                }),
+            ),
+            wallet: Some(BmpWalletImpl { wallet_service }),
+            legacy_wallet: None,
+        })
+        .await?;
         Ok(Self {
-            musig: MusigClient::connect(url.clone()).await?,
-            wallet: WalletClient::connect(url).await?,
+            musig: MusigClient::new(channel.clone()),
+            info: DaemonClient::new(channel.clone()),
+            wallet: WalletClient::new(channel),
             server,
             sync,
         })
@@ -194,7 +238,7 @@ impl Daemon {
             }
             ChainSource::Cbf => {
                 let peer = env.p2p_socket_addr().context("bitcoind has no P2P port")?;
-                let cbf = CBFScanner::from_hostnames(&[peer.to_string()]);
+                let cbf = CBFScanner::from_hostnames(&[peer.to_string()])?;
                 Self::start_on(env, cbf, wallet_dir, engine).await
             }
         }
@@ -215,6 +259,15 @@ impl Daemon {
             .with_broadcaster(Arc::new(broadcaster))
             .with_poll_period(WALLET_POLL_PERIOD);
         Self::start_with(Arc::new(service), engine).await
+    }
+
+    async fn readiness(&mut self) -> anyhow::Result<Readiness> {
+        self.info
+            .get_info(GetInfoRequest {})
+            .await?
+            .into_inner()
+            .readiness
+            .context("GetInfo without readiness")
     }
 
     async fn open_wallet(&mut self) -> anyhow::Result<()> {
@@ -600,6 +653,19 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         .await?;
     }
 
+    // --- GetInfo: both daemons are ready to trade (RD-29) ---
+    for daemon in [&mut seller, &mut buyer] {
+        assert_eq!(
+            daemon.readiness().await?,
+            Readiness {
+                trade_wallet_configured: true,
+                wallet_open: true,
+                chain_synced: true,
+                trades_allowed: true,
+            }
+        );
+    }
+
     // --- InitTrade: key shares and the real chain height ---
     let init = |role: Role| PubKeySharesRequest {
         trade_id: TRADE_ID.to_owned(),
@@ -610,11 +676,21 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         .init_trade(init(Role::SellerAsMaker))
         .await?
         .into_inner();
-    let buyer_keys = buyer
-        .musig
-        .init_trade(init(Role::BuyerAsTaker))
+    // INV-0009-08: equal InitTrade calls at the same time take one set of keys, which all of
+    // them get.
+    let concurrent = (0..3).map(|_| {
+        let mut musig = buyer.musig.clone();
+        async move { musig.init_trade(init(Role::BuyerAsTaker)).await }
+    });
+    let mut answers = futures_util::future::try_join_all(concurrent)
         .await?
-        .into_inner();
+        .into_iter()
+        .map(tonic::Response::into_inner);
+    let buyer_keys = answers.next().expect("three answers");
+    assert!(
+        answers.all(|answer| answer == buyer_keys),
+        "concurrent equal InitTrade calls must answer the same"
+    );
     let tip = u32::try_from(env.block_count()?)?;
     assert_eq!(
         seller_keys.current_block_height, tip,
@@ -624,12 +700,23 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         buyer_keys.current_block_height, tip,
         "height must come from the chain"
     );
-    let err = seller
+    // ADR-0009 D4: a retry of the identical request is answered from the stored response, and
+    // so takes no new key; the same id in another role is refused.
+    let retried = seller
         .musig
         .init_trade(init(Role::SellerAsMaker))
+        .await?
+        .into_inner();
+    assert_eq!(
+        retried, seller_keys,
+        "a retried InitTrade replays its response"
+    );
+    let err = seller
+        .musig
+        .init_trade(init(Role::BuyerAsMaker))
         .await
         .expect_err("a trade id must not be reused");
-    assert_eq!(err.code(), Code::AlreadyExists, "got: {err}");
+    assert_reason(&err, Reason::TradeAlreadyExists);
 
     // --- GetNonceShares: half-deposit PSBTs from the real wallets, funding coins locked ---
     let trade_fee_receiver = ReceiverAddressAndAmount {
@@ -644,7 +731,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         .get_nonce_shares(out_of_bounds)
         .await
         .expect_err("a fee rate below the floor");
-    assert_eq!(err.code(), Code::InvalidArgument, "got: {err}");
+    assert_reason(&err, Reason::InvalidRequest);
     assert_eq!(err.message(), "fee rate out of bounds", "got: {err}");
     let seller_nonces = seller
         .musig
@@ -678,7 +765,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
             .get_nonce_shares(conflicting)
             .await
             .expect_err("a retry with another trade amount");
-        assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+        assert_reason(&err, Reason::ConflictingReplay);
     }
 
     let lock_probe_address = env.new_address()?;
@@ -707,7 +794,12 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
             })
             .await;
         let err = spend.expect_err("a wallet payment must not spend reserved coins");
-        assert_eq!(err.code(), Code::FailedPrecondition, "{role}: {err}");
+        // The wallet's own error text, with a reason the user can act on (RW-17).
+        assert_eq!(
+            rpc::error::detail(&err).map(|d| d.reason()),
+            Some(Reason::InsufficientFunds),
+            "{role}: got {err}"
+        );
         assert!(
             err.message().contains("Insufficient funds"),
             "{role}: only the reservation may stop the payment, got: {err}"
@@ -738,10 +830,13 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         );
     }
 
-    // Before SignDepositTx there is no deposit to publish or to follow. (Every protocol error
-    // is INTERNAL until RD-22 gives them precise codes.)
+    // Before SignDepositTx there is no deposit to publish or to follow: a call out of order,
+    // which nothing applied and a retry does not fix (ADR-0009 D3).
     let refused = |err: tonic::Status, what: &str| {
-        assert_eq!(err.code(), Code::Internal, "{what}, got: {err}");
+        assert_eq!(err.code(), Code::FailedPrecondition, "{what}, got: {err}");
+        let detail = rpc::error::detail(&err).expect("every handler status has a detail");
+        assert_eq!(detail.reason(), Reason::IllegalState, "{what}");
+        assert_eq!(detail.outcome(), Outcome::NotAppliedPermanent, "{what}");
         assert!(
             err.message().contains("access denied"),
             "{what}, got: {err}"
@@ -773,7 +868,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         })
         .await
         .expect_err("no such trade");
-    assert_eq!(err.code(), Code::NotFound, "got: {err}");
+    assert_reason(&err, Reason::TradeNotFound);
 
     // --- GetPartialSignatures ---
     assert_eq!(
@@ -811,7 +906,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         .get_partial_signatures(partial_sigs_request(&non_taproot))
         .await
         .expect_err("a P2WPKH peer payout address");
-    assert_eq!(err.code(), Code::InvalidArgument, "got: {err}");
+    assert_reason(&err, Reason::InvalidPeerData);
     assert_eq!(err.message(), "peer address is not P2TR", "got: {err}");
     let seller_sigs: PartialSignaturesMessage = seller
         .musig
@@ -907,7 +1002,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         })
         .await
         .expect_err("the node must reject an invalid signature");
-    assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+    assert_reason(&err, Reason::BroadcastRejected);
     let buyer_utxos = buyer.utxos().await?;
     for (coin, _) in &buyer_inputs {
         assert!(
@@ -1110,6 +1205,17 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         swap_tx: None,
         penalty_tx_fee_rate: None,
     };
+    // A malformed share is refused before the Penalty Tx fee rate is set, so the real close
+    // with the default fee rate is no conflict afterwards (test-engineer-r1).
+    let err = buyer
+        .musig
+        .close_trade(CloseTradeRequest {
+            penalty_tx_fee_rate: Some(2000),
+            ..close_request(Some(vec![1; 31]))
+        })
+        .await
+        .expect_err("a 31-byte key share");
+    assert_reason(&err, Reason::InvalidPeerData);
     if ending == Ending::SwapOnChain {
         let buyer_payout = OutPoint::new(deposit_txid, buyer_payout_vout);
         return swap_on_chain(
@@ -1128,7 +1234,8 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         .close_trade(close_request(Some(vec![1; 32])))
         .await
         .expect_err("a wrong peer key share must be refused");
-    // The protocol error's text: its status code is INTERNAL, like every protocol error (RD-22).
+    // The peer handed over a share that does not fit: its data, refused for good.
+    assert_reason(&err, Reason::InvalidPeerData);
     assert!(err.message().contains("key mismatch"), "got: {err}");
     let buyer_close = buyer
         .musig
@@ -1246,19 +1353,19 @@ async fn trade_rpcs_without_an_open_wallet_fail_precondition() -> anyhow::Result
     };
 
     // No trade wallet configured at all (musigd without --wallet-dir).
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let server = tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(MusigServer::new(MusigImpl::default()))
-            .serve_with_incoming(TcpIncoming::from(listener)),
-    );
-    let mut client = MusigClient::connect(format!("http://{addr}")).await?;
+    let (channel, server) = serve_authenticated(Services {
+        musig: MusigImpl::default(),
+        daemon: DaemonImpl::new(Network::Regtest, InstanceId::generate(), None),
+        wallet: None,
+        legacy_wallet: None,
+    })
+    .await?;
+    let mut client = MusigClient::new(channel);
     let err = client
         .init_trade(init.clone())
         .await
         .expect_err("no wallet, no trade");
-    assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+    assert_reason(&err, Reason::TradeWalletNotConfigured);
     server.abort();
 
     // A wallet service whose wallet has not been opened yet.
@@ -1273,7 +1380,7 @@ async fn trade_rpcs_without_an_open_wallet_fail_precondition() -> anyhow::Result
         .init_trade(init.clone())
         .await
         .expect_err("wallet not open, no trade");
-    assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+    assert_reason(&err, Reason::WalletNotOpen);
 
     // Open, but with no chain to sync with, the wallet never learns the block height, so no
     // trade can start on it. An empty trade id is refused before that.
@@ -1286,13 +1393,13 @@ async fn trade_rpcs_without_an_open_wallet_fail_precondition() -> anyhow::Result
         })
         .await
         .expect_err("a trade needs an id");
-    assert_eq!(err.code(), Code::InvalidArgument, "got: {err}");
+    assert_reason(&err, Reason::InvalidRequest);
     let err = daemon
         .musig
         .init_trade(init)
         .await
         .expect_err("no chain, no block height, no trade");
-    assert_eq!(err.code(), Code::Unavailable, "got: {err}");
+    assert_reason(&err, Reason::DaemonNotReady);
     daemon.stop();
     Ok(())
 }
@@ -1308,6 +1415,9 @@ async fn trades_are_refused_on_mainnet_even_with_an_open_wallet() -> anyhow::Res
     ));
     let mut daemon = Daemon::start(service).await?;
     daemon.open_wallet().await?;
+    let readiness = daemon.readiness().await?;
+    assert!(readiness.wallet_open, "{readiness:?}");
+    assert!(!readiness.trades_allowed, "{readiness:?}");
 
     let err = daemon
         .musig
@@ -1317,7 +1427,7 @@ async fn trades_are_refused_on_mainnet_even_with_an_open_wallet() -> anyhow::Res
         })
         .await
         .expect_err("no trades on mainnet");
-    assert_eq!(err.code(), Code::FailedPrecondition, "got: {err}");
+    assert_reason(&err, Reason::TradesDisabledOnNetwork);
     assert!(
         err.message().contains("disabled on bitcoin"),
         "must not be mistaken for a closed wallet, got: {err}"
@@ -1507,7 +1617,7 @@ async fn swap_on_chain(
 
     // A reorg of the Swap Tx after the buyer closed on it: the spend leaves the status, the
     // closed trade stays closed, and the Swap Tx back in a block is handled again without harm.
-    let confirmed = |mut wallet: WalletClient<Channel>| async move {
+    let confirmed = |mut wallet: WalletClient<AuthChannel>| async move {
         anyhow::Ok(
             wallet
                 .get_balance(GetBalanceRequest {})

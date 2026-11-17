@@ -737,7 +737,8 @@ public class BmpWalletEndToEndIntegrationTest {
     private void startMusigd() throws IOException {
         musigd = MusigdProcess.start(MUSIGD_PORT, node.getRpcUrl(), node.getRpcUser(),
                 node.getRpcPass(), testenvServer.getP2pAddr(), POLL_SECONDS, walletDir);
-        channel = ManagedChannelBuilder.forAddress("127.0.0.1", MUSIGD_PORT).usePlaintext().build();
+        channel = ManagedChannelBuilder.forAddress("127.0.0.1", MUSIGD_PORT).usePlaintext()
+                .intercept(musigd.authInterceptor()).build();
         stub = WalletGrpc.newBlockingStub(channel);
     }
 

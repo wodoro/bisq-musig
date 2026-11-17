@@ -1,21 +1,25 @@
+use std::path::PathBuf;
+
 use bdk_wallet::bitcoin::hashes::{Hash as _, sha256d};
 use bdk_wallet::serde_json;
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt as _;
+use rpc::auth::{BearerAuth, Cookie};
 use rpc::pb::walletrpc::wallet_client::WalletClient;
 use rpc::pb::walletrpc::{
     ConfRequest, ListUnspentRequest, NewAddressRequest, WalletBalanceRequest,
 };
 use tonic::Request;
+use tonic::transport::Channel;
 
 #[derive(Debug, Parser)]
 #[command(version, about, long_about = None)]
 #[command(propagate_version = true)]
-#[expect(clippy::doc_markdown, reason = "doc comments are used verbatim by Clap and not intended to be markdown")]
 struct Cli {
-    /// The port of the MuSig daemon
-    #[arg(short, long, default_value_t = 50051)]
-    port: u16,
+    /// The cookie file musigd wrote into its --data-dir, which names its port and token. The
+    /// daemon must run with --dev-legacy-wallet-rpc.
+    #[arg(long)]
+    cookie: PathBuf,
     #[command(subcommand)]
     commands: Commands,
 }
@@ -36,7 +40,11 @@ enum Commands {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli: Cli = Cli::parse();
 
-    let mut client = WalletClient::connect(format!("http://127.0.0.1:{}", cli.port)).await?;
+    let cookie = Cookie::read(&cli.cookie)?;
+    let channel = Channel::from_shared(format!("http://127.0.0.1:{}", cookie.port))?
+        .connect()
+        .await?;
+    let mut client = WalletClient::with_interceptor(channel, BearerAuth::new(&cookie.token));
 
     match cli.commands {
         Commands::WalletBalance => {

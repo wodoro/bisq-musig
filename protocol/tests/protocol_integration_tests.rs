@@ -7,7 +7,9 @@ use bitcoin::{Amount, FeeRate, Network, TapSighashType, XOnlyPublicKey};
 use bmp_tracing::tracing;
 use musig2::KeyAggContext;
 use musig2::secp::{Point, Scalar};
-use protocol::protocol_musig_adaptor::{BMPContext, BMPProtocol, BoxedTradeWallet, ProtocolRole};
+use protocol::protocol_musig_adaptor::{
+    BMPContext, BMPProtocol, BoxedTradeWallet, ProtocolRole, Round1Parameter,
+};
 use protocol::script_paths::{deposit_payout_descriptor, deposit_payout_tap_tree};
 use protocol::transaction::{CustomPayoutTxBuilder, TransactionExt as _};
 use testenv::TestEnv;
@@ -145,6 +147,47 @@ fn initial_tx_creation(env: &mut TestEnv) -> anyhow::Result<(BMPProtocol, BMPPro
     // done -----------------------------
     env.mine_block()?;
     Ok((alice, bob))
+}
+
+/// A round called twice or out of order was an `assert!` panic (RW-21), and so was a peer that
+/// sends the same point for P' and Q'. A refused peer message does not use up the round.
+#[test]
+fn a_round_out_of_order_is_an_error_not_a_panic() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    let mut party = |role| -> anyhow::Result<BMPProtocol> {
+        let context = BMPContext::new(
+            Box::new(env.new_testchain()?),
+            funded_wallet(&mut env),
+            role,
+            Amount::from_btc(1.4)?,
+            Amount::from_btc(0.2)?,
+        )?;
+        BMPProtocol::new(context)
+    };
+    let mut alice = party(ProtocolRole::Seller)?;
+    let mut bob = party(ProtocolRole::Buyer)?;
+    let mut other_bob = party(ProtocolRole::Buyer)?;
+
+    assert!(
+        alice.round2(bob.round1()?).is_err(),
+        "round 2 before round 1"
+    );
+    alice.round1()?;
+    assert!(alice.round1().is_err(), "round 1 again");
+
+    let same_point = other_bob.round1()?;
+    let same_point = Round1Parameter {
+        q_a: same_point.p_a,
+        ..same_point
+    };
+    assert!(
+        alice.round2(same_point).is_err(),
+        "the same point for P' and Q'"
+    );
+    let mut good_bob = party(ProtocolRole::Buyer)?;
+    alice.round2(good_bob.round1()?)?;
+    assert!(alice.round1().is_err(), "round 1 after round 2");
+    Ok(())
 }
 
 #[test]

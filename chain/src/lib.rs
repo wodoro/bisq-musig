@@ -30,6 +30,45 @@ pub enum SyncError {
     Shutdown(#[from] bdk_kyoto::ClientError),
 }
 
+/// A `--wallet-peer` that is not `host:port`.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeerAddressError {
+    #[error("peer {0:?} is not host:port")]
+    MissingPort(String),
+    #[error("peer {0:?} has no host")]
+    MissingHost(String),
+    #[error("peer {peer:?} has an invalid port: {source}")]
+    InvalidPort {
+        peer: String,
+        source: std::num::ParseIntError,
+    },
+}
+
+fn parse_peer(peer: &str) -> Result<TrustedPeer, PeerAddressError> {
+    // IP literal with port (v4 or bracketed v6): no hostname handling needed
+    if let Ok(addr) = peer.parse::<SocketAddr>() {
+        return Ok(TrustedPeer::from_socket_addr(addr));
+    }
+    let (host, port) = peer
+        .rsplit_once(':')
+        .ok_or_else(|| PeerAddressError::MissingPort(peer.to_owned()))?;
+    if host.is_empty() {
+        return Err(PeerAddressError::MissingHost(peer.to_owned()));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|source| PeerAddressError::InvalidPort {
+            peer: peer.to_owned(),
+            source,
+        })?;
+    Ok(if host.eq_ignore_ascii_case("localhost") {
+        TrustedPeer::from_socket_addr(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port))
+    } else {
+        TrustedPeer::from_hostname(host, port)
+    })
+}
+
 #[derive(Debug, Error)]
 #[error(transparent)]
 #[non_exhaustive]
@@ -102,33 +141,16 @@ impl CBFScanner {
 
     /// Builds a scanner from plain `host:port` peer addresses, so callers don't need to depend
     /// on `bdk_kyoto` just to name a peer.
-    pub fn from_hostnames(hostnames: &[String]) -> Self {
-        Self::new(
-            hostnames
-                .iter()
-                .map(|peer| {
-                    let peer = peer.trim();
-
-                    // IP literal with port (v4 or bracketed v6): no hostname handling needed
-                    if let Ok(addr) = peer.parse::<SocketAddr>() {
-                        return TrustedPeer::from_socket_addr(addr);
-                    }
-
-                    let (host, port) = peer
-                        .rsplit_once(':')
-                        .unwrap_or_else(|| panic!("Missing host or port in peer {peer:?}"));
-                    let port: u16 = port
-                        .parse()
-                        .unwrap_or_else(|e| panic!("Invalid port in peer {peer:?}: {e}"));
-
-                    if host.eq_ignore_ascii_case("localhost") {
-                        TrustedPeer::from_socket_addr(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port))
-                    } else {
-                        TrustedPeer::from_hostname(host, port)
-                    }
-                })
-                .collect(),
-        )
+    ///
+    /// # Errors
+    /// If a peer has no host or no valid port. The peers come from the command line, so a typo
+    /// must stop the start with a message, not a panic.
+    pub fn from_hostnames(hostnames: &[String]) -> Result<Self, PeerAddressError> {
+        hostnames
+            .iter()
+            .map(|peer| parse_peer(peer.trim()))
+            .collect::<Result<_, _>>()
+            .map(Self::new)
     }
 
     async fn traces(
@@ -180,12 +202,53 @@ impl CBFScanner {
         let client = client.start();
         let requester = client.requester();
         // Updates are grouped with the `DescriptorId` of the public, external descriptor.
-        let updates = update_subscriber
-            .updates()
-            .await?
-            .collect::<BTreeMap<_, _>>();
-
-        requester.shutdown()?;
+        let updates = update_subscriber.updates().await;
+        // Shut the client down on every path, so that a failed sync leaves no node running.
+        let shutdown = requester.shutdown();
+        let updates = updates?.collect::<BTreeMap<_, _>>();
+        shutdown?;
         Ok(updates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peers(list: &[&str]) -> Result<usize, PeerAddressError> {
+        let list: Vec<String> = list.iter().map(|&p| p.to_owned()).collect();
+        CBFScanner::from_hostnames(&list).map(|scanner| scanner.peers.len())
+    }
+
+    #[test]
+    fn peers_are_parsed_from_host_and_port() {
+        assert_eq!(
+            peers(&[
+                "127.0.0.1:18444",
+                " [::1]:8333 ",
+                "localhost:18444",
+                "node.example:8333"
+            ]),
+            Ok(4)
+        );
+        assert_eq!(peers(&[]), Ok(0));
+    }
+
+    #[test]
+    fn a_malformed_peer_is_an_error_not_a_panic() {
+        assert_eq!(
+            peers(&["127.0.0.1:18444", "node.example"]),
+            Err(PeerAddressError::MissingPort("node.example".to_owned()))
+        );
+        assert_eq!(
+            peers(&[":8333"]),
+            Err(PeerAddressError::MissingHost(":8333".to_owned()))
+        );
+        for bad in ["node.example:", "node.example:port", "node.example:70000"] {
+            assert!(
+                matches!(peers(&[bad]), Err(PeerAddressError::InvalidPort { .. })),
+                "{bad}"
+            );
+        }
     }
 }

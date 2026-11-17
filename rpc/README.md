@@ -10,10 +10,32 @@ them by `build.rs` (into `src/pb`), the Java code by Maven. The server hosts the
 | `bmp_protocol.BmpProtocolService`     | `bmp_protocol.proto` | Round-based (`Initialize`, `ExecuteRound1`…`5`) interface onto the `protocol` crate's `BMPProtocol`                            |
 | `walletrpc.Wallet`                    | `wallet.proto`       | Experimental wallet and chain notification API, used by `musig-cli`                                                            |
 | `wallet.Wallet`                       | `bmp_wallet.proto`   | Bisq2-facing wallet API backed by a persistent `BMPWallet`; derived from bisq2's own `wallet.proto` (see below)                 |
+| `musigd.Daemon`                       | `daemon.proto`       | `GetInfo`: API and daemon version, network, supported protocol versions, instance id and readiness (ADR-0009 D5)               |
 
-`musigd` serves `Musig` and `walletrpc.Wallet` always, and `wallet.Wallet` when started with `--wallet-dir`. Without `--wallet-dir`, `Musig` refuses every trade.
-`BmpProtocolService` is currently only served by the test daemon in [tests/test_bmp_service.rs](tests/test_bmp_service.rs)
-(see [Integration tests](#integration-tests-using-testenv-crate)).
+`musigd` serves `Musig` and `musigd.Daemon` always, `wallet.Wallet` when started with `--wallet-dir`, and the legacy
+`walletrpc.Wallet` only with the developer flag `--dev-legacy-wallet-rpc`. Without `--wallet-dir`, `Musig` refuses every
+trade. `BmpProtocolService` is never served by `musigd`, only by the test daemon in
+[tests/test_bmp_service.rs](tests/test_bmp_service.rs) (see [Integration tests](#integration-tests-using-testenv-crate)).
+
+#### Authentication, cookie and errors (ADR-0009)
+
+`musigd` listens only on `127.0.0.1`. Every call of every service must carry the header `authorization: Bearer <token>`; without it, or with another token, the call fails with `UNAUTHENTICATED` before any handler runs. The token is fresh on every start. After binding its port, `musigd` writes `musigd.cookie` into its `--data-dir` (created owner-only, 0700; an existing directory must be empty or one `musigd` used before, and not a link), owner-only (0600), one `key=value` per line:
+
+```
+version=1
+pid=<musigd pid>
+port=<bound port>
+instance-id=<32 hex digits, new on every start>
+token=<64 hex digits>
+```
+
+A clean exit removes the cookie, and a cookie left by a killed run is removed as soon as the next run holds the lock. Only one `musigd` runs per data directory (`musigd.lock`). Exit codes: 0 clean, 1 other failure (a restart can help: a port in use, a cookie that cannot be written, an I/O error), 75 data directory in use, 78 configuration or usage error (65 is reserved for a refused data format). With `--owner-pid <pid>` the daemon exits within 5 s once that process has ended, also when it was killed; steps still running get 3 s to finish. The owner must be the daemon's parent, except on Linux; `--owner-pid` is not supported on Windows yet (exit 78), where the owner-only modes are not applied either. With `--log-file` it appends its log to an owner-only file (not a link) instead of writing to stdout; with `RUST_LOG=off` nothing is logged and the file is not written. Whatever `RUST_LOG` says, the gRPC transport crates (`h2`, `hyper`, `hyper_util`, `tonic`, `tower`) log at `info` at most, as their debug output can hold the token.
+
+Every error carries a `google.rpc.Status` in the `grpc-status-details-bin` trailer with one
+`musigd.ErrorDetail` (`daemon.proto`): a `reason`, and an `outcome` that says whether the call had no effect and may
+be retried (`NOT_APPLIED_RETRYABLE`), had no effect and must not be retried as is (`NOT_APPLIED_PERMANENT`), or may
+have taken effect (`MAYBE_APPLIED`). A trade step that completed is not run again: the identical request returns the
+stored response, and a request that differs in a used field fails with `CONFLICTING_REPLAY`.
 
 #### Trade protocol (`Musig` service)
 
@@ -47,10 +69,7 @@ tx confidence notifications, etc. (only partially implemented). Run `cargo run -
 A non-interactive Java test gRPC client has also been written to query the UTXO set, then open an RPC stream for each
 UTXO and listen for confidence updates (confirmations, reorgs, etc.), running for a few seconds.
 
-This wallet is currently just hardwired to use _regtest_ with a fixed descriptor, without persistence. It uses the
-`bdk_bitcoind_rpc` crate to talk to a `bitcoind` instance via JSON-RPC, by default at `http://localhost:18443`
-(`--bitcoin-rpc-url`), authenticated with `--bitcoin-rpc-user` / `--bitcoin-rpc-pass` if given. It does a full scan
-once upon startup, then polls once per second. A `bitcoind` regtest instance may be started up as follows:
+This wallet is currently just hardwired to use _regtest_ with a fixed descriptor, without persistence. It uses the `bdk_bitcoind_rpc` crate to talk to a `bitcoind` instance via JSON-RPC, by default at `http://localhost:18443` (`--bitcoin-rpc-url`, which must not hold credentials), authenticated with the `user:password` line of `--bitcoin-rpc-credentials-file` if given (such as the node's `.cookie` file; no password on the command line). `musigd` warns when that file can be read by other users, and when credentials go to a host that is not loopback, as basic authentication sends them readable. It is served only with `--dev-legacy-wallet-rpc`. It does a full scan once upon startup, then polls once per second. A `bitcoind` regtest instance may be started up as follows:
 
 ```sh
 bitcoind -regtest -prune=0 -txindex=1 -blockfilterindex=1 -peerblockfilters=1 -server \
@@ -83,8 +102,8 @@ into bisq2; until then, bisq2's `WalletGrpcClient` needs matching changes to tal
 
 ### Building and running the code
 
-The Rust gRPC server listens on localhost port 50051 by default (`--port`). See `cargo run --bin musigd -- --help` for
-all options.
+The Rust gRPC server listens on 127.0.0.1 port 50051 by default (`--port`, 0 for any free port). `--data-dir` is
+required. See `cargo run --bin musigd -- --help` for all options.
 
 1. To successfully build the Rust server, the `protoc` compiler must be installed separately. Make sure it is on the
    current path, or the `PROTOC` environment variable is set to the path of the binary. It can be installed with your
@@ -95,23 +114,28 @@ all options.
 2. To build and run the Rust server, run:
 
 ```sh
-cargo run --bin musigd
+cargo run --bin musigd -- --data-dir /tmp/musigd
 ```
 
 or, to also serve the Bisq2-facing wallet:
 
 ```sh
-cargo run --bin musigd -- --wallet-dir /tmp/bmp-wallet --wallet-peer 127.0.0.1:18444 \
-  --bitcoin-rpc-user bitcoin --bitcoin-rpc-pass bitcoin
+(umask 077 && printf 'bitcoin:bitcoin\n' > /tmp/bitcoind-rpc.credentials)
+cargo run --bin musigd -- --data-dir /tmp/musigd --wallet-dir /tmp/bmp-wallet --wallet-peer 127.0.0.1:18444 \
+  --bitcoin-rpc-credentials-file /tmp/bitcoind-rpc.credentials
 ```
 
 3. To build and run the Rust wallet CLI client (default-run), just run:
 
 ```sh
-cargo run -- wallet-balance
+cargo run -- --cookie /tmp/musigd/musigd.cookie wallet-balance
 ```
 
-The following Java clients are run from this directory (`rpc`):
+It talks to the legacy `walletrpc.Wallet` service, so `musigd` must run with `--dev-legacy-wallet-rpc`.
+
+The following Java clients are run from this directory (`rpc`). The standalone clients of steps 5 and 6 do not send
+the `musigd` token yet, so they fail with `UNAUTHENTICATED` until they read the cookie; the integration tests below
+launch `musigd` themselves and do (`MusigdProcess`).
 
 4. The Java gRPC test client `TradeProtocolClient` (`mvn install exec:java`) does not work with the current `Musig` service. It plays both traders against one daemon without funding a wallet, so its trades fail at `InitTrade` or `GetNonceShares`, and it waits for confirmation streams that now only end when the client drops them. Until it is adapted, [tests/test_trade_e2e.rs](tests/test_trade_e2e.rs) shows how to drive a trade, with one daemon and one funded wallet per trader.
 

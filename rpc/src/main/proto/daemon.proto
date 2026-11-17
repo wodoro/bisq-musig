@@ -1,0 +1,163 @@
+/*
+ * This file is part of Bisq.
+ *
+ * Bisq is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or (at
+ * your option) any later version.
+ *
+ * Bisq is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
+ * License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Bisq. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+syntax = "proto3";
+
+// The daemon itself (ADR-0009 D3 and D5): who it is, whether it is ready, and the typed detail
+// that every error status of every musigd service carries. bisq2 copies this file unchanged.
+package musigd;
+option java_package = "bisq.musigd.protobuf";
+option java_multiple_files = true;
+
+service Daemon {
+  // The first call on every new channel: bisq2 sends nothing else until the instance id equals
+  // the cookie's and the API, network and protocol version checks pass.
+  rpc GetInfo (GetInfoRequest) returns (GetInfoResponse);
+}
+
+message GetInfoRequest {
+}
+
+message GetInfoResponse {
+  // The daemon API version, separate from the trade protocol version. The major changes on any
+  // breaking proto change, the minor on additions, including a new error reason.
+  uint32 apiMajor = 1;
+  uint32 apiMinor = 2;
+  string daemonVersion = 3;
+  // The source commit of the build, or empty if the build did not record one.
+  string daemonCommit = 4;
+  // The network of the trade wallet, which every trade of this daemon runs on.
+  Network network = 5;
+  // The bisq2 MuSigProtocol.VERSION values this daemon can trade with.
+  repeated string supportedProtocolVersions = 6;
+  // 16 random bytes, new on every start, also written to the cookie: a different value means
+  // the daemon restarted and lost or reloaded its state.
+  bytes instanceId = 7;
+  Readiness readiness = 8;
+}
+
+message Readiness {
+  // musigd was started with a trade wallet (--wallet-dir).
+  bool tradeWalletConfigured = 1;
+  // The wallet was opened with OpenOrCreateWallet.
+  bool walletOpen = 2;
+  // The wallet finished its first chain sync, so it knows the tip height. It has synced once: it
+  // stays true while later syncs fail, so it says nothing about how recent the tip is. Always
+  // false without a chain source (--wallet-peer).
+  bool chainSynced = 3;
+  // Trades may run on the network of the trade wallet.
+  bool tradesAllowed = 4;
+}
+
+enum Network {
+  NETWORK_UNSPECIFIED = 0;
+  NETWORK_MAINNET = 1;
+  NETWORK_TESTNET3 = 2;
+  NETWORK_TESTNET4 = 3;
+  NETWORK_SIGNET = 4;
+  NETWORK_REGTEST = 5;
+}
+
+// Carried in a google.rpc.Status in the grpc-status-details-bin trailer of every non-OK status a
+// musigd handler or the authentication check produces. Statuses that the gRPC library itself
+// produces (UNIMPLEMENTED, decode and size failures) carry none.
+message ErrorDetail {
+  Reason reason = 1;
+  Outcome outcome = 2;
+  // The tip height from which a submit succeeds (TX_NOT_YET_VALID); absent while unknown.
+  optional uint32 retryAtTip = 3;
+  // The transaction the error is about, as a hex txid.
+  optional string txid = 4;
+  // The request field the error is about.
+  optional string field = 5;
+  // A fixed reason name for a quarantined trade, such as "lock poisoned".
+  optional string cause = 6;
+}
+
+enum Outcome {
+  // Unknown to the client: treat as OUTCOME_MAYBE_APPLIED.
+  OUTCOME_UNSPECIFIED = 0;
+  // Nothing was applied and the unchanged request fails again.
+  OUTCOME_NOT_APPLIED_PERMANENT = 1;
+  // Nothing was applied and the unchanged request can succeed once the named condition changes.
+  OUTCOME_NOT_APPLIED_RETRYABLE = 2;
+  // For both NOT_APPLIED outcomes of a trade step, "nothing" is what the identical request would
+  // see: a step that fails part way may keep some of the values it set, which the identical retry
+  // sets again without conflict, but a retry that changes such a value can be refused with
+  // ILLEGAL_STATE. Steps that leave nothing behind on failure wait for ADR-0004 (INV-0009-30).
+  // The request may have taken effect: reconcile before any other request.
+  OUTCOME_MAYBE_APPLIED = 3;
+}
+
+// The reasons of API 1.0 (ADR-0009 D3 table). Numbers are never reused; a new reason is a minor
+// API change, and a client decides an unknown reason by its outcome.
+enum Reason {
+  REASON_UNSPECIFIED = 0;
+  // UNAVAILABLE, retryable
+  REASON_STORE_LOCKED = 1;
+  REASON_DAEMON_NOT_READY = 2;
+  REASON_CHAIN_BACKEND_UNAVAILABLE = 3;
+  REASON_SHUTTING_DOWN = 4;
+  // UNAUTHENTICATED, retryable after a cookie re-read
+  REASON_UNAUTHENTICATED = 5;
+  // FAILED_PRECONDITION, retryable
+  REASON_WALLET_NOT_OPEN = 6;
+  REASON_TX_NOT_YET_VALID = 7;
+  REASON_INSUFFICIENT_FUNDS = 8;
+  REASON_FEE_ESTIMATE_STALE = 9;
+  REASON_TRADE_UNRECONCILED = 10;
+  // FAILED_PRECONDITION, permanent
+  REASON_ILLEGAL_STATE = 11;
+  REASON_CONFLICTING_REPLAY = 12;
+  REASON_SETUP_ABORTED = 13;
+  REASON_TRADE_DEGRADED = 14;
+  // A fault (a panic) left the trade in an unknown state: every later call on the trade gets this
+  // until a restart, which loses the in-memory trade (ADR-0004). Other trades go on.
+  REASON_TRADE_QUARANTINED = 15;
+  REASON_FEE_TOO_LOW = 16;
+  REASON_FEE_RATE_MISMATCH = 17;
+  REASON_PAYOUT_NOT_BUILDABLE = 18;
+  REASON_INPUTS_SPENT = 19;
+  REASON_TX_ALREADY_CONFIRMED = 20;
+  REASON_BROADCAST_REJECTED = 21;
+  REASON_TRADE_WALLET_NOT_CONFIGURED = 22;
+  REASON_TRADES_DISABLED_ON_NETWORK = 23;
+  REASON_PROTOCOL_VERSION_UNSUPPORTED = 24;
+  // INVALID_ARGUMENT, permanent
+  REASON_INVALID_REQUEST = 25;
+  REASON_INVALID_PEER_DATA = 26;
+  REASON_PEER_SIGNATURE_INVALID = 27;
+  REASON_PEER_PSBT_INVALID = 28;
+  REASON_INVALID_RECEIVER_LIST = 29;
+  REASON_INVALID_EVIDENCE = 30;
+  REASON_NONCE_REUSE_REFUSED = 31;
+  REASON_INVALID_TRADE_PARAMETERS = 32;
+  REASON_WEAK_PASSWORD = 33;
+  // NOT_FOUND, permanent
+  REASON_TRADE_NOT_FOUND = 34;
+  REASON_TX_NOT_FOUND = 35;
+  // ALREADY_EXISTS, permanent
+  REASON_TRADE_ALREADY_EXISTS = 36;
+  REASON_WALLET_ALREADY_EXISTS = 37;
+  // PERMISSION_DENIED, permanent
+  REASON_WRONG_PASSWORD = 38;
+  // INTERNAL, maybe applied
+  REASON_INTERNAL_ERROR = 39;
+  REASON_STORE_FAILURE = 40;
+  REASON_BROADCAST_FAILED = 41;
+  REASON_RECORD_FAILED = 42;
+}

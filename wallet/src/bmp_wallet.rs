@@ -585,8 +585,8 @@ impl BMPWallet {
 
         Connection::init(
             &mut db,
-            Some(Self::IMPORTED_KEYS_TABLE_NAME),
-            Some(Self::SEEDS_TABLE_NAME),
+            Self::IMPORTED_KEYS_TABLE_NAME,
+            Self::SEEDS_TABLE_NAME,
         )?;
 
         let capacity =
