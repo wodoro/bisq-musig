@@ -13,13 +13,13 @@ use musig2::{PartialSignature, PubNonce};
 use protocol::chain_watch::{ESCROW_VOUT, Party, TradeTxids};
 use protocol::multisig::{KeyCtx, KeyPair, PointExt as _, SigCtx};
 use protocol::receiver::{REDIRECT_TX_EXTRA_OUTPUTS, Receiver, ReceiverList};
-use protocol::script_paths;
 use protocol::state::{ClosureType, TradeErrorState, TradeState};
+use protocol::timelocks::{self, NetworkProfile, TimelockParams, TimingPolicy};
 use protocol::transaction::{
-    self, ANCHOR_AMOUNT, ClaimTxBuilder, CustomPayoutTxBuilder, DepositTxBuilder,
-    NetworkParams as _, PenaltyTxBuilder, RedirectTxBuilder, SwapTxBuilder, TransactionErrorKind,
-    TransactionExt as _, WarningTxBuilder,
+    self, ANCHOR_AMOUNT, ClaimTxBuilder, CustomPayoutTxBuilder, DepositTxBuilder, PenaltyTxBuilder,
+    RedirectTxBuilder, SwapTxBuilder, TransactionErrorKind, TransactionExt as _, WarningTxBuilder,
 };
+use protocol::{fees, script_paths};
 use thiserror::Error;
 use tracing::{info, instrument, warn};
 use wallet::error::WalletErrorKind;
@@ -76,6 +76,11 @@ pub struct TradeModel {
     /// The wallet tip when the trade was created. No tx of the trade is in a block below it, so
     /// a reloaded trade is watched from there.
     start_height: u32,
+    /// The lock values of the trade, fixed when it is created and restored from its record, never
+    /// from the profile of the running binary (ADR-0002 D3 (e)).
+    timelocks: TimelockParams,
+    /// When the trade acts on a Warning Tx (ADR-0002 D5): a local policy, not part of any tx.
+    timing: TimingPolicy,
     keys: Keys,
     deposit_tx: DepositTx,
     swap_tx: SwapTx,
@@ -232,6 +237,30 @@ macro_rules! access {
 
 impl TradeModel {
     pub fn new(trade_id: String, my_role: Role, network: Network) -> Self {
+        Self::with_profile(trade_id, my_role, network, timelocks::profile(network))
+    }
+
+    /// A trade with other lock values than the profile of its network, for tests only (ADR-0002
+    /// D3 (f)). The values must still keep the bounds.
+    #[cfg(test)]
+    pub(crate) fn with_timelocks(
+        trade_id: String,
+        my_role: Role,
+        network: Network,
+        profile: NetworkProfile,
+    ) -> Result<Self, timelocks::TimelockError> {
+        profile.timelocks.check()?;
+        profile.timing.check(&profile.timelocks)?;
+        Ok(Self::with_profile(trade_id, my_role, network, profile))
+    }
+
+    fn with_profile(
+        trade_id: String,
+        my_role: Role,
+        network: Network,
+        profile: NetworkProfile,
+    ) -> Self {
+        let timelocks = profile.timelocks;
         let mut trade_model = Self {
             trade_id,
             my_role,
@@ -239,6 +268,8 @@ impl TradeModel {
             state: TradeState::default(),
             error_state: None,
             start_height: 0,
+            timelocks,
+            timing: profile.timing,
             keys: Keys::default(),
             deposit_tx: DepositTx::default(),
             swap_tx: SwapTx::default(),
@@ -248,9 +279,9 @@ impl TradeModel {
             seller_txs: ArbitrationTxs::default(),
         };
         for txs in [&mut trade_model.buyer_txs, &mut trade_model.seller_txs] {
-            txs.warning.builder.set_lock_time(network.warning_lock_time());
-            txs.redirect.builder.set_lock_time(network.redirect_lock_time());
-            txs.claim.builder.set_lock_time(network.claim_lock_time());
+            txs.warning.builder.set_lock_time(timelocks.warning_lock_time());
+            txs.redirect.builder.set_lock_time(timelocks.redirect_lock_time());
+            txs.claim.builder.set_lock_time(timelocks.claim_lock_time());
         }
         trade_model.swap_tx.builder.disable_lock_time();
         trade_model.penalty_tx.builder.disable_lock_time();
@@ -264,6 +295,11 @@ impl TradeModel {
 
     pub const fn network(&self) -> Network {
         self.network
+    }
+
+    /// The lock values of the trade: its network's profile, or those of its stored record.
+    pub const fn timelocks(&self) -> TimelockParams {
+        self.timelocks
     }
 
     pub const fn state(&self) -> TradeState {
@@ -486,8 +522,9 @@ impl TradeModel {
             .seller_input_sig_ctx
             .try_set_tweaked_key_ctx(seller_payout_tweaked_key_ctx)?;
 
+        let claim_lock_time = self.timelocks.claim_lock_time();
         let [buyer_claim_merkle_root, seller_claim_merkle_root] = self.keys.claim_key_shares()?
-            .map(|p| script_paths::warning_escrow_merkle_root(&p.pub_key().to_public_key().into(), network));
+            .map(|p| script_paths::warning_escrow_merkle_root(&p.pub_key().to_public_key().into(), claim_lock_time));
         let buyers_warning_escrow_tweaked_key_ctx = self.keys.seller_payout_ctx.with_taproot_tweak(
             Some(&buyer_claim_merkle_root?))?;
         let sellers_warning_escrow_tweaked_key_ctx = self.keys.buyer_payout_ctx.with_taproot_tweak(
@@ -628,7 +665,45 @@ impl TradeModel {
         self.seller_txs.compute_unsigned_warning_tx(&self.deposit_tx)?;
         self.buyer_txs.compute_unsigned_redirect_and_claim_txs(&self.seller_txs)?;
         self.seller_txs.compute_unsigned_redirect_and_claim_txs(&self.buyer_txs)?;
-        self.check_unsigned_prepared_txs()
+        self.check_unsigned_prepared_txs()?;
+        self.check_presigned_fee_budget()
+    }
+
+    /// The presigned fee budget of ADR-0003 D2 (INV-0003-05), for each trader's Warning Tx: its
+    /// fee plus the larger fee of the two txs that can spend its escrow, the poster's Claim Tx and
+    /// the peer's Redirect Tx, is at most `PRESIGNED_FEE_BUDGET_BPS` of BP + SP. A rate within the
+    /// bounds can still be too high for a small trade; it is refused here, before any partial
+    /// signature is made and so before any secret nonce is consumed. The public nonce shares have
+    /// already gone to the peer by then: BP and SP are known only once the peer's half deposit is.
+    fn check_presigned_fee_budget(&self) -> Result<()> {
+        let deposit = &self.deposit_tx.builder;
+        let total = deposit
+            .buyer_payout()?
+            .prevout
+            .value
+            .checked_add(deposit.seller_payout()?.prevout.value)
+            .ok_or(ProtocolErrorKind::OutOfBounds("deposit amounts"))?;
+        for (poster, peer) in [
+            (&self.buyer_txs, &self.seller_txs),
+            (&self.seller_txs, &self.buyer_txs),
+        ] {
+            let escrow = poster.warning.builder.escrow()?.prevout.value;
+            let warning_fee = fee_of(poster.warning.builder.unsigned_tx()?, total)?;
+            let claim_fee = fee_of(poster.claim.builder.unsigned_tx()?, escrow)?;
+            let redirect_fee = fee_of(peer.redirect.builder.unsigned_tx()?, escrow)?;
+            let fee = warning_fee
+                .checked_add(claim_fee.max(redirect_fee))
+                .ok_or(ProtocolErrorKind::MalformedPreparedTx("fees"))?;
+            fees::check_budget(fee, total, fees::PRESIGNED_FEE_BUDGET_BPS).map_err(
+                |e| match e {
+                    fees::FeeError::BudgetExceeded { fee, budget } => {
+                        ProtocolErrorKind::FeeBudgetExceeded { fee, budget }
+                    }
+                    _ => ProtocolErrorKind::MalformedPreparedTx("fees"),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Several of the outputs are the peer's choice, so check the shape of the prepared txs before
@@ -1344,6 +1419,80 @@ impl TradeModel {
         self.update_state(TradeState::SellerReadyToRelease)
     }
 
+    /// Our signed Warning Tx, with the fee it pays and the index of its anchor.
+    pub fn my_warning_tx(&self) -> Result<OwnWarningTx> {
+        let my_txs = if self.am_buyer() {
+            &self.buyer_txs
+        } else {
+            &self.seller_txs
+        };
+        let builder = &my_txs.warning.builder;
+        let tx = builder.signed_tx()?.clone();
+        let malformed = || ProtocolErrorKind::MalformedPreparedTx("own warning tx");
+        let spent = builder
+            .buyer_input()?
+            .prevout
+            .value
+            .checked_add(builder.seller_input()?.prevout.value)
+            .ok_or_else(malformed)?;
+        let paid = tx
+            .output
+            .iter()
+            .try_fold(Amount::ZERO, |sum, o| sum.checked_add(o.value))
+            .ok_or_else(malformed)?;
+        let fee = spent.checked_sub(paid).ok_or_else(malformed)?;
+        let anchor = builder.anchor_address()?.script_pubkey();
+        let anchor_vout = tx
+            .output
+            .iter()
+            .position(|o| o.script_pubkey == anchor)
+            .and_then(|vout| u32::try_from(vout).ok())
+            .ok_or_else(malformed)?;
+        Ok(OwnWarningTx {
+            tx,
+            spent,
+            fee,
+            anchor_vout,
+        })
+    }
+
+    /// The state our own Warning Tx moves the trade to.
+    const fn my_warning_state(&self) -> TradeState {
+        if self.am_buyer() {
+            TradeState::BuyersWarning
+        } else {
+            TradeState::SellersWarning
+        }
+    }
+
+    /// Whether the trade is in our own Warning state, which
+    /// [`Self::decide_to_post_my_warning_tx`] sets.
+    pub fn posted_my_warning_tx(&self) -> bool {
+        self.state == self.my_warning_state()
+    }
+
+    /// Moves the trade to our own Warning state, from which it never closes normally; the step
+    /// commits it before the Warning Tx leaves (ADR-0004 D3). Refused while an error state is
+    /// set (INV-0004-10) and from every state the order has no edge from, such as once we
+    /// released our key share or the trade closed. A retry in the state is no change.
+    pub fn decide_to_post_my_warning_tx(&mut self) -> Result<()> {
+        if self.error_state.is_some() {
+            return Err(ProtocolErrorKind::InErrorState);
+        }
+        let own = self.my_warning_state();
+        let old_state = self.state;
+        self.update_state(own)?;
+        if self.state != own {
+            // A later state, such as a closure after the Warning: the Warning Tx is no answer.
+            return Err(ProtocolErrorKind::IllegalStateTransition {
+                role: self.my_role,
+                old_state,
+                new_state: own,
+            });
+        }
+        Ok(())
+    }
+
     pub fn close_trade(
         &mut self,
         closure_type: ClosureType,
@@ -1556,20 +1705,18 @@ const _: () = assert!(
     "the buyer would sign a swap sighash it cannot check"
 );
 
-// Provisional bounds for the fee rates and amounts a client passes in (RP-14), until the fee
-// policy ADR (ADR-0003, FEE_RATE_FLOOR) sets them. The lowest rate, 1 sat/vB, is the default
-// minimum relay fee of Bitcoin Core 29, which the test node runs: newer releases relay lower
-// rates, but a prepared tx is signed once at its rate, and nodes that still run the old default
-// would never relay it. The highest, 1,000 sat/vB, is far above any fee market so far and catches
-// unit errors such as sat/vB passed as sat/kvB.
-pub const MIN_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(250);
-pub const MAX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(250_000);
+/// The fee of `tx`, whose inputs are worth `input_value`.
+fn fee_of(tx: &Transaction, input_value: Amount) -> Result<Amount> {
+    tx.output
+        .iter()
+        .try_fold(Amount::ZERO, |sum, o| sum.checked_add(o.value))
+        .and_then(|paid| input_value.checked_sub(paid))
+        .ok_or(ProtocolErrorKind::MalformedPreparedTx("fee"))
+}
 
+/// Every fee rate a client passes in keeps the bounds of ADR-0003 D2 (RP-14).
 fn check_fee_rate(fee_rate: FeeRate) -> Result<FeeRate> {
-    if !(MIN_FEE_RATE..=MAX_FEE_RATE).contains(&fee_rate) {
-        return Err(ProtocolErrorKind::OutOfBounds("fee rate"));
-    }
-    Ok(fee_rate)
+    fees::check_fee_rate(fee_rate).map_err(|_| ProtocolErrorKind::OutOfBounds("fee rate"))
 }
 
 fn check_amount(amount: Amount, name: &'static str) -> Result<Amount> {
@@ -1616,6 +1763,17 @@ fn check_output_key(sig_ctx: &SigCtx, script_pubkey: &Script) -> Result<()> {
 
 type Result<T, E = ProtocolErrorKind> = std::result::Result<T, E>;
 
+/// Our Warning Tx as [`TradeModel::my_warning_tx`] gives it.
+pub struct OwnWarningTx {
+    pub tx: Transaction,
+    /// The value of its two inputs, the deposit escrows.
+    pub spent: Amount,
+    /// The value of its two inputs less its outputs.
+    pub fee: Amount,
+    /// The output a CPFP child spends.
+    pub anchor_vout: u32,
+}
+
 #[derive(Error, Debug)]
 #[error(transparent)]
 #[non_exhaustive]
@@ -1644,6 +1802,13 @@ pub enum ProtocolErrorKind {
     MiswiredSigningContext,
     #[error("unsupported closure type: {0:?}")]
     UnsupportedClosureType(ClosureType),
+    #[error("the trade has an error state")]
+    InErrorState,
+    #[error("the presigned txs would pay {fee} in fees, above their budget of {budget}")]
+    FeeBudgetExceeded {
+        fee: Amount,
+        budget: Amount,
+    },
     #[error("illegal state transition for {role:?}: {old_state} -> {new_state}")]
     IllegalStateTransition {
         role: Role,

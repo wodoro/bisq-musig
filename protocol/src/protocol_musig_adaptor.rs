@@ -18,6 +18,13 @@ use crate::transaction::{
     TransactionExt as _, WarningTxBuilder,
 };
 
+/// The locks of this test-only driver (ADR-0002 D7): small values so that its regtest test runs a
+/// forced close in a few blocks. They are not the locks of a trade, which come from
+/// [`crate::timelocks::profile`]; RP-16 replaces the driver.
+const DRIVER_WARNING_LOCK_TIME: relative::LockTime = relative::LockTime::ZERO;
+const DRIVER_REDIRECT_LOCK_TIME: relative::LockTime = relative::LockTime::from_height(1);
+const DRIVER_CLAIM_LOCK_TIME: relative::LockTime = relative::LockTime::from_height(2);
+
 /// Type-erased wallet handle used by the trade protocol. The concrete wallet may be a
 /// `MemWallet`, a `BMPWallet<Connection>`, or any other type that implements [`ProtocolWalletApi`].
 pub type BoxedTradeWallet = Box<dyn ProtocolWalletApi + Send>;
@@ -387,7 +394,7 @@ impl RedirectTx {
         let receivers = Receiver::compute_receivers_from_shares(receiver_shares, available_amount_msat, fee_rate)
             .ok_or(anyhow::anyhow!("Could not compute receiver list"))?;
 
-        let t1 = relative::LockTime::from_height(1); // TODO: define as const and find a good value
+        let t1 = DRIVER_REDIRECT_LOCK_TIME;
         self.builder
             .set_input(warn_tx.builder.escrow()?)
             .set_receivers(receivers)
@@ -449,7 +456,7 @@ impl ClaimTx {
         self.sig.set_tweaked_key_ctx(tik.with_taproot_tweak(None)?);
         self.sig.init_my_nonce_share()?;
 
-        let t2 = relative::LockTime::from_height(2); // TODO: define as const and find a good value
+        let t2 = DRIVER_CLAIM_LOCK_TIME;
         self.builder
             .set_input(warn_tx.builder.escrow()?)
             .set_payout_address(Address::from_script(self.claim_spend.as_ref().unwrap(), Network::Regtest)?) // TODO: Improve.
@@ -577,7 +584,7 @@ impl WarningTx {
             .set_seller_input(deposit_tx.builder.seller_payout()?.clone())
             .set_escrow_address(key_spend.p2tr_address(Network::Regtest))
             .set_anchor_address(Address::from_script(self.anchor_spend.as_ref().unwrap(), Network::Regtest)?) // TODO: Improve.
-            .set_lock_time(relative::LockTime::ZERO)
+            .set_lock_time(DRIVER_WARNING_LOCK_TIME)
             .set_fee_rate(FeeRate::from_sat_per_vb_u32(10)) // TODO: feerates shall come from pricenodes
             .compute_unsigned_tx()?
             .txid()?;

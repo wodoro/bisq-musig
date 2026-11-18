@@ -17,6 +17,7 @@ use chain::observe::{
 };
 use protocol::chain_watch::FINAL_DEPTH;
 use rpc::chain_backend::CoreRpcChain;
+use rpc::fee_estimate::{ESTIMATE_TARGET_BLOCKS, FeeSource as _};
 use testenv::TestEnv;
 
 fn mature_coin(client: &Client) -> Result<(OutPoint, Amount)> {
@@ -159,6 +160,14 @@ async fn a_spend_is_seen_with_its_tx_undone_by_a_reorg_and_final_at_six_blocks()
     assert_eq!(watcher.sync(&chain).await?.finalised, vec![]);
     env.mine_block()?;
     assert_eq!(watcher.sync(&chain).await?.finalised, vec![key]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_regtest_node_has_no_fee_estimate_and_says_so_without_failing() -> Result<()> {
+    // Why regtest takes a fixed estimate (`fee_estimate::REGTEST_FEE_ESTIMATE`).
+    let (_env, _client, chain) = setup()?;
+    assert_eq!(chain.fetch(ESTIMATE_TARGET_BLOCKS).await, None);
     Ok(())
 }
 

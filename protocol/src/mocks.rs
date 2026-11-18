@@ -180,6 +180,15 @@ impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWallet
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.locked.contains(&utxo)
     }
+
+    fn build_cpfp_child(
+        &mut self,
+        _request: &wallet::cpfp::CpfpRequest<'_>,
+    ) -> wallet::error::Result<Transaction> {
+        Err(WalletErrorKind::Generic(
+            "MockTradeWallet builds no CPFP child: use a test wallet with coins".into(),
+        ))
+    }
 }
 
 //noinspection SpellCheckingInspection

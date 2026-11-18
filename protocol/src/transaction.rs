@@ -20,20 +20,8 @@ use relative::LockTime;
 use thiserror::Error;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
-use crate::psbt;
 use crate::receiver::ReceiverList;
-
-pub const REGTEST_WARNING_LOCK_TIME: LockTime = LockTime::from_height(5);
-pub const REGTEST_CLAIM_LOCK_TIME: LockTime = LockTime::from_height(5);
-
-// TODO: Consider further (also, we may want different delays for fiat & altcoin trades):
-pub const MAINNET_WARNING_LOCK_TIME: LockTime = LockTime::from_height(144 * 10);
-/// One block on every network, so that the Redirect Tx cannot enter the mempool together with
-/// the Warning Tx it spends, which a poster could otherwise use to pin it (ADR-0001 D2,
-/// INV-0001-07). Proposal, release-gated on ADR-0001 open point 1; revert it here.
-pub const REDIRECT_LOCK_TIME: LockTime = LockTime::from_height(1);
-// TODO: Consider further:
-pub const MAINNET_CLAIM_LOCK_TIME: LockTime = LockTime::from_height(144 * 5);
+use crate::{psbt, timelocks};
 
 /// TRUC (BIP 431), so that the Redirect Tx and its fee-bumping child are a package no third
 /// party can pin with a large descendant (ADR-0001 D6 (e), INV-0001-07). Proposal, release-gated
@@ -68,23 +56,20 @@ pub trait NetworkParams {
     fn claim_lock_time(&self) -> LockTime;
 }
 
+/// Reads the profile of the network (ADR-0002): the locks a new trade on the network gets. A
+/// stored trade keeps the locks it was set up with (`TimelockParams` of its record, ADR-0002 D3
+/// (e)), which differ after a profile change, so code for an existing trade must not read these.
 impl NetworkParams for Network {
     fn warning_lock_time(&self) -> LockTime {
-        match self {
-            Self::Regtest => REGTEST_WARNING_LOCK_TIME,
-            _ => MAINNET_WARNING_LOCK_TIME
-        }
+        timelocks::profile(*self).timelocks.warning_lock_time()
     }
 
     fn redirect_lock_time(&self) -> LockTime {
-        REDIRECT_LOCK_TIME
+        timelocks::profile(*self).timelocks.redirect_lock_time()
     }
 
     fn claim_lock_time(&self) -> LockTime {
-        match self {
-            Self::Regtest => REGTEST_CLAIM_LOCK_TIME,
-            _ => MAINNET_CLAIM_LOCK_TIME
-        }
+        timelocks::profile(*self).timelocks.claim_lock_time()
     }
 }
 
@@ -1404,7 +1389,7 @@ mod tests {
             .set_input(warning_tx_builder.escrow()?)
             .set_receivers(fixture.receivers()?.clone())
             .set_anchor_address(fixture.anchor_address()?.clone())
-            .set_lock_time(REDIRECT_LOCK_TIME)
+            .set_lock_time(Network::Regtest.redirect_lock_time())
             .compute_unsigned_tx()?;
         assert_eq!(builder.unsigned_tx()?.input[0].sequence, Sequence(1));
         Ok(())
@@ -1413,7 +1398,8 @@ mod tests {
     //noinspection SpellCheckingInspection
     #[test]
     fn a_redirect_tx_above_the_truc_weight_limit_is_refused_before_signing() -> Result<()> {
-        // INV-0001-07 (D6 (e)): 444 wu plus 172 wu per P2TR receiver, against 40,000 wu.
+        // INV-0001-07 (D6 (e)): 444 wu plus 172 wu per P2TR receiver, against 40,000 wu. The
+        // reserve of ADR-0003 D4 (e) is sized on the same two weights (`fees::reserve_amount`).
         let warning_tx_builder = filled_warning_tx_builder(&filled_deposit_tx_builder(false)?)?;
         let fixture = filled_redirect_tx_builder(&warning_tx_builder)?;
         let receiver = fixture.receivers()?[0].clone();
@@ -1432,13 +1418,18 @@ mod tests {
                     .into(),
                 )
                 .set_anchor_address(fixture.anchor_address()?.clone())
-                .set_lock_time(REDIRECT_LOCK_TIME)
+                .set_lock_time(Network::Regtest.redirect_lock_time())
                 .compute_unsigned_tx()
                 .map(|b| b.unsigned_tx().map(|tx| tx.version));
             match result {
                 Ok(version) if fits => assert_eq!(version?, REDIRECT_TX_VERSION),
                 Err(TransactionErrorKind::NonstandardTxWeight(weight)) if !fits => {
                     assert_eq!(weight, Weight::from_wu(444 + 172 * 230));
+                    assert_eq!(
+                        weight,
+                        crate::fees::REDIRECT_TX_BASE_WEIGHT
+                            + crate::fees::P2TR_OUTPUT_WEIGHT * 230
+                    );
                 }
                 other => panic!("{count} receivers: {other:?}"),
             }

@@ -27,14 +27,16 @@ Relevant properties of the implementation this analysis was written against
 give the `RedirectTx` a relative lock of one block on every network (`REDIRECT_LOCK_TIME`,
 nSequence 1, so that it cannot share the mempool with its `WarningTx`) and version 3 (TRUC);
 `MAINNET_REDIRECT_LOCK_TIME` no longer exists. The scenario below is kept as the reason for that
-proposal.
+proposal. The constants it names are gone: every lock value now comes from the network profiles
+of ADR-0002 in `protocol/src/timelocks.rs` (on mainnet W = 1440, R = 1, C = 1440).
 
 - `WarningTx` has a relative timelock on its inputs (`MAINNET_WARNING_LOCK_TIME`, 1440 blocks) and
   an anchor output which only the broadcasting party can spend.
 - `RedirectTx` has **no relative timelock** (`MAINNET_REDIRECT_LOCK_TIME = LockTime::ZERO`, i.e.
   nSequence = `0xFFFFFFFD`), so it can be broadcast while the `WarningTx` is still unconfirmed. 
 - `ClaimTx` spends the `WarningTx` escrow output via a key spent with a LockTIME
-  (`MAINNET_CLAIM_LOCK_TIME`, 720 blocks), so it can never be in the mempool together with its
+  (`MAINNET_CLAIM_LOCK_TIME`, 720 blocks when this was written, 1440 since ADR-0002 D2), so it
+  can never be in the mempool together with its
   `WarningTx`.
 
 In this scenario the seller is the victim:

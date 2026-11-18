@@ -291,6 +291,82 @@ async fn a_low_fee_parent_goes_out_in_a_package() {
 }
 
 #[tokio::test]
+async fn a_package_whose_child_lost_its_coin_sends_its_parent_alone() {
+    // A coin of the child is spent elsewhere (another daemon on the seed, or a reorg): the
+    // parent that pays the floor goes alone instead of waiting on a child that cannot be mined.
+    let f = fixture(Party::Seller);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    let coin = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+    f.chain.mine_with(vec![tx(&[coin], 72, false)]);
+    let parent = tx(&[f.trade.seller_payout], 70, false);
+    let child = tx(&[OutPoint::new(parent.compute_txid(), 1), coin], 71, false);
+    let package = Submission::Package {
+        parent: parent.clone(),
+        child: child.clone(),
+    };
+    f.chain
+        .set_relay_floor(Some(FeeRate::from_sat_per_vb_u32(2)));
+    let below = Some(FeeRate::from_sat_per_vb_u32(1));
+    assert_eq!(
+        submit_with_fallback(&*f.chain, &package, below).await,
+        BroadcastOutcome::MissingInputs,
+        "below the floor only a rebuilt child helps"
+    );
+    let at_floor = Some(FeeRate::from_sat_per_vb_u32(2));
+    let outcome = submit_with_fallback(&*f.chain, &package, at_floor).await;
+    assert!(outcome.reached_network(), "{outcome:?}");
+    assert!(f.chain.in_mempool(parent.compute_txid()));
+    assert!(!f.chain.in_mempool(child.compute_txid()));
+    assert_eq!(
+        f.chain.submissions().last(),
+        Some(&Submission::Single(parent))
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_package_keeps_its_parent_queued_alone_until_it_is_invalid_too() {
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let parent = tx(&[f.trade.seller_payout], 70, false);
+    let child = tx(&[OutPoint::new(parent.compute_txid(), 1)], 71, false);
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Package {
+            parent: parent.clone(),
+            child: child.clone(),
+        },
+        parent_fee_rate: None,
+    };
+    f.chain
+        .script_outcome(Some(BroadcastOutcome::Invalid("bad child".to_owned())));
+    f.engine.broadcast(entry.clone()).await.unwrap();
+    let alone = OutboxEntry {
+        submission: Submission::Single(parent.clone()),
+        ..entry
+    };
+    assert_eq!(f.outbox.entries(), vec![alone]);
+    // The parent alone is taken at the next sync, and the alert names the dropped child.
+    f.chain.script_outcome(None);
+    let alerts = status(&f).await.alerts;
+    assert!(f.chain.in_mempool(parent.compute_txid()));
+    let child_txid = child.compute_txid().to_string();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.contains(&child_txid) && a.contains("queued alone")),
+        "{alerts:?}"
+    );
+
+    // A parent the network calls invalid as well leaves.
+    f.chain.evict(parent.compute_txid());
+    f.chain
+        .script_outcome(Some(BroadcastOutcome::Invalid("bad parent".to_owned())));
+    f.chain.mine();
+    status(&f).await;
+    assert_eq!(f.outbox.entries(), vec![]);
+}
+
+#[tokio::test]
 async fn without_package_relay_a_parent_below_the_floor_is_not_sent_alone() {
     let f = fixture(Party::Seller);
     f.chain.mine_with(vec![f.deposit.clone()]);

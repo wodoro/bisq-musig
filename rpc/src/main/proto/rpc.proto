@@ -22,6 +22,26 @@ service Musig {
 
   rpc CustomCloseTrade (CustomCloseTradeRequest) returns (CustomCloseTradeResponse);
 
+  // Posts the trader's own Warning Tx (RW-31, ADR-0003 D4 (b)): the trade moves to its own
+  // Warning state, which ends every normal close, and the Warning Tx goes to the chain engine's
+  // outbox, with a CPFP child of its anchor when it pays less than the bump target. The child
+  // spends confirmed coins of the trade wallet, which stay locked for it. A Warning Tx that pays
+  // the node's relay floor goes out alone when the wallet cannot fund a child or the child would
+  // pass the spend cap. Retried with the same request, the step is answered from its stored
+  // response, or from the queued entry, and submitted again; the child is not rebuilt at a new
+  // target (no BumpFee yet). Refused before any change to the trade: TX_NOT_YET_VALID until the
+  // chain engine has seen the Deposit Tx confirmed and the Warning Tx's lock ended, INPUTS_SPENT
+  // once it has seen another tx spend a deposit payout (the peer's Warning Tx, the Swap Tx, a
+  // Custom Payout Tx), CHAIN_BACKEND_UNAVAILABLE while the node gives no relay floor,
+  // INSUFFICIENT_FUNDS when the wallet cannot fund a child that is needed, ILLEGAL_STATE when the
+  // child would pass the spend cap and the Warning Tx alone pays less than the relay floor (the
+  // fee market may allow it later), and FAILED_PRECONDITION without a chain engine
+  // (--chain-watch). After the change, a backend that does not take the tx gives
+  // BROADCAST_FAILED (maybe applied) with its txid: the trade is in its own Warning state and the
+  // tx stays queued. A retry whose queued entry is gone because the Warning Tx is in a block
+  // answers with it alone.
+  rpc PublishWarningTx (PublishWarningTxRequest) returns (PublishWarningTxResponse);
+
   // The chain status of a trade as the daemon's chain engine sees it (ADR-0005 D5): a snapshot,
   // re-derived from the blocks at every sync, so a reorg shows as fewer confirmations or a spend
   // gone. The latest snapshot comes at once. FAILED_PRECONDITION without a chain engine.
@@ -247,4 +267,14 @@ message CustomCloseTradeRequest {
 
 message CustomCloseTradeResponse {
   bytes customPayoutTx = 1;
+}
+
+message PublishWarningTxRequest {
+  string tradeId = 1;
+}
+
+message PublishWarningTxResponse {
+  bytes warningTx = 1;
+  // The child that lifts the Warning Tx to the bump target, if it needs one.
+  optional bytes cpfpChildTx = 2;
 }

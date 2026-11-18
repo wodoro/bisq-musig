@@ -589,6 +589,39 @@ mod tests {
         assert!(!reached.contains(&BuyersWarning), "buyer: {reached:?}");
     }
 
+    #[test]
+    fn a_trader_in_its_own_warning_state_never_reaches_a_state_that_releases_its_key_share() {
+        // INV-0002-13, the converse of INV-0001-21 (a): once a trader decided to post its
+        // Warning Tx, no move of the order, nor the ConflictingWarning jump, leads to a state in
+        // which its key share for the peer's payout is handed out (`SellerReadyToRelease` and the
+        // cooperative close, the access set of `my_private_key_share_for_peer_output`) or to the
+        // forced close. Else the peer would take the escrow of that Warning Tx with a Penalty.
+        use ClosureType::{Cooperative, Forced};
+        use TradeState::{BuyersWarning, SellerReadyToRelease, SellersWarning, TradeClosed};
+        type Precedes = fn(TradeState, TradeState) -> bool;
+        let releasing = [
+            SellerReadyToRelease,
+            TradeClosed(Cooperative),
+            TradeClosed(Forced),
+        ];
+        let roles: [(bool, TradeState, Precedes); 2] = [
+            (true, BuyersWarning, TradeState::precedes_for_buyer),
+            (false, SellersWarning, TradeState::precedes_for_seller),
+        ];
+        for (am_buyer, own_warning, precedes) in roles {
+            let reached = reachable_with_jump(own_warning, precedes, am_buyer);
+            for state in TradeState::VALUES {
+                if releasing.contains(&state) {
+                    assert!(
+                        !reached.contains(&state),
+                        "buyer: {am_buyer}, {own_warning} reaches {state}: {reached:?}"
+                    );
+                }
+            }
+            assert!(reached.len() > 1, "the own Warning state has its closures");
+        }
+    }
+
     /// The states of one role in which a confirmed peer Warning Tx needs an answer.
     struct ResponseCase {
         role: &'static str,

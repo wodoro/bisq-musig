@@ -17,6 +17,7 @@ pub mod chain_engine;
 pub mod daemon;
 mod durable_trades;
 pub mod error;
+pub mod fee_estimate;
 pub mod lifecycle;
 mod observable;
 mod protocol;

@@ -173,9 +173,12 @@ impl Outbox for MemoryOutbox {
 /// Submits along the ADR-0005 D6 fallback chain: a package as a package; where the backend has
 /// no package relay, the parent alone if it pays the relay floor, then the child. A parent below
 /// the floor is answered [`BroadcastOutcome::FeeTooLow`]: only a rebuilt tx can help (D6 (4)).
-/// A backend that takes packages answers for the package with anything short of
-/// [`BroadcastOutcome::PackagesUnsupported`]: a P2P one only says `Relayed` or `Unknown`, and
-/// the refusal count of the resubmissions tells whether the package got into a block.
+/// A package refused for an input or as invalid may fail by its child alone (a coin of the child
+/// spent elsewhere or reorged out), so a parent that pays the floor is then tried alone, and the
+/// package's outcome stands only if that fails too. Any other answer short of
+/// [`BroadcastOutcome::PackagesUnsupported`] stands for the package: a P2P backend only says
+/// `Relayed` or `Unknown`, and the refusal count of the resubmissions tells whether the package
+/// got into a block.
 pub async fn submit_with_fallback(
     broadcaster: &dyn Broadcaster,
     submission: &Submission,
@@ -186,14 +189,28 @@ pub async fn submit_with_fallback(
     };
     if broadcaster.supports_packages() {
         let outcome = broadcaster.submit(submission).await;
-        if outcome != BroadcastOutcome::PackagesUnsupported {
-            return outcome;
+        match outcome {
+            BroadcastOutcome::PackagesUnsupported => {}
+            BroadcastOutcome::MissingInputs
+            | BroadcastOutcome::Conflict
+            | BroadcastOutcome::Invalid(_) => {
+                if below_floor(broadcaster, parent_fee_rate).await {
+                    return outcome;
+                }
+                let alone = broadcaster
+                    .submit(&Submission::Single(parent.clone()))
+                    .await;
+                return if alone.reached_network() {
+                    alone
+                } else {
+                    outcome
+                };
+            }
+            _ => return outcome,
         }
     }
-    if let (Some(rate), Some(floor)) = (parent_fee_rate, broadcaster.relay_floor().await) {
-        if rate < floor {
-            return BroadcastOutcome::FeeTooLow;
-        }
+    if below_floor(broadcaster, parent_fee_rate).await {
+        return BroadcastOutcome::FeeTooLow;
     }
     let parent_outcome = broadcaster
         .submit(&Submission::Single(parent.clone()))
@@ -206,6 +223,14 @@ pub async fn submit_with_fallback(
         parent_outcome
     } else {
         child_outcome
+    }
+}
+
+/// Whether a parent at `parent_fee_rate` is known to pay less than the backend's relay floor.
+async fn below_floor(broadcaster: &dyn Broadcaster, parent_fee_rate: Option<FeeRate>) -> bool {
+    match (parent_fee_rate, broadcaster.relay_floor().await) {
+        (Some(rate), Some(floor)) => rate < floor,
+        _ => false,
     }
 }
 
@@ -574,6 +599,19 @@ impl ChainEngine {
         }
     }
 
+    /// The queued entry of `txid`, if any.
+    pub fn queued(&self, txid: Txid) -> Option<OutboxEntry> {
+        self.outbox
+            .entries()
+            .into_iter()
+            .find(|entry| entry.txid() == txid)
+    }
+
+    /// The backend's floor for a tx on its own, if it gives one in time.
+    pub async fn relay_floor(&self) -> Option<FeeRate> {
+        self.timed_broadcaster().relay_floor().await
+    }
+
     pub fn is_queued(&self, txid: Txid) -> bool {
         self.outbox
             .entries()
@@ -597,10 +635,9 @@ impl ChainEngine {
     }
 
     /// Puts `entry` into the outbox, then submits it (write-ahead, D8): a crash between the
-    /// two leaves a tx that is resubmitted, never one that is on the network unrecorded.
-    // TODO(RW-31): no caller outside tests yet; `PublishWarningTx` with its CPFP child is to send
-    //  the Warning Tx this way, through the D6 fallback. Closing txs go through `enqueue` and the
-    //  trade wallet.
+    /// two leaves a tx that is resubmitted, never one that is on the network unrecorded. The
+    /// Warning Tx with its CPFP child goes this way, through the D6 fallback; closing txs go
+    /// through `enqueue` and the trade wallet.
     pub async fn broadcast(&self, entry: OutboxEntry) -> Result<BroadcastOutcome, ChainApiError> {
         let txid = entry.txid();
         self.enqueue(&entry)?;
@@ -617,11 +654,41 @@ impl ChainEngine {
 
     /// Drops an entry the network calls invalid: it can never be mined, so resubmitting it is
     /// pointless, and the trade's status carries an alert until a block holds the tx after all.
+    /// A package keeps its parent, the obligation, queued alone, as only the child may be what
+    /// is invalid; the parent leaves in turn if the network calls it invalid too.
     fn drop_if_invalid(&self, entry: &OutboxEntry, outcome: &BroadcastOutcome) {
         let BroadcastOutcome::Invalid(reason) = outcome else {
             return;
         };
         let txid = entry.txid();
+        if let Submission::Package { parent, child } = &entry.submission {
+            let alone = OutboxEntry {
+                submission: Submission::Single(parent.clone()),
+                ..entry.clone()
+            };
+            let child_txid = child.compute_txid();
+            match self.outbox.put(alone) {
+                Ok(()) => {
+                    warn!(trade_id = entry.trade_id, %txid, %child_txid, reason, "Invalid package: its parent stays queued alone.");
+                    self.registry()
+                        .dropped_txs
+                        .entry(entry.trade_id.clone())
+                        .or_default()
+                        .insert(
+                            txid,
+                            format!(
+                                "the child {child_txid} of tx {txid} was refused as invalid and \
+                                 dropped: {reason}; tx {txid} stays queued alone"
+                            ),
+                        );
+                }
+                // The package stays as it was: never lose the parent for a failed write.
+                Err(e) => {
+                    warn!(trade_id = entry.trade_id, %txid, error = %e, "Invalid package kept: its parent could not be queued alone.");
+                }
+            }
+            return;
+        }
         warn!(trade_id = entry.trade_id, %txid, reason, "Invalid tx dropped from the outbox.");
         self.drop_with_alert(
             entry,

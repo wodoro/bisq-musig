@@ -62,6 +62,7 @@ pub enum WalletErrorKind {
     ApplyUpdate(#[from] bdk_wallet::chain::local_chain::CannotConnectError),
     ChainDataSource(#[from] ChainDataSourceError),
     Generic(Box<dyn std::error::Error + Sync + Send + 'static>),
+    Cpfp(#[from] crate::cpfp::CpfpError),
     #[error("transaction {0} is not known to the wallet")]
     TransactionNotFound(Txid),
     #[error("transaction {0} is confirmed, so it cannot be rebroadcast or abandoned")]

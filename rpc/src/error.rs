@@ -232,9 +232,10 @@ pub(crate) fn with_detail(status: Status) -> Status {
 pub(crate) const fn protocol_reason(error: &ProtocolErrorKind) -> Reason {
     use ProtocolErrorKind as P;
     match error {
-        P::MissingScriptKey | P::AccessDenied | P::IllegalStateTransition { .. } => {
-            Reason::IllegalState
-        }
+        P::MissingScriptKey
+        | P::AccessDenied
+        | P::IllegalStateTransition { .. }
+        | P::InErrorState => Reason::IllegalState,
         P::ConflictingValue(_) => Reason::ConflictingReplay,
         P::OutOfBounds(_) | P::AddressParse(_) => Reason::InvalidRequest,
         P::PayoutKeyMismatch
@@ -246,6 +247,7 @@ pub(crate) const fn protocol_reason(error: &ProtocolErrorKind) -> Reason {
         P::InsufficientRedirectionFunds { .. } | P::ExcessRedirectionFunds { .. } => {
             Reason::InvalidReceiverList
         }
+        P::FeeBudgetExceeded { .. } => Reason::InvalidTradeParameters,
         P::MiswiredSigningContext | P::UnsupportedClosureType(_) => Reason::InternalError,
         P::Transaction(e) => transaction_reason(e),
         P::Multisig(e) => multisig_reason(e),
@@ -335,7 +337,12 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         W::TransactionConfirmed(_) => Reason::TxAlreadyConfirmed,
         W::TransactionNotPending(_) => Reason::IllegalState,
         W::InvalidUTXO => Reason::InputsSpent,
-        W::CreateTx(CreateTxError::CoinSelection(_)) => Reason::InsufficientFunds,
+        W::CreateTx(CreateTxError::CoinSelection(_))
+        | W::Cpfp(wallet::cpfp::CpfpError::Unfunded { .. }) => Reason::InsufficientFunds,
+        // The fee market, not the request, stands in the way, and no reason of ADR-0009 D3 says
+        // so: the same inputs give the same refusal, hence permanent, and a client asks again
+        // only once the market moved (a retryable reason for it is a WP-10 follow-up).
+        W::Cpfp(wallet::cpfp::CpfpError::OverSpendCap { .. }) => Reason::IllegalState,
         W::NotTaprootAddress => Reason::InvalidRequest,
         W::MalformedPsbt | W::Signer(SignerError::MissingWitnessUtxo) => Reason::PeerPsbtInvalid,
         W::Persistence(_) => Reason::StoreFailure,
@@ -358,6 +365,7 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         | W::Electrum(_)
         | W::ApplyUpdate(_)
         | W::ChainDataSource(_)
+        | W::Cpfp(_)
         | W::Generic(_) => Reason::InternalError,
         _ => Reason::InternalError,
     }
@@ -685,6 +693,13 @@ mod tests {
                     used_msat: 1,
                 },
                 Reason::InvalidReceiverList,
+            ),
+            (
+                P::FeeBudgetExceeded {
+                    fee: bdk_wallet::bitcoin::Amount::from_sat(2),
+                    budget: bdk_wallet::bitcoin::Amount::ONE_SAT,
+                },
+                Reason::InvalidTradeParameters,
             ),
             (P::MiswiredSigningContext, Reason::InternalError),
             (

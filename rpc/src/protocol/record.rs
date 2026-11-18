@@ -22,6 +22,7 @@ use protocol::multisig::{
 };
 use protocol::receiver::{Receiver, ReceiverList};
 use protocol::state::{StoreFact, TradeErrorState, TradeState};
+use protocol::timelocks::{TimelockParams, TimingPolicy};
 use protocol::transaction::{
     CustomPayoutTxBuilder, CustomPayoutTxParts, DepositTxBuilder, DepositTxParts,
     ForwardingTxBuilder, ForwardingTxParts, RedirectTxBuilder, RedirectTxParts, TxOutput,
@@ -81,6 +82,7 @@ impl TradeModel {
             state: self.state.stored_name().to_owned(),
             error_state: self.error_state.as_ref().map(error_state_record),
             start_height: self.start_height,
+            timing_policy: Some(timing_record(self.timing)),
             keys: Some(pb::Keys {
                 buyer_payout_ctx: Some(key_ctx_record(&self.keys.buyer_payout_ctx)),
                 seller_payout_ctx: Some(key_ctx_record(&self.keys.seller_payout_ctx)),
@@ -128,6 +130,10 @@ impl TradeModel {
             .penalty_tx
             .as_ref()
             .ok_or(RecordError::Field("penalty_tx"))?;
+        let buyer_txs = arbitration_of(record.buyer_txs.as_ref(), network)?;
+        let seller_txs = arbitration_of(record.seller_txs.as_ref(), network)?;
+        let timelocks = timelocks_of(&buyer_txs, &seller_txs, network)?;
+        let timing = timing_of(record.timing_policy.as_ref(), network, timelocks)?;
         Ok(Self {
             trade_id: record.trade_id.clone(),
             my_role,
@@ -139,6 +145,8 @@ impl TradeModel {
                 .map(error_state_of)
                 .transpose()?,
             start_height: record.start_height,
+            timelocks,
+            timing,
             keys: Keys {
                 am_buyer,
                 buyer_payout_ctx: key_ctx_of(keys.buyer_payout_ctx.as_ref())?,
@@ -177,10 +185,78 @@ impl TradeModel {
                     network,
                 )?),
             },
-            buyer_txs: arbitration_of(record.buyer_txs.as_ref(), network)?,
-            seller_txs: arbitration_of(record.seller_txs.as_ref(), network)?,
+            buyer_txs,
+            seller_txs,
         })
     }
+}
+
+/// The lock values of a stored trade, read from its own builders, which hold the same three for
+/// the txs of both traders (ADR-0002 D3 (e)). They are checked, as they did not come from the
+/// profile.
+fn timelocks_of(
+    buyer_txs: &ArbitrationTxs,
+    seller_txs: &ArbitrationTxs,
+    network: Network,
+) -> Result<TimelockParams> {
+    let height = |lock: Option<&relative::LockTime>| match lock {
+        Some(relative::LockTime::Blocks(height)) => Ok(height.value()),
+        _ => Err(RecordError::Field("lock time")),
+    };
+    let of = |txs: &ArbitrationTxs| -> Result<TimelockParams> {
+        Ok(TimelockParams {
+            warning: height(txs.warning.builder.lock_time().ok())?,
+            redirect: height(txs.redirect.builder.lock_time().ok())?,
+            claim: height(txs.claim.builder.lock_time().ok())?,
+        })
+    };
+    let timelocks = of(buyer_txs)?;
+    if of(seller_txs)? != timelocks {
+        return Err(RecordError::Inconsistent("lock times"));
+    }
+    timelocks
+        .check()
+        .map_err(|_| RecordError::Field("lock times"))?;
+    // The margins of the network's own policy must fit too: a damaged record must not shorten a
+    // lock below them, as a claim lock of a few blocks on mainnet would be a theft window. A
+    // trade stored under an older profile (C = 720) still fits.
+    protocol::timelocks::profile(network)
+        .timing
+        .check(&timelocks)
+        .map_err(|_| RecordError::Field("lock times"))?;
+    Ok(timelocks)
+}
+
+const fn timing_record(timing: TimingPolicy) -> pb::TimingPolicy {
+    pb::TimingPolicy {
+        swap_margin: timing.swap_margin as u32,
+        g_wait: timing.g_wait as u32,
+        response_margin: timing.response_margin as u32,
+        message_grace: timing.message_grace as u32,
+    }
+}
+
+/// The timing policy of a stored trade. A record written before the policy was stored takes the
+/// profile of its network: the policy is local and in no tx, so no peer depends on its value.
+fn timing_of(
+    record: Option<&pb::TimingPolicy>,
+    network: Network,
+    timelocks: TimelockParams,
+) -> Result<TimingPolicy> {
+    let field = |value: u32| u16::try_from(value).map_err(|_| RecordError::Field("timing policy"));
+    let timing = match record {
+        Some(r) => TimingPolicy {
+            swap_margin: field(r.swap_margin)?,
+            g_wait: field(r.g_wait)?,
+            response_margin: field(r.response_margin)?,
+            message_grace: field(r.message_grace)?,
+        },
+        None => protocol::timelocks::profile(network).timing,
+    };
+    timing
+        .check(&timelocks)
+        .map_err(|_| RecordError::Inconsistent("timing policy"))?;
+    Ok(timing)
 }
 
 /// Fails to compile if one of the types holds a `Debug` impl (INV-0004-18): a record, its secret
@@ -824,6 +900,7 @@ mod tests {
             .map(|r| format!("{r:?}"));
         vec![
             format!("{} {:?} {}", model.state, model.my_role, model.start_height),
+            format!("{:?} {:?}", model.timelocks, model.timing),
             format!("{keys:?}"),
             format!("{sigs:?}"),
             format!("{:?}", model.deposit_psbt().map(Psbt::serialize)),
@@ -1066,6 +1143,121 @@ mod tests {
         assert_eq!(trade.buyer.model.state, TradeState::Init);
         trade.seller.sign_deposit_tx(from_buyer)?;
         Ok(())
+    }
+
+    #[test]
+    fn a_restored_trade_keeps_its_stored_lock_values() -> Result<()> {
+        // INV-0002-12 (ADR-0002 D3 (e)): a trade stored with C = 720 by an older build keeps it
+        // after the profile moved to 1440, and keeps a timing policy it stored.
+        use protocol::timelocks::{MAINNET_TIMING, NetworkProfile, profile};
+        let stored = NetworkProfile {
+            timelocks: TimelockParams {
+                warning: 1440,
+                redirect: 1,
+                claim: 720,
+            },
+            timing: TimingPolicy {
+                swap_margin: 100,
+                ..MAINNET_TIMING
+            },
+        };
+        assert_ne!(stored, profile(Network::Bitcoin));
+        let model =
+            TradeModel::with_timelocks("old".into(), Role::BuyerAsMaker, Network::Bitcoin, stored)?;
+        let copy = restored(&model)?;
+        assert_eq!(copy.timelocks, stored.timelocks);
+        assert_eq!(copy.timing, stored.timing);
+        for txs in [&copy.buyer_txs, &copy.seller_txs] {
+            assert_eq!(
+                *txs.claim.builder.lock_time()?,
+                relative::LockTime::from_height(720)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_without_a_timing_policy_takes_the_profile_of_its_network() -> Result<()> {
+        // The field is new in this record version: an older record decodes to the profile.
+        for network in [Network::Bitcoin, Network::Regtest] {
+            let model = TradeModel::new("pre".into(), Role::SellerAsTaker, network);
+            let mut record = model.to_record();
+            record.timing_policy = None;
+            let copy = TradeModel::from_record(&record)?;
+            assert_eq!(
+                copy.timing,
+                protocol::timelocks::profile(network).timing,
+                "{network}"
+            );
+            assert_eq!(copy.timelocks, model.timelocks, "{network}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_with_lock_values_out_of_range_or_apart_is_refused() {
+        let model = TradeModel::new("locks".into(), Role::BuyerAsTaker, Network::Regtest);
+        let set_claim = |txs: Option<&mut pb::ArbitrationTxs>, blocks: u16| {
+            let parts = txs
+                .and_then(|t| t.claim.as_mut())
+                .and_then(|c| c.builder.as_mut())
+                .expect("claim builder");
+            parts.lock_time = Some(relative::LockTime::from_height(blocks).to_consensus_u32());
+        };
+
+        let mut record = model.to_record();
+        set_claim(record.seller_txs.as_mut(), 6);
+        assert!(matches!(
+            TradeModel::from_record(&record),
+            Err(RecordError::Inconsistent("lock times"))
+        ));
+
+        // A claim lock of one block, as the redirect lock: a theft window (INV-0002-02).
+        let mut record = model.to_record();
+        set_claim(record.buyer_txs.as_mut(), 1);
+        set_claim(record.seller_txs.as_mut(), 1);
+        assert!(matches!(
+            TradeModel::from_record(&record),
+            Err(RecordError::Field("lock times"))
+        ));
+
+        // A policy whose response deadline falls before the Redirect Tx is valid.
+        let mut record = model.to_record();
+        if let Some(timing) = record.timing_policy.as_mut() {
+            timing.response_margin = 5;
+        }
+        assert!(matches!(
+            TradeModel::from_record(&record),
+            Err(RecordError::Inconsistent("timing policy"))
+        ));
+
+        let mut record = model.to_record();
+        if let Some(timing) = record.timing_policy.as_mut() {
+            timing.g_wait = 70_000;
+        }
+        assert!(matches!(
+            TradeModel::from_record(&record),
+            Err(RecordError::Field("timing policy"))
+        ));
+
+        // A mainnet claim lock of 100 blocks, with a stored policy that fits it, is still below
+        // the margins of the mainnet policy (response margin 144 plus message grace 6).
+        let model = TradeModel::new("short".into(), Role::BuyerAsTaker, Network::Bitcoin);
+        let mut record = model.to_record();
+        set_claim(record.buyer_txs.as_mut(), 100);
+        set_claim(record.seller_txs.as_mut(), 100);
+        if let Some(timing) = record.timing_policy.as_mut() {
+            timing.response_margin = 50;
+        }
+        assert!(matches!(
+            TradeModel::from_record(&record),
+            Err(RecordError::Field("lock times"))
+        ));
+        // The shortest claim lock the mainnet policy takes, 151 blocks, restores.
+        set_claim(record.buyer_txs.as_mut(), 151);
+        set_claim(record.seller_txs.as_mut(), 151);
+        let restored = TradeModel::from_record(&record).expect("in the margins");
+        assert_eq!(restored.timelocks.claim, 151);
     }
 
     #[test]

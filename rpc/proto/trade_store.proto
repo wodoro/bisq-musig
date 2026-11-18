@@ -23,6 +23,17 @@ message TradeRecord {
   CustomPayoutTxParts custom_payout_tx = 12;
   ArbitrationTxs buyer_txs = 13;
   ArbitrationTxs seller_txs = 14;
+  // When the trade acts on a Warning Tx (ADR-0002 D5). A record without it takes the profile of
+  // its network. The lock values are not here: they are the lock_time of the builders.
+  TimingPolicy timing_policy = 15;
+}
+
+// Block counts, each at most 65535.
+message TimingPolicy {
+  uint32 swap_margin = 1;
+  uint32 g_wait = 2;
+  uint32 response_margin = 3;
+  uint32 message_grace = 4;
 }
 
 message ErrorState {

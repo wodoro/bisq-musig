@@ -1,5 +1,6 @@
 // Fixture wallets with hard-coded keys, for unit tests only.
 pub mod chain_watch;
+pub mod fees;
 #[cfg(test)]
 mod mocks;
 pub mod multisig;
@@ -9,4 +10,5 @@ pub mod receiver;
 pub mod script_paths;
 pub mod state;
 mod swap;
+pub mod timelocks;
 pub mod transaction;

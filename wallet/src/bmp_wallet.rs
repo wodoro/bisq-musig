@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 use crate::chain_data_source::ChainDataSource;
 use crate::coin_selection::{AlwaysSpendImportedFirst, SpendImportedOnly};
+use crate::cpfp::{self, CpfpRequest};
 use crate::error::WalletErrorKind::InvalidUTXO;
 use crate::error::{Result, WalletErrorKind};
 use crate::password::Password;
@@ -1440,6 +1441,33 @@ impl BMPWallet {
             .collect()
     }
 
+    /// Gives the HD wallet its signing keys from the stored seed words, once: a loaded wallet
+    /// has only its public descriptors until then.
+    fn load_signers(&mut self) -> Result<()> {
+        if self.signers_loaded {
+            return Ok(());
+        }
+        tracing::info!("Loading the signers into the wallet");
+        let recovery_phrase = Self::load_mnemonic(&self.db)
+            .map_err(|_| SignerError::External("Unable to load keys.".to_owned()))?;
+        let Bip86Keys {
+            external: (external_descriptor, external_map),
+            internal: (internal_descriptor, internal_map),
+        } = Self::bip86_keys_from_seed_phrase(self.network(), &recovery_phrase)
+            .map_err(|_| SignerError::External("Unable to load keys".to_owned()))?;
+
+        if &external_descriptor != self.wallet.public_descriptor(KeychainKind::External)
+            || &internal_descriptor != self.wallet.public_descriptor(KeychainKind::Internal)
+        {
+            return Err(WalletErrorKind::SeedDescriptorMismatch);
+        }
+
+        self.wallet.set_keymap(KeychainKind::External, external_map);
+        self.wallet.set_keymap(KeychainKind::Internal, internal_map);
+        self.signers_loaded = true;
+        Ok(())
+    }
+
     fn load_hd_wallet(
         db: &mut Connection,
         network: Network,
@@ -1631,6 +1659,19 @@ impl ProtocolWalletApi for BMPWallet {
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.is_outpoint_locked(utxo)
     }
+
+    /// From the HD wallet's coins only; the change address it reveals is persisted.
+    fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction> {
+        // The child is signed by the HD wallet itself, past `WalletApi::sign`, which is where a
+        // loaded wallet gets its keys otherwise.
+        self.load_signers()?;
+        let locked: Vec<OutPoint> = self.wallet.list_locked_unspent().collect();
+        let child = cpfp::build_cpfp_child(&mut self.wallet, request, &|outpoint| {
+            locked.contains(&outpoint)
+        })?;
+        self.persist()?;
+        Ok(child)
+    }
 }
 
 #[trait_variant::make(Send)]
@@ -1784,27 +1825,7 @@ impl WalletApi for BMPWallet {
             }
         }
 
-        // Check whether the signing keys were loaded if not load them into the wallet
-        if !self.signers_loaded {
-            tracing::info!("Loading the signers into the wallet");
-            let recovery_phrase = Self::load_mnemonic(&self.db)
-                .map_err(|_| SignerError::External("Unable to load keys.".to_owned()))?;
-            let Bip86Keys {
-                external: (external_descriptor, external_map),
-                internal: (internal_descriptor, internal_map),
-            } = Self::bip86_keys_from_seed_phrase(self.network(), &recovery_phrase)
-                .map_err(|_| SignerError::External("Unable to load keys".to_owned()))?;
-
-            if &external_descriptor != self.wallet.public_descriptor(KeychainKind::External)
-                || &internal_descriptor != self.wallet.public_descriptor(KeychainKind::Internal)
-            {
-                return Err(WalletErrorKind::SeedDescriptorMismatch);
-            }
-
-            self.wallet.set_keymap(KeychainKind::External, external_map);
-            self.wallet.set_keymap(KeychainKind::Internal, internal_map);
-            self.signers_loaded = true;
-        }
+        self.load_signers()?;
 
         // BDK returns `true` only when every input of the PSBT got finalized. Partial-sign use
         // cases (e.g. the trade protocol's half-deposit PSBTs that also carry the peer's still-

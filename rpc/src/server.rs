@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::{Amount, FeeRate, Network, Psbt, Transaction, Txid, consensus};
@@ -16,13 +16,17 @@ use drop_stream::DropStreamExt as _;
 use futures_util::stream::{self, BoxStream, Stream, StreamExt as _, TryStream, TryStreamExt as _};
 use prost::Message;
 use protocol::chain_watch::{Party, SpendClass, WatchedOutput};
+use protocol::fees::{self, BumpInput};
 use protocol::state::{ClosureType, TradeErrorState, TradeState};
+use protocol::timelocks::TimelockParams;
 use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tonic::{Request, Response, Result, Status};
-use tracing::{Span, debug, error, instrument, trace};
+use tracing::{Span, debug, error, instrument, trace, warn};
+use wallet::cpfp::{CpfpError, CpfpFunding, CpfpRequest};
+use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::bmp_wallet_service::{BroadcastRejected, status_from};
@@ -30,6 +34,7 @@ use crate::chain_driver::ChainDriver;
 use crate::chain_engine::{ChainEngine, OutboxEntry, TradeChainStatus};
 use crate::durable_trades::DurableTrades;
 use crate::error::{self, DaemonError, Outcome, Reason};
+use crate::fee_estimate::FeeEstimator;
 use crate::pb::convert::{CheckInSignedRange as _, SentNonceShares, TryProtoInto};
 pub use crate::pb::musigrpc::musig_server::MusigServer;
 use crate::pb::musigrpc::{
@@ -37,16 +42,19 @@ use crate::pb::musigrpc::{
     CustomPayoutPsbt, CustomPayoutPsbtRequest, DepositPsbt, DepositTxSignatureRequest,
     GetTradeStatusRequest, NonceSharesMessage, NonceSharesRequest, PartialSignaturesMessage,
     PartialSignaturesRequest, PubKeySharesRequest, PubKeySharesResponse, PublishDepositTxRequest,
-    SubscribeTradeChainStatusRequest, SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest,
-    SwapTxSignatureResponse, TradeChainStatus as TradeChainStatusProto, TradeOutputSpend,
-    TradeStatus, TxConfirmationStatus, musig_server,
+    PublishWarningTxRequest, PublishWarningTxResponse, SubscribeTradeChainStatusRequest,
+    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, SwapTxSignatureResponse,
+    TradeChainStatus as TradeChainStatusProto, TradeOutputSpend, TradeStatus, TxConfirmationStatus,
+    musig_server,
 };
 pub use crate::pb::walletrpc::wallet_server::WalletServer;
 use crate::pb::walletrpc::{
     ConfEvent, ConfRequest, ListUnspentRequest, ListUnspentResponse, NewAddressRequest,
     NewAddressResponse, WalletBalanceRequest, WalletBalanceResponse, wallet_server,
 };
-use crate::protocol::{ExchangedKeys, TradeModel, TradeModelMemoryStore, TradeModelStore as _};
+use crate::protocol::{
+    ExchangedKeys, ProtocolErrorKind, TradeModel, TradeModelMemoryStore, TradeModelStore as _,
+};
 use crate::replay::{Replay, StepRequest, StepStore};
 use crate::trade_store::StoreOutbox;
 use crate::trade_wallet::TradeWallet;
@@ -66,6 +74,8 @@ pub struct MusigImpl {
     steps: Arc<StepStore>,
     chain_engine: Option<Arc<ChainEngine>>,
     durable: Arc<DurableTrades>,
+    /// The market rate for a bump target; without it the target is the floors.
+    fee_estimator: Option<Arc<FeeEstimator>>,
 }
 
 impl MusigImpl {
@@ -106,6 +116,13 @@ impl MusigImpl {
         let task = tokio::spawn(driver.run(interval));
         self.chain_engine = Some(engine);
         (self, task)
+    }
+
+    /// Takes the fee estimate of bump targets from `estimator` (ADR-0003 D1).
+    #[must_use]
+    pub fn with_fee_estimator(mut self, estimator: Arc<FeeEstimator>) -> Self {
+        self.fee_estimator = Some(estimator);
+        self
     }
 
     /// Has the engine, if any, watch a trade that `SignDepositTx` did not track, from the
@@ -503,17 +520,56 @@ const MAX_TRADE_ID_LEN: usize = 256;
 /// - ADR-0001 open points 1 and 6 are signed off (Redirect Tx nSequence 1 and version 3), the
 ///   fee-bumping child of the Redirect Tx anchor is built as a TRUC child (version 3, at most 1000
 ///   vB), and the daemon checks at runtime that its node relays TRUC txs (Bitcoin Core 28+) and the
-///   prepared tx fee floor (`MIN_FEE_RATE`);
+///   prepared tx fee floor (`protocol::fees::FEE_RATE_FLOOR`);
 /// - a chain engine watches every open trade on the default compact-filter backend (ADR-0005 D3
-///   (a)), not only behind `--chain-watch` on a Bitcoin Core node;
-/// - the Warning Tx can be fee-bumped by a CPFP child from a reserved coin (RW-31, ADR-0003);
+///   (a)), not only behind `--chain-watch` on a Bitcoin Core node, and that backend gives
+///   `PublishWarningTx` a relay floor, or the maintainers decide on a static one: without a floor
+///   the step refuses every Warning Tx (`CHAIN_BACKEND_UNAVAILABLE`, WP-04b);
+/// - the Redirect Tx can be fee-bumped by a CPFP child from a reserved coin (ADR-0003 D4 (e)); the
+///   Warning Tx's child takes wallet coins (`PublishWarningTx`, RW-31);
 /// - a peer's confirmed Warning Tx is answered by the chain watcher (WP-06) from every state, so
 ///   the known gaps of INV-0001-21 (b)(d) in `protocol::state` are closed (ADR-0004);
 /// - a trade with a `TradeErrorState` refuses to sign our Warning Tx and a Custom Payout Tx
 ///   (INV-0004-10); nothing sets an error state yet, so this must land with the first code that
 ///   does (WP-06);
 /// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8, WP-10), without
-///   which a buyer refuses every trade.
+///   which a buyer refuses every trade;
+/// - the prepared fee rate is negotiated as ranges on the wire and checked by both daemons before
+///   any nonce is used (ADR-0003 D2, INV-0003-03, WP-10): `protocol::fees::accept_peer_range` and
+///   `check_accepted_rate` have no caller yet; of the budgets only the presigned one is enforced
+///   (`compute_unsigned_prepared_txs`), not the deposit's;
+/// - a driver posts the answer that `protocol::timelocks::choose_response` picks for a peer's
+///   Warning Tx, and one re-bumps posted txs per block as the market and the deadline move
+///   (`should_bump`, `bump_target`, WP-06, WP-10): the child of our Warning Tx is built once by
+///   `PublishWarningTx` and not rebuilt, and the coins it locks are not released when it is dropped
+///   (RP-04); a queued package whose child can no longer be mined (its coin spent by another
+///   instance on the seed or reorged out, as a child may take a coin of one confirmation) goes out
+///   as its parent alone only when the parent pays the relay floor, else it waits for a rebuilt
+///   child (`BumpFee`, WP-10);
+/// - a trade in its own Warning state whose Warning Tx is neither queued nor in a block (the step
+///   stopped between its commit and its queue) is alerted on and resumed by the daemon (WP-06):
+///   today only a retry of `PublishWarningTx` queues it;
+/// - the fee cap of a re-signed Penalty Tx is decided (ADR-0003 D4 (d) caps a bump at
+///   `BUMP_SPEND_CAP_BPS`, INV-0001-11 signs the Penalty at the cap rate) and enforced in
+///   `sign_penalty_tx` before a bump driver calls it (WP-06, ADR-0003 open point 11);
+/// - the claim lock C = 1440 ships only with the check that rejects a peer of another lock profile
+///   before the nonce round (INV-0001-27) and the matching bump of bisq2's `MuSigProtocol.VERSION`
+///   next to `TIMELOCK_PROFILE_DIGEST` (INV-0002-06): until then an old and a new daemon fail at
+///   signature aggregation, safely but with no typed reason;
+/// - the maintainers ratify the release-gated values of ADR-0002 and ADR-0003 (the lock profile,
+///   the timing margins, the fee floor, cap, budgets and bump policy) and the deviation that the
+///   daemon reads the fee estimate from its Bitcoin Core node until the client pushes it
+///   (`SetFeeRateEstimate`, ADR-0003 D1); the bump target trusts that node's estimate and relay
+///   floor up to the cap rate, as ADR-0003 open point 2 adopts no plausibility filter, and takes a
+///   stale estimate as a lower bound for as long as the node fails, with no maximum age (D4 (d),
+///   "the last known"); and a change of a profile's timing margins comes with a restore migration
+///   or a per-record policy, as a stored trade whose locks do not fit the running binary's margins
+///   is refused at load and then not watched (`crate::protocol::record`, until `degraded` mode);
+/// - the trade flow shows users the presence the locks rest on (bisq2, WP-10): a trader is online,
+///   with its node synced, within `C - 1 - response_margin` blocks of a peer's Warning Tx (about
+///   nine days on mainnet), or the peer's Claim Tx can take the escrow; and a seller who goes away
+///   after releasing its key share (message F) past `h_D + W` can lose the escrow or keep only the
+///   Redirect Tx (ADR-0002).
 pub const fn trades_allowed_on(network: Network) -> bool {
     matches!(
         network,
@@ -943,6 +999,134 @@ impl musig_server::Musig for MusigImpl {
     }
 
     #[instrument(skip_all)]
+    async fn publish_warning_tx(
+        &self,
+        request: Request<PublishWarningTxRequest>,
+    ) -> Result<Response<PublishWarningTxResponse>> {
+        let engine = self.chain_engine.clone().ok_or_else(|| {
+            error::status(
+                Reason::IllegalState,
+                "no chain engine configured; start musigd with --chain-watch",
+            )
+        })?;
+        // The market inputs of the target, read before the wallet and the trade are locked.
+        let estimate = match &self.fee_estimator {
+            Some(estimator) => estimator.estimate(Instant::now()).await.rate(),
+            None => None,
+        };
+        let relay_floor = engine.relay_floor().await;
+        let trade_id = request.get_ref().trade_id.clone();
+        let durable = Arc::clone(&self.durable);
+        let step_engine = Arc::clone(&engine);
+        let response = self
+            .handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+                let own = trade_model.my_warning_tx()?;
+                let txid = own.tx.compute_txid();
+                let status = step_engine.subscribe(&request.trade_id).borrow().clone();
+                if trade_model.posted_my_warning_tx() {
+                    if let Some(entry) = step_engine.queued(txid) {
+                        // An earlier run of this step queued the Warning Tx, but its response was
+                        // not stored (a restart, or a coin lock that failed after the entry): the
+                        // entry is the answer, so no second child is built from other coins.
+                        let child = match entry.submission {
+                            Submission::Package { child, .. } => Some(child),
+                            _ => None,
+                        };
+                        lock_child_coins(wallet, txid, child.as_ref())?;
+                        return Ok(warning_response(&own.tx, child.as_ref()));
+                    }
+                    // No entry: the step stopped between its commit and the queue, or the engine
+                    // dropped the entry once the Warning Tx was final. Only the chain tells the
+                    // two apart, and a child for a Warning Tx in a block would lock coins for
+                    // nothing.
+                    let Some(status) = status.as_ref() else {
+                        return Err(error::status(
+                            Reason::ChainBackendUnavailable,
+                            "the chain engine has not synced this trade yet",
+                        ));
+                    };
+                    if spent_by(status, txid) {
+                        return Ok(warning_response(&own.tx, None));
+                    }
+                    check_warning_inputs_unspent(txid, status)?;
+                } else {
+                    check_warning_valid(trade_model.timelocks(), txid, status.as_ref())?;
+                }
+                let presigned = own.fee / own.tx.weight();
+                let target = fees::bump_target(
+                    fees::bump_policy(trade_model.network()),
+                    &BumpInput {
+                        presigned,
+                        estimate,
+                        relay_floor,
+                        previous_target: None,
+                        blocks_to_deadline: None,
+                        blocks_since_bump: 0,
+                    },
+                );
+                // Decided before the state changes, so that a refusal leaves the trade as it was.
+                let child = warning_child(presigned, target, relay_floor, || {
+                    wallet.build_cpfp_child(&CpfpRequest {
+                        parent: &own.tx,
+                        own_vout: own.anchor_vout,
+                        parent_fee: own.fee,
+                        target,
+                        funding: CpfpFunding::WalletCoins,
+                        max_package_fee: fees::bump_spend_cap(own.spent),
+                    })
+                })?;
+                trade_model.decide_to_post_my_warning_tx()?;
+                durable.commit(trade_model)?;
+                let entry = OutboxEntry {
+                    trade_id: request.trade_id.clone(),
+                    submission: match child.clone() {
+                        Some(child) => Submission::Package {
+                            parent: own.tx.clone(),
+                            child,
+                        },
+                        None => Submission::Single(own.tx.clone()),
+                    },
+                    parent_fee_rate: Some(presigned),
+                };
+                // The entry is the obligation and comes first: a coin lock that fails after it is
+                // done again by the retry, which answers from the entry.
+                step_engine
+                    .enqueue(&entry)
+                    .map_err(|e| outbox_failure(&request.trade_id, &e))?;
+                lock_child_coins(wallet, txid, child.as_ref())?;
+                Ok(warning_response(&own.tx, child.as_ref()))
+            })
+            .await?;
+        // Sent after the step, as the Swap Tx of a forced close: a retry, answered from the
+        // stored step, submits the queued entry again.
+        let txid = decode_own_tx(&response.get_ref().warning_tx)?.compute_txid();
+        if let Some(entry) = engine.queued(txid) {
+            let trade_id = entry.trade_id.clone();
+            let outcome = engine
+                .broadcast(entry)
+                .await
+                .map_err(|e| outbox_failure(&trade_id, &e))?;
+            if !outcome.reached_network() {
+                return Err(warning_not_taken(txid, &outcome));
+            }
+        } else if !engine
+            .subscribe(&trade_id)
+            .borrow()
+            .as_ref()
+            .is_some_and(|status| spent_by(status, txid))
+        {
+            // Neither queued nor in a block: the engine dropped it as invalid, with an alert.
+            return Err(DaemonError::new(
+                Reason::BroadcastRejected,
+                "the Warning Tx is neither queued nor in a block: see the trade's chain alerts",
+            )
+            .with_txid(&txid)
+            .into());
+        }
+        Ok(response)
+    }
+
+    #[instrument(skip_all)]
     async fn sign_custom_payout_tx(
         &self,
         request: Request<CustomPayoutPsbtRequest>,
@@ -1308,6 +1492,143 @@ impl_musig_req!(SwapTxSignatureRequest);
 impl_musig_req!(CloseTradeRequest);
 impl_musig_req!(CustomPayoutPsbtRequest);
 impl_musig_req!(CustomCloseTradeRequest);
+impl_musig_req!(PublishWarningTxRequest);
+
+/// Refuses our Warning Tx, before any change to the trade, until the chain engine has seen the
+/// Deposit Tx confirmed and the Warning Tx's lock W from its block ended (BIP68): posting it
+/// decides the trade for good, as it never closes normally after, so it is not decided on a tx a
+/// node would refuse as `non-BIP68-final`, or for its missing inputs. The view is the engine's last
+/// sync, which can trail the node by one interval; a refusal is retryable.
+fn check_warning_valid(
+    timelocks: TimelockParams,
+    warning_txid: Txid,
+    status: Option<&TradeChainStatus>,
+) -> Result<()> {
+    let not_yet = |why: String| Err(error::status(Reason::TxNotYetValid, why));
+    let Some(status) = status else {
+        return not_yet("the chain engine has not synced this trade yet".to_owned());
+    };
+    let Some(deposit_height) = status.deposit.block_height else {
+        return not_yet("the Deposit Tx is not confirmed".to_owned());
+    };
+    let first_tip = timelocks.first_warning_tip(deposit_height);
+    if status.tip_height < first_tip {
+        return not_yet(format!(
+            "the Warning Tx is valid from tip {first_tip}, the tip is {}",
+            status.tip_height
+        ));
+    }
+    check_warning_inputs_unspent(warning_txid, status)
+}
+
+/// Refuses our Warning Tx once the engine has seen another tx spend BP or SP, or conflict the
+/// Deposit Tx: the peer's Warning Tx, the Swap Tx, a Custom Payout Tx or a payout sweep. Ours can
+/// then never confirm (ADR-0005 D2, retirement), and the trade would sit in its own Warning state
+/// with no way back to the close the chain shows.
+fn check_warning_inputs_unspent(warning_txid: Txid, status: &TradeChainStatus) -> Result<()> {
+    let competing = status.spends.iter().find(|spend| {
+        spend.txid != warning_txid
+            && (matches!(
+                spend.watched,
+                WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout
+            ) || spend.class == SpendClass::DepositConflicted)
+    });
+    match competing {
+        Some(spend) => Err(error::status(
+            Reason::InputsSpent,
+            format!(
+                "a {} spend took an input of the Warning Tx, which can never confirm",
+                spend_class_name(spend.class)
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether the engine has seen `txid` spend one of the trade's watched outputs.
+fn spent_by(status: &TradeChainStatus, txid: Txid) -> bool {
+    status.spends.iter().any(|spend| spend.txid == txid)
+}
+
+/// The child our Warning Tx goes out with, if any, decided before the trade changes (RW-31,
+/// ADR-0003 D4 (b)). None when the Warning Tx pays the target. A child that the wallet cannot fund
+/// or that would pass the spend cap leaves the Warning Tx alone if it pays the relay floor, as a
+/// node then takes it (ADR-0003 D4 (f)); nothing attaches a child later yet (`BumpFee`, WP-10).
+/// Without a relay floor nothing tells whether the Warning Tx alone would be taken, so it is
+/// refused, retryably, rather than decided on a guess.
+fn warning_child(
+    presigned: FeeRate,
+    target: FeeRate,
+    relay_floor: Option<FeeRate>,
+    build_child: impl FnOnce() -> wallet::error::Result<Transaction>,
+) -> Result<Option<Transaction>> {
+    let Some(relay_floor) = relay_floor else {
+        return Err(error::status(
+            Reason::ChainBackendUnavailable,
+            "the node gave no relay floor for the Warning Tx",
+        ));
+    };
+    if presigned >= target {
+        return Ok(None);
+    }
+    match build_child() {
+        Ok(child) => Ok(Some(child)),
+        Err(WalletErrorKind::Cpfp(
+            e @ (CpfpError::Unfunded { .. } | CpfpError::OverSpendCap { .. }),
+        )) if presigned >= relay_floor => {
+            warn!(%presigned, %target, error = %e, "No child for the Warning Tx: it goes out alone.");
+            Ok(None)
+        }
+        Err(e) => Err(ProtocolErrorKind::from(e).into()),
+    }
+}
+
+/// Keeps the coins that the child of our Warning Tx spends besides the anchor from a later trade
+/// or send while the child is unconfirmed. Locking a coin again changes nothing.
+// TODO(RP-04): nothing releases these locks when the child is dropped and never confirms.
+fn lock_child_coins(
+    wallet: &mut dyn ProtocolWalletApi,
+    warning_txid: Txid,
+    child: Option<&Transaction>,
+) -> Result<()> {
+    for input in child
+        .into_iter()
+        .flat_map(|child| &child.input)
+        .filter(|input| input.previous_output.txid != warning_txid)
+    {
+        wallet
+            .lock_utxo(input.previous_output)
+            .map_err(ProtocolErrorKind::from)?;
+    }
+    Ok(())
+}
+
+fn warning_response(
+    warning_tx: &Transaction,
+    child: Option<&Transaction>,
+) -> PublishWarningTxResponse {
+    PublishWarningTxResponse {
+        warning_tx: consensus::serialize(warning_tx),
+        cpfp_child_tx: child.map(consensus::serialize),
+    }
+}
+
+/// A Warning Tx the backend did not take, after the step moved the trade to its own Warning
+/// state and queued the tx: the step applied, so the reason is [`Reason::BroadcastFailed`] (maybe
+/// applied) whatever the backend said, never one that tells a client nothing changed. The tx
+/// stays queued and the engine submits it again at every block, so the trade's chain status says
+/// when it is in.
+fn warning_not_taken(txid: Txid, outcome: &chain::observe::BroadcastOutcome) -> Status {
+    DaemonError::new(
+        Reason::BroadcastFailed,
+        format!(
+            "the Warning Tx was not taken ({outcome:?}); the trade is in its own Warning state and \
+             the tx stays queued: retry PublishWarningTx"
+        ),
+    )
+    .with_txid(&txid)
+    .into()
+}
 
 /// The status of a required request field that is absent.
 fn missing_field(field: &str) -> Status {
@@ -1754,6 +2075,7 @@ mod tests {
                 trade_wallet: Some(Arc::new(QueuedFirst(Arc::clone(&engine)))),
                 chain_engine: Some(Arc::clone(&engine)),
                 durable: Arc::default(),
+                fee_estimator: None,
             };
             let published = musig
                 .broadcast_trade_tx("trade", &tx, forget_if_refused)
@@ -1798,7 +2120,7 @@ mod tests {
                 |txid| {
                     RecordFailed {
                         txid,
-                        source: wallet::error::WalletErrorKind::TransactionNotFound(txid),
+                        source: WalletErrorKind::TransactionNotFound(txid),
                     }
                     .into()
                 },
@@ -1819,6 +2141,7 @@ mod tests {
                 trade_wallet: Some(Arc::new(FailingPublish(error))),
                 chain_engine: Some(Arc::clone(&engine)),
                 durable: Arc::default(),
+                fee_estimator: None,
             };
             let tx = Transaction {
                 version: Version::TWO,
@@ -1846,6 +2169,7 @@ mod tests {
             trade_wallet: None,
             chain_engine: None,
             durable: Arc::default(),
+            fee_estimator: None,
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: "trade".to_owned(),
@@ -1899,6 +2223,7 @@ mod tests {
                 0,
             ))),
             durable: Arc::default(),
+            fee_estimator: None,
         };
         let trade_id = "no-tip";
         assert!(musig.trade_models.add_trade_model(TradeModel::new(
@@ -1945,6 +2270,7 @@ mod tests {
             trade_wallet: None,
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
+            fee_estimator: None,
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: trade_id.clone(),
@@ -1974,6 +2300,7 @@ mod tests {
                 0,
             ))),
             durable: Arc::default(),
+            fee_estimator: None,
         };
         let subscribe = |trade_id: &str| {
             musig.subscribe_trade_chain_status(Request::new(SubscribeTradeChainStatusRequest {
@@ -1996,15 +2323,16 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
     }
 
-    /// A trade wallet over a test wallet, whose first `publish` has an unknown outcome. It
-    /// records every tx it is asked to publish.
-    struct FirstPublishFails {
+    /// A trade wallet over a test wallet, which records every tx it is asked to publish. Its
+    /// first `publish` has an unknown outcome unless `failed` starts set, as it does for every
+    /// test that is not about that failure.
+    struct TestTradeWallet {
         wallet: tokio::sync::Mutex<crate::protocol::trade_tests::TestWallet>,
         failed: std::sync::atomic::AtomicBool,
         published: Mutex<Vec<Transaction>>,
     }
 
-    impl FirstPublishFails {
+    impl TestTradeWallet {
         fn new(wallet: crate::protocol::trade_tests::TestWallet) -> Self {
             Self {
                 wallet: tokio::sync::Mutex::new(wallet),
@@ -2019,7 +2347,7 @@ mod tests {
     }
 
     #[tonic::async_trait]
-    impl TradeWallet for FirstPublishFails {
+    impl TradeWallet for TestTradeWallet {
         async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>> {
             Ok(tokio::sync::MutexGuard::map(
                 self.wallet.lock().await,
@@ -2075,9 +2403,10 @@ mod tests {
         let musig = MusigImpl {
             trade_models,
             steps: Arc::default(),
-            trade_wallet: Some(Arc::new(FirstPublishFails::new(seller.wallet))),
+            trade_wallet: Some(Arc::new(TestTradeWallet::new(seller.wallet))),
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
+            fee_estimator: None,
         };
         (musig, engine, outbox)
     }
@@ -2137,11 +2466,12 @@ mod tests {
         let musig = MusigImpl {
             trade_models: Arc::default(),
             steps: Arc::default(),
-            trade_wallet: Some(Arc::new(FirstPublishFails::new(
+            trade_wallet: Some(Arc::new(TestTradeWallet::new(
                 crate::protocol::trade_tests::TestWallet::funded(0),
             ))),
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
+            fee_estimator: None,
         };
         let with_witness = |byte| Transaction {
             version: Version::TWO,
@@ -2163,19 +2493,959 @@ mod tests {
         assert_eq!(queued, vec![Submission::Single(good)]);
     }
 
+    /// Where a trade's Deposit Tx is when its Warning Tx is to be posted.
+    #[derive(Clone, Copy, Debug)]
+    enum DepositAt {
+        /// The engine has never synced the trade.
+        Unsynced,
+        Unconfirmed,
+        /// In a block with this many blocks on top of it.
+        Buried(u32),
+    }
+
+    /// The first tip at which a node takes the Warning Tx: W - 1 blocks on the deposit's.
+    const WARNING_VALID: DepositAt =
+        DepositAt::Buried(protocol::timelocks::REGTEST_TIMELOCKS.warning as u32 - 1);
+
+    /// The poster's side of a set-up trade, the seller's unless `buyer_posts`, with a spare
+    /// confirmed coin of `spare` unless it is zero, tracked by an engine with `outbox` on a mock
+    /// chain whose relay floor is `relay_floor`, and its Deposit Tx at `deposit`.
+    struct Posting {
+        trade_id: String,
+        trade_models: Arc<TradeModelMemoryStore>,
+        engine: Arc<ChainEngine>,
+        chain: Arc<chain::mock::MockChain>,
+        driver: ChainDriver,
+        wallet: Option<Box<crate::protocol::trade_tests::TestWallet>>,
+        /// The other trader's signed Warning Tx, which spends the same deposit outputs.
+        peer_warning: Transaction,
+    }
+
+    impl Posting {
+        async fn new(
+            relay_floor: Option<FeeRate>,
+            spare: Amount,
+            deposit: DepositAt,
+            outbox: Arc<dyn crate::chain_engine::Outbox>,
+        ) -> Self {
+            Self::of(false, relay_floor, spare, deposit, outbox).await
+        }
+
+        async fn of(
+            buyer_posts: bool,
+            relay_floor: Option<FeeRate>,
+            spare: Amount,
+            deposit: DepositAt,
+            outbox: Arc<dyn crate::chain_engine::Outbox>,
+        ) -> Self {
+            // Built apart, so that the future holds no trade across its awaits.
+            let (posting, deposit_tx) = Self::build(buyer_posts, relay_floor, spare, outbox);
+            match deposit {
+                DepositAt::Unsynced => {}
+                DepositAt::Unconfirmed => posting.driver.sync_once().await.unwrap(),
+                DepositAt::Buried(blocks) => {
+                    posting.chain.mine_with(vec![deposit_tx]);
+                    posting.chain.mine_blocks(blocks);
+                    posting.driver.sync_once().await.unwrap();
+                }
+            }
+            posting
+        }
+
+        fn build(
+            buyer_posts: bool,
+            relay_floor: Option<FeeRate>,
+            spare: Amount,
+            outbox: Arc<dyn crate::chain_engine::Outbox>,
+        ) -> (Self, Transaction) {
+            let trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
+            let deposit_tx = trade
+                .buyer
+                .model
+                .signed_deposit_tx_with(trade.seller.model.deposit_psbt().unwrap().clone())
+                .unwrap();
+            let (mut poster, peer) = if buyer_posts {
+                (trade.buyer, trade.seller)
+            } else {
+                (trade.seller, trade.buyer)
+            };
+            let peer_warning = peer.model.my_warning_tx().unwrap().tx;
+            if spare > Amount::ZERO {
+                poster.wallet.add_confirmed_coin(spare).unwrap();
+            }
+            let chain = Arc::new(chain::mock::MockChain::new());
+            chain.set_relay_floor(relay_floor);
+            let engine = Arc::new(ChainEngine::new(
+                Arc::clone(&chain) as _,
+                Arc::clone(&chain) as _,
+                outbox,
+                0,
+            ));
+            engine.track(
+                poster.model.trade_id(),
+                poster.model.tracked_trade(0).unwrap(),
+            );
+            let trade_id = poster.model.trade_id().to_owned();
+            let trade_models = Arc::new(TradeModelMemoryStore::default());
+            assert!(trade_models.add_trade_model(poster.model));
+            let driver = ChainDriver {
+                engine: Arc::clone(&engine),
+                trade_models: Arc::clone(&trade_models),
+                trade_wallet: None,
+                durable: Arc::default(),
+            };
+            let posting = Self {
+                trade_id,
+                trade_models,
+                engine,
+                chain,
+                driver,
+                wallet: Some(Box::new(poster.wallet)),
+                peer_warning,
+            };
+            (posting, deposit_tx)
+        }
+
+        /// The poster's daemon over the posting's wallet; there is one wallet, so one daemon.
+        fn daemon(&mut self) -> MusigImpl {
+            MusigImpl {
+                trade_models: Arc::clone(&self.trade_models),
+                steps: Arc::default(),
+                trade_wallet: Some(Arc::new(TestTradeWallet {
+                    failed: std::sync::atomic::AtomicBool::new(true),
+                    ..TestTradeWallet::new(*self.wallet.take().expect("one daemon"))
+                })),
+                chain_engine: Some(Arc::clone(&self.engine)),
+                durable: Arc::default(),
+                fee_estimator: None,
+            }
+        }
+    }
+
+    /// The seller's daemon of a [`Posting`] whose Warning Tx is valid, with a memory outbox.
+    async fn seller_to_post_a_warning(
+        relay_floor: Option<FeeRate>,
+        spare: Amount,
+    ) -> (MusigImpl, Arc<chain::mock::MockChain>, Arc<MemoryOutbox>) {
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting =
+            Posting::new(relay_floor, spare, WARNING_VALID, Arc::clone(&outbox) as _).await;
+        (posting.daemon(), posting.chain, outbox)
+    }
+
+    const SPARE: Amount = Amount::from_sat(100_000);
+
+    fn publish_warning() -> Request<PublishWarningTxRequest> {
+        Request::new(PublishWarningTxRequest {
+            trade_id: "SellerAsTaker".to_owned(),
+        })
+    }
+
+    fn state_of(musig: &MusigImpl) -> TradeState {
+        musig
+            .trade_model("SellerAsTaker")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .state()
+    }
+
+    fn kwu(sat: u64) -> FeeRate {
+        FeeRate::from_sat_per_kwu(sat)
+    }
+
+    /// An estimator that always answers `rate`, or never with `None`.
+    fn estimator(rate: Option<FeeRate>) -> Arc<FeeEstimator> {
+        struct NoEstimate;
+        impl crate::fee_estimate::FeeSource for NoEstimate {
+            fn fetch(&self, _: u16) -> chain::observe::BoxFuture<'_, Option<FeeRate>> {
+                Box::pin(async { None })
+            }
+        }
+        Arc::new(FeeEstimator::new(match rate {
+            Some(rate) => Arc::new(crate::fee_estimate::FixedFeeSource(rate)),
+            None => Arc::new(NoEstimate),
+        }))
+    }
+
+    /// The fees of a Warning Tx and its child as a package, and whether they lift it to `target`
+    /// on the vsizes a node rounds up per tx.
+    fn package_reaches(
+        musig: &MusigImpl,
+        warning: &Transaction,
+        child: &Transaction,
+        spare: Amount,
+        target: FeeRate,
+    ) -> bool {
+        let warning_fee = musig
+            .trade_model("SellerAsTaker")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .my_warning_tx()
+            .unwrap()
+            .fee;
+        let anchor = warning.output[1].value;
+        let child_fee = anchor + spare - child.output.iter().map(|o| o.value).sum::<Amount>();
+        let vsize = (warning.vsize() + child.vsize()) as u64;
+        warning_fee + child_fee >= target.fee_vb(vsize).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_warning_below_the_relay_floor_goes_out_in_a_package_after_its_state_is_set() {
+        // RW-31: the Warning Tx, presigned at 2,500 sat/kwu, under a floor of 10,000.
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&response.warning_tx).unwrap();
+        let child: Transaction =
+            consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert_eq!(
+            child.input[0].previous_output,
+            bdk_wallet::bitcoin::OutPoint::new(warning.compute_txid(), 1),
+            "the anchor"
+        );
+        assert!(package_reaches(
+            &musig,
+            &warning,
+            &child,
+            SPARE,
+            kwu(10_000)
+        ));
+        assert_eq!(state_of(&musig), TradeState::SellersWarning);
+        let package = Submission::Package {
+            parent: warning,
+            child: child.clone(),
+        };
+        let queued: Vec<_> = outbox.entries().into_iter().map(|e| e.submission).collect();
+        assert_eq!(queued, vec![package.clone()]);
+        assert!(chain.submissions().contains(&package));
+        let wallet = Arc::clone(musig.trade_wallet().unwrap());
+        assert!(
+            wallet
+                .lock()
+                .await
+                .unwrap()
+                .is_utxo_locked(child.input[1].previous_output),
+            "the child's coin is kept for it"
+        );
+
+        // A retry is answered from the step: the same child, queued once, submitted again.
+        let retried = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(retried, response);
+        assert_eq!(outbox.entries().len(), 1);
+        let sent = chain
+            .submissions()
+            .iter()
+            .filter(|s| **s == package)
+            .count();
+        assert_eq!(sent, 2);
+    }
+
+    #[tokio::test]
+    async fn a_warning_package_goes_out_whole_on_a_p2p_backend_that_only_relays_it() {
+        // A compact block filter backend takes packages but only answers `Relayed` or `Unknown`
+        // (WP-04b). A package no peer fetched is an unknown outcome and stays queued; the retry
+        // submits it again, never the parent below the floor alone.
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        chain.script_outcome(Some(chain::observe::BroadcastOutcome::Unknown(
+            "no peer fetched it".to_owned(),
+        )));
+        let err = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .expect_err("no peer fetched the package");
+        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+        assert_eq!(state_of(&musig), TradeState::SellersWarning);
+
+        chain.script_outcome(Some(chain::observe::BroadcastOutcome::Relayed));
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let package = Submission::Package {
+            parent: consensus::deserialize(&response.warning_tx).unwrap(),
+            child: consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child"))
+                .unwrap(),
+        };
+        let queued: Vec<_> = outbox.entries().into_iter().map(|e| e.submission).collect();
+        assert_eq!(queued, vec![package.clone()]);
+        assert_eq!(chain.submissions(), vec![package.clone(), package]);
+    }
+
+    #[tokio::test]
+    async fn a_warning_that_pays_the_target_goes_out_alone() {
+        // A known relay floor below the presigned rate, and no estimate above it.
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(1_000)), SPARE).await;
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.cpfp_child_tx, None);
+        let warning: Transaction = consensus::deserialize(&response.warning_tx).unwrap();
+        let single = Submission::Single(warning);
+        assert_eq!(
+            outbox
+                .entries()
+                .into_iter()
+                .map(|e| e.submission)
+                .collect::<Vec<_>>(),
+            vec![single.clone()]
+        );
+        assert_eq!(chain.submissions(), vec![single]);
+        assert_eq!(state_of(&musig), TradeState::SellersWarning);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_estimate_above_the_relay_floor_sets_the_rate_of_the_child() {
+        // ADR-0003 D1 through the handler: a fresh estimate of 10,000 sat/kwu over a relay floor
+        // of 2,000 makes the target; an estimator that has no answer leaves the floors.
+        let (mut musig, _, _) = seller_to_post_a_warning(Some(kwu(2_000)), SPARE).await;
+        musig.fee_estimator = Some(estimator(Some(kwu(10_000))));
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&response.warning_tx).unwrap();
+        let child: Transaction =
+            consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(package_reaches(
+            &musig,
+            &warning,
+            &child,
+            SPARE,
+            kwu(10_000)
+        ));
+        assert!(!package_reaches(
+            &musig,
+            &warning,
+            &child,
+            SPARE,
+            kwu(11_000)
+        ));
+
+        let (mut musig, _, _) = seller_to_post_a_warning(Some(kwu(2_000)), SPARE).await;
+        musig.fee_estimator = Some(estimator(None));
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            response.cpfp_child_tx, None,
+            "the presigned 2,500 pays the floors"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_warning_whose_child_cannot_be_had_goes_out_alone_if_it_pays_the_relay_floor() {
+        // ADR-0003 D4 (f): an estimate above the presigned rate asks for a child, but a wallet
+        // without a spare coin cannot fund one, and at the cap rate the package would pass the
+        // spend cap. The Warning Tx pays the relay floor of 2,000, so a node takes it alone.
+        for (estimate, spare) in [
+            (kwu(10_000), Amount::ZERO),
+            (fees::FEE_RATE_CAP, Amount::ONE_BTC),
+        ] {
+            let (mut musig, chain, outbox) =
+                seller_to_post_a_warning(Some(kwu(2_000)), spare).await;
+            musig.fee_estimator = Some(estimator(Some(estimate)));
+            let response = musig
+                .publish_warning_tx(publish_warning())
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(response.cpfp_child_tx, None, "{estimate}");
+            let single = Submission::Single(consensus::deserialize(&response.warning_tx).unwrap());
+            let queued: Vec<_> = outbox.entries().into_iter().map(|e| e.submission).collect();
+            assert_eq!(queued, vec![single.clone()]);
+            assert_eq!(chain.submissions(), vec![single]);
+            assert_eq!(state_of(&musig), TradeState::SellersWarning);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_warning_is_refused_before_any_change_without_an_engine_a_floor_or_its_child() {
+        let floor = Some(kwu(10_000));
+        // The last: a wallet that could fund a child at a relay floor of the cap rate, but the
+        // package would pay more than a quarter of the escrows (ADR-0003 `BUMP_SPEND_CAP_BPS`).
+        for (floor, spare, with_engine, refusal) in [
+            (
+                floor,
+                SPARE,
+                false,
+                (Reason::IllegalState, "no chain engine"),
+            ),
+            (
+                None,
+                SPARE,
+                true,
+                (Reason::ChainBackendUnavailable, "no relay floor"),
+            ),
+            (
+                floor,
+                Amount::ZERO,
+                true,
+                (Reason::InsufficientFunds, "more is needed"),
+            ),
+            (
+                Some(fees::FEE_RATE_CAP),
+                Amount::ONE_BTC,
+                true,
+                (Reason::IllegalState, "above their cap"),
+            ),
+        ] {
+            let outbox = Arc::new(MemoryOutbox::default());
+            let mut posting =
+                Posting::new(floor, spare, WARNING_VALID, Arc::clone(&outbox) as _).await;
+            let mut musig = posting.daemon();
+            if !with_engine {
+                musig.chain_engine = None;
+            }
+            let before = state_of(&musig);
+            let err = musig
+                .publish_warning_tx(publish_warning())
+                .await
+                .expect_err("refused");
+            assert_eq!(reason_of(&err), refusal.0, "{err}");
+            assert!(err.message().contains(refusal.1), "{err}");
+            assert_eq!(state_of(&musig), before);
+            assert_eq!(outbox.entries(), vec![]);
+            assert_eq!(posting.chain.submissions(), vec![]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_warning_is_refused_before_any_change_until_its_lock_from_the_confirmed_deposit_ends()
+    {
+        // The Warning Tx decides the trade for good, so it is not decided while a node would
+        // refuse it: before the engine has seen the deposit, while the deposit is unconfirmed,
+        // and at tip h_D + W - 2. From tip h_D + W - 1 it goes out.
+        let at_boundary =
+            DepositAt::Buried(u32::from(protocol::timelocks::REGTEST_TIMELOCKS.warning) - 2);
+        for deposit in [DepositAt::Unsynced, DepositAt::Unconfirmed, at_boundary] {
+            let outbox = Arc::new(MemoryOutbox::default());
+            let mut posting =
+                Posting::new(Some(kwu(1_000)), SPARE, deposit, Arc::clone(&outbox) as _).await;
+            let musig = posting.daemon();
+            let before = state_of(&musig);
+            let err = musig
+                .publish_warning_tx(publish_warning())
+                .await
+                .expect_err("not valid yet");
+            assert_eq!(reason_of(&err), Reason::TxNotYetValid, "{deposit:?}: {err}");
+            assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(state_of(&musig), before, "{deposit:?}");
+            assert_eq!(outbox.entries(), vec![], "{deposit:?}");
+            assert_eq!(posting.chain.submissions(), vec![], "{deposit:?}");
+
+            if matches!(deposit, DepositAt::Buried(_)) {
+                // One block later, at the first tip a node takes it at.
+                posting.chain.mine();
+                posting.driver.sync_once().await.unwrap();
+                musig.publish_warning_tx(publish_warning()).await.unwrap();
+                assert_eq!(state_of(&musig), TradeState::SellersWarning);
+                assert_eq!(outbox.entries().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rerun_of_a_step_that_queued_its_warning_answers_from_the_queue() {
+        // A daemon that queued the package and then lost the step's stored response (a restart
+        // in between, as the step store is in memory) builds no second child from other coins:
+        // the only spare coin is locked for the first one.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting = Posting::new(
+            Some(kwu(10_000)),
+            SPARE,
+            WARNING_VALID,
+            Arc::clone(&outbox) as _,
+        )
+        .await;
+        let first = posting.daemon();
+        let response = first
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let child: Transaction =
+            consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        // As after a coin lock that failed once the entry was queued.
+        let coin = child.input[1].previous_output;
+        let wallet = Arc::clone(first.trade_wallet().unwrap());
+        wallet.lock().await.unwrap().unlock_utxo(coin).unwrap();
+        let rerun = MusigImpl {
+            trade_models: Arc::clone(&first.trade_models),
+            steps: Arc::default(),
+            trade_wallet: first.trade_wallet.clone(),
+            chain_engine: first.chain_engine.clone(),
+            durable: Arc::clone(&first.durable),
+            fee_estimator: None,
+        };
+        let again = rerun
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again, response);
+        assert_eq!(outbox.entries().len(), 1);
+        assert!(
+            wallet.lock().await.unwrap().is_utxo_locked(coin),
+            "the rerun locks the child's coin again"
+        );
+    }
+
+    #[tokio::test]
+    async fn either_trader_posts_its_own_warning_with_a_child_of_its_own_anchor() {
+        // The buyer's and the seller's Warning Txs differ in escrow, anchor and keys; each
+        // poster's child spends its own Warning Tx's anchor and the state is its own Warning.
+        for (buyer_posts, own_state) in [
+            (true, TradeState::BuyersWarning),
+            (false, TradeState::SellersWarning),
+        ] {
+            let outbox = Arc::new(MemoryOutbox::default());
+            let mut posting = Posting::of(
+                buyer_posts,
+                Some(kwu(10_000)),
+                SPARE,
+                WARNING_VALID,
+                Arc::clone(&outbox) as _,
+            )
+            .await;
+            let trade_id = posting.trade_id.clone();
+            let musig = posting.daemon();
+            let own = musig
+                .trade_model(&trade_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .my_warning_tx()
+                .unwrap();
+            assert_ne!(own.tx, posting.peer_warning);
+            let response = musig
+                .publish_warning_tx(Request::new(PublishWarningTxRequest {
+                    trade_id: trade_id.clone(),
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let warning: Transaction = consensus::deserialize(&response.warning_tx).unwrap();
+            assert_eq!(warning, own.tx, "{trade_id}");
+            let child: Transaction =
+                consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child"))
+                    .unwrap();
+            assert_eq!(
+                child.input[0].previous_output,
+                bdk_wallet::bitcoin::OutPoint::new(warning.compute_txid(), own.anchor_vout),
+                "{trade_id}: the poster's anchor"
+            );
+            let state = musig
+                .trade_model(&trade_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .state();
+            assert_eq!(state, own_state, "{trade_id}");
+            let queued: Vec<_> = outbox.entries().into_iter().map(|e| e.submission).collect();
+            assert_eq!(
+                queued,
+                vec![Submission::Package {
+                    parent: warning,
+                    child: child.clone(),
+                }],
+                "{trade_id}"
+            );
+            let wallet = Arc::clone(musig.trade_wallet().unwrap());
+            assert!(
+                wallet
+                    .lock()
+                    .await
+                    .unwrap()
+                    .is_utxo_locked(child.input[1].previous_output),
+                "{trade_id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_warning_is_refused_before_any_change_once_the_peers_warning_spent_its_inputs() {
+        // The peer's Warning Tx spends BP and SP, so ours can never confirm: the trade is not
+        // moved into its own Warning state, from which it could not reach the peer's closures.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting = Posting::new(
+            Some(kwu(10_000)),
+            SPARE,
+            WARNING_VALID,
+            Arc::clone(&outbox) as _,
+        )
+        .await;
+        posting.chain.mine_with(vec![posting.peer_warning.clone()]);
+        posting.driver.sync_once().await.unwrap();
+        let musig = posting.daemon();
+        let before = state_of(&musig);
+        let err = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .expect_err("refused");
+        assert_eq!(reason_of(&err), Reason::InputsSpent, "{err}");
+        assert!(err.message().contains("Warning(Buyer)"), "{err}");
+        assert_eq!(state_of(&musig), before);
+        assert_eq!(outbox.entries(), vec![]);
+        assert_eq!(posting.chain.submissions(), vec![]);
+    }
+
+    #[test]
+    fn only_a_spend_of_a_payout_by_another_tx_or_a_deposit_conflict_blocks_our_warning() {
+        use crate::chain_engine::SpendStatus;
+        let ours = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        let other = Transaction {
+            lock_time: LockTime::from_consensus(1),
+            ..ours.clone()
+        };
+        let status = |watched, class, tx: &Transaction| TradeChainStatus {
+            revision: 0,
+            tip_height: 100,
+            deposit: crate::chain_engine::TxChainStatus {
+                txid: Txid::all_zeros(),
+                confirmations: 10,
+                block_height: Some(90),
+            },
+            spends: vec![SpendStatus {
+                watched,
+                class,
+                tx: Arc::new(tx.clone()),
+                txid: tx.compute_txid(),
+                confirmations: 1,
+            }],
+            alerts: vec![],
+        };
+        let ours_id = ours.compute_txid();
+        for watched in [WatchedOutput::BuyerPayout, WatchedOutput::SellerPayout] {
+            for class in [
+                SpendClass::Warning(Party::Buyer),
+                SpendClass::Swap,
+                SpendClass::CustomPayout,
+                SpendClass::PayoutSweep(Party::Seller),
+                SpendClass::UnknownSpend,
+            ] {
+                let err = check_warning_inputs_unspent(ours_id, &status(watched, class, &other))
+                    .expect_err("blocked");
+                assert_eq!(
+                    reason_of(&err),
+                    Reason::InputsSpent,
+                    "{watched:?} {class:?}"
+                );
+            }
+            let mine = status(watched, SpendClass::Warning(Party::Seller), &ours);
+            check_warning_inputs_unspent(ours_id, &mine).unwrap();
+            assert!(spent_by(&mine, ours_id));
+        }
+        let conflicted = status(
+            WatchedOutput::DepositInput,
+            SpendClass::DepositConflicted,
+            &other,
+        );
+        check_warning_inputs_unspent(ours_id, &conflicted).expect_err("no deposit");
+        // A spend of an escrow comes after a Warning Tx, whose own spend of BP and SP decides.
+        let escrow = status(
+            WatchedOutput::Escrow(Party::Buyer),
+            SpendClass::Redirect(Party::Seller),
+            &other,
+        );
+        check_warning_inputs_unspent(ours_id, &escrow).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rerun_after_our_warning_went_final_answers_without_a_child() {
+        // The engine drops the entry of a final Warning Tx, and a restart loses the stored step:
+        // the rerun answers with the Warning Tx alone, builds no child, locks no coin and
+        // submits nothing.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting = Posting::new(
+            Some(kwu(10_000)),
+            SPARE,
+            WARNING_VALID,
+            Arc::clone(&outbox) as _,
+        )
+        .await;
+        let first = posting.daemon();
+        let response = first
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&response.warning_tx).unwrap();
+        let child: Transaction =
+            consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        posting
+            .chain
+            .mine_with(vec![warning.clone(), child.clone()]);
+        posting
+            .chain
+            .mine_blocks(protocol::chain_watch::FINAL_DEPTH);
+        posting.driver.sync_once().await.unwrap();
+        assert_eq!(outbox.entries(), vec![], "final, so dropped");
+        let wallet = Arc::clone(first.trade_wallet().unwrap());
+        let coin = child.input[1].previous_output;
+        wallet.lock().await.unwrap().unlock_utxo(coin).unwrap();
+        let submitted = posting.chain.submissions().len();
+
+        let rerun = MusigImpl {
+            steps: Arc::default(),
+            trade_wallet: first.trade_wallet.clone(),
+            chain_engine: first.chain_engine.clone(),
+            trade_models: Arc::clone(&first.trade_models),
+            durable: Arc::clone(&first.durable),
+            fee_estimator: None,
+        };
+        let again = rerun
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again.warning_tx, response.warning_tx);
+        assert_eq!(again.cpfp_child_tx, None);
+        assert_eq!(outbox.entries(), vec![]);
+        assert_eq!(posting.chain.submissions().len(), submitted);
+        assert!(!wallet.lock().await.unwrap().is_utxo_locked(coin));
+    }
+
+    #[tokio::test]
+    async fn a_warning_the_backend_does_not_take_stays_queued_and_the_retry_submits_it_again() {
+        // After the commit a refusal of the backend, even one for the lock, is "maybe applied":
+        // the trade is in its own Warning state and the package stays queued.
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        for outcome in [
+            chain::observe::BroadcastOutcome::NotYetValid { retry_at_tip: None },
+            chain::observe::BroadcastOutcome::FeeTooLow,
+        ] {
+            chain.script_outcome(Some(outcome.clone()));
+            let err = musig
+                .publish_warning_tx(publish_warning())
+                .await
+                .expect_err("not taken");
+            assert_eq!(
+                reason_of(&err),
+                Reason::BroadcastFailed,
+                "{outcome:?}: {err}"
+            );
+            let detail = error::detail(&err).expect("a detail");
+            assert_eq!(detail.outcome(), Outcome::MaybeApplied);
+            let queued = outbox.entries();
+            assert_eq!(queued.len(), 1, "{outcome:?}");
+            assert_eq!(detail.txid, Some(queued[0].txid().to_string()));
+            assert_eq!(state_of(&musig), TradeState::SellersWarning);
+        }
+        chain.script_outcome(None);
+        let submitted = chain.submissions().len();
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(response.cpfp_child_tx.is_some());
+        assert_eq!(chain.submissions().len(), submitted + 1);
+        assert_eq!(outbox.entries().len(), 1);
+    }
+
+    /// An outbox whose puts fail while `failing` is set.
+    #[derive(Default)]
+    struct FlakyOutbox {
+        inner: MemoryOutbox,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::chain_engine::Outbox for FlakyOutbox {
+        fn put(&self, entry: OutboxEntry) -> Result<(), chain::ChainApiError> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(chain_error());
+            }
+            self.inner.put(entry)
+        }
+
+        fn entries(&self) -> Vec<OutboxEntry> {
+            self.inner.entries()
+        }
+
+        fn remove(&self, txid: Txid) {
+            self.inner.remove(txid);
+        }
+    }
+
+    #[tokio::test]
+    async fn our_warning_state_is_stored_before_the_warning_is_queued() -> anyhow::Result<()> {
+        // ADR-0004 D3 and ADR-0005 D8 on a daemon with a trade store: the queue fails after the
+        // commit, so the stored record, which the failed step goes back to, is our own Warning
+        // state with nothing queued. The retry then queues the Warning Tx once.
+        use crate::durable_trades::tests::StoreWallet;
+        let dir = tempfile::tempdir()?;
+        let outbox = Arc::new(FlakyOutbox::default());
+        let mut posting = Posting::new(
+            Some(kwu(10_000)),
+            SPARE,
+            WARNING_VALID,
+            Arc::clone(&outbox) as _,
+        )
+        .await;
+        let wallet = StoreWallet::new(*posting.wallet.take().expect("the seller's wallet"));
+        let mut musig = MusigImpl::with_trade_wallet(Arc::new(wallet))
+            .with_trade_store(dir.path().to_path_buf(), Arc::default());
+        musig.trade_models = Arc::clone(&posting.trade_models);
+        musig.chain_engine = Some(Arc::clone(&posting.engine));
+        // Opened with the trade known, so that the sweep keeps its deposit inputs locked.
+        musig.trades_ready().await?;
+        let trade_id = "SellerAsTaker";
+        musig
+            .durable
+            .commit(&musig.trade_model(trade_id)?.lock().unwrap())?;
+        let commits = musig.durable.state_seq(trade_id);
+
+        outbox
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .expect_err("the queue fails");
+        assert_eq!(reason_of(&failed), Reason::StoreFailure);
+        assert_eq!(musig.durable.state_seq(trade_id), commits + 1);
+        assert_eq!(state_of(&musig), TradeState::SellersWarning, "as stored");
+        assert_eq!(outbox.entries(), vec![]);
+        assert_eq!(posting.chain.submissions(), vec![]);
+
+        outbox
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await?
+            .into_inner();
+        assert!(response.cpfp_child_tx.is_some());
+        assert_eq!(outbox.entries().len(), 1);
+        assert_eq!(
+            musig.durable.state_seq(trade_id),
+            commits + 1,
+            "no new commit"
+        );
+        Ok(())
+    }
+
+    // Needs the regtest node of `testenv`, as the regtest tests of `protocol::trade_tests` in
+    // this crate's unit target do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_low_fee_warning_goes_out_with_its_child_through_the_rpc_on_regtest()
+    -> anyhow::Result<()> {
+        // RW-31 end to end: PublishWarningTx on a daemon whose chain engine is a Bitcoin Core
+        // node (CoreRpcChain) whose mempool minimum has risen above the presigned rate. The
+        // handler reads the node's relay floor, builds the child, queues the package and the
+        // engine submits it with `submitpackage`; both confirm in the next block.
+        use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+        use protocol::fees::FEE_RATE_FLOOR;
+
+        use crate::chain_backend::CoreRpcChain;
+        use crate::protocol::trade_tests::{
+            blocks_until_accepted, fill_mempool_above, mine_exactly, tip_of,
+            trade_with_a_confirmed_deposit_at,
+        };
+
+        let mut config = testenv::Config::default();
+        config.bitcoind.args.extend([
+            "-maxmempool=5",
+            "-datacarriersize=100000",
+            "-minrelaytxfee=0.00001",
+        ]);
+        let mut env = testenv::TestEnv::new_with_conf(config)?;
+        env.mine_blocks(300)?;
+        let (trade, _) = trade_with_a_confirmed_deposit_at(&mut env, FEE_RATE_FLOOR)?;
+        let seller = trade.seller;
+        let own = seller.model.my_warning_tx()?;
+        blocks_until_accepted(&mut env, &own.tx)?;
+        let client = env.bitcoin_core_rpc_client()?;
+        fill_mempool_above(&client, own.fee / own.tx.weight())?;
+
+        let core = Arc::new(CoreRpcChain::new(Arc::new(env.bitcoin_core_rpc_client()?)));
+        let outbox = Arc::new(MemoryOutbox::default());
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&core) as _,
+            core as _,
+            Arc::clone(&outbox) as _,
+            0,
+        ));
+        engine.track(seller.model.trade_id(), seller.model.tracked_trade(0)?);
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(seller.model));
+        ChainDriver {
+            engine: Arc::clone(&engine),
+            trade_models: Arc::clone(&trade_models),
+            trade_wallet: None,
+            durable: Arc::default(),
+        }
+        .sync_once()
+        .await?;
+        let musig = MusigImpl {
+            trade_models,
+            steps: Arc::default(),
+            trade_wallet: Some(Arc::new(TestTradeWallet::new(seller.wallet))),
+            chain_engine: Some(engine),
+            durable: Arc::default(),
+            fee_estimator: None,
+        };
+
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await?
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&response.warning_tx)?;
+        let child: Transaction =
+            consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child"))?;
+        assert_eq!(warning, own.tx);
+        assert_eq!(state_of(&musig), TradeState::SellersWarning);
+        let in_mempool = client.get_raw_mempool()?;
+        for tx in [&warning, &child] {
+            assert!(
+                in_mempool.contains(&tx.compute_txid()),
+                "{}",
+                tx.compute_txid()
+            );
+        }
+        let tip = tip_of(&env)?;
+        assert_eq!(mine_exactly(&env, &[&warning, &child])?, tip + 1);
+        for tx in [&warning, &child] {
+            let info = client.get_raw_transaction_info(&tx.compute_txid(), None)?;
+            assert_eq!(info.confirmations, Some(1), "{}", tx.compute_txid());
+        }
+        Ok(())
+    }
+
     /// The seller's daemon of `trade` without a chain engine, and its trade wallet.
     fn seller_without_an_engine(
         seller: crate::protocol::trade_tests::Trader,
-    ) -> (MusigImpl, Arc<FirstPublishFails>) {
+    ) -> (MusigImpl, Arc<TestTradeWallet>) {
         let trade_models = Arc::new(TradeModelMemoryStore::default());
         assert!(trade_models.add_trade_model(seller.model));
-        let wallet = Arc::new(FirstPublishFails::new(seller.wallet));
+        let wallet = Arc::new(TestTradeWallet::new(seller.wallet));
         let musig = MusigImpl {
             trade_models,
             steps: Arc::default(),
             trade_wallet: Some(Arc::clone(&wallet) as _),
             chain_engine: None,
             durable: Arc::default(),
+            fee_estimator: None,
         };
         (musig, wallet)
     }

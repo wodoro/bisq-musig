@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serde_serialized_types(&[
             "ReceiverAddressAndAmount", "PartialSignaturesRequest", "DepositTxSignatureRequest",
             "PublishDepositTxRequest", "SubscribeTxConfirmationStatusRequest", "ContractualTxIds",
-            "CustomPayoutPsbtRequest"
+            "CustomPayoutPsbtRequest", "PublishWarningTxRequest"
         ])
         .serde_serialized_type("PubKeySharesRequest", &[
             enum_field("myRole", "Role")
@@ -93,6 +93,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .serde_serialized_type("CustomCloseTradeResponse", &[
             hex("customPayoutTx")
+        ])
+        .serde_serialized_type("PublishWarningTxResponse", &[
+            hex("warningTx"), opt_hex("cpfpChildTx")
         ])
 
         // ...and for the bisq2-facing `wallet` (BMPWallet) types.

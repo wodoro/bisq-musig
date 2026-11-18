@@ -474,6 +474,12 @@ mod tests {
         fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
             self.wallet.is_utxo_locked(utxo)
         }
+        fn build_cpfp_child(
+            &mut self,
+            request: &wallet::cpfp::CpfpRequest<'_>,
+        ) -> wallet::error::Result<Transaction> {
+            self.wallet.build_cpfp_child(request)
+        }
     }
 
     #[test]

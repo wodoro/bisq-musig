@@ -3,8 +3,9 @@ pub mod utils;
 
 pub mod bmp_wallet;
 pub mod chain_data_source;
-pub mod password;
+pub mod cpfp;
 pub mod error;
+pub mod password;
 pub mod persisted;
 pub mod protocol_wallet_api;
 #[cfg(test)]

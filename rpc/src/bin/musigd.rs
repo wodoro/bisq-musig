@@ -21,6 +21,7 @@ use rpc::bmp_wallet_service::{
 use rpc::chain_backend::CoreRpcChain;
 use rpc::chain_engine::ChainEngine;
 use rpc::daemon::{self, DaemonImpl, DaemonWallet, Services};
+use rpc::fee_estimate::FeeEstimator;
 use rpc::lifecycle::{self, DataDir, DataDirError, OwnerWatch, exit_code};
 use rpc::server::{MusigImpl, WalletImpl, trades_allowed_on};
 use rpc::trade_store::{STORE_FILE, StoreOutbox};
@@ -123,7 +124,7 @@ async fn core_rpc_chain_engine(
     rpc_client: &Arc<BitcoinCoreClient>,
     network: Network,
     outbox: Arc<StoreOutbox>,
-) -> Result<Arc<ChainEngine>, Failure> {
+) -> Result<(Arc<ChainEngine>, Arc<FeeEstimator>), Failure> {
     let core = Arc::new(CoreRpcChain::new(Arc::clone(rpc_client)));
     let node_network = core
         .network()
@@ -140,12 +141,15 @@ async fn core_rpc_chain_engine(
         .map_err(|e| Failure::other(format!("--chain-watch: {e}")))?
         .height;
     info!(base_height, "Chain engine on Bitcoin Core RPC.");
-    Ok(Arc::new(ChainEngine::new(
+    // The node also gives the fee estimate until the client pushes one (ADR-0003 D1, WP-10).
+    let estimator = Arc::new(FeeEstimator::for_network(network, Arc::clone(&core) as _));
+    let engine = Arc::new(ChainEngine::new(
         Arc::clone(&core) as _,
         core,
         outbox,
         base_height,
-    )))
+    ));
+    Ok((engine, estimator))
 }
 
 /// What the chain engine runs on.
@@ -233,7 +237,7 @@ async fn with_chain_watch(
     cbf: Option<&CbfChain>,
     outbox: Arc<StoreOutbox>,
 ) -> Result<(MusigImpl, Option<JoinHandle<()>>), Failure> {
-    let engine = match (backend, cbf) {
+    let (engine, estimator) = match (backend, cbf) {
         (ChainBackend::None, _) => {
             let has_peers = !cli.wallet_peers.is_empty();
             if let Some(warning) = unwatched_warning(has_peers, cli.wallet_network) {
@@ -242,9 +246,13 @@ async fn with_chain_watch(
             return Ok((musig, None));
         }
         (ChainBackend::CoreRpc, _) => {
-            core_rpc_chain_engine(rpc_client, cli.wallet_network, outbox).await?
+            let (engine, estimator) =
+                core_rpc_chain_engine(rpc_client, cli.wallet_network, outbox).await?;
+            (engine, Some(estimator))
         }
-        (ChainBackend::CompactFilters, Some(cbf)) => cbf_chain_engine(cbf, outbox),
+        // No fee estimate source on compact block filters: the Warning Tx's target falls back
+        // to the relay floor and the presigned rate until a client pushes one (WP-10).
+        (ChainBackend::CompactFilters, Some(cbf)) => (cbf_chain_engine(cbf, outbox), None),
         (ChainBackend::CompactFilters, None) => {
             return Err(Failure::other(
                 "no compact block filter node was built for the chain engine",
@@ -252,6 +260,10 @@ async fn with_chain_watch(
         }
     };
     let period = engine_sync_period(cli.wallet_poll_secs)?;
+    let musig = match estimator {
+        Some(estimator) => musig.with_fee_estimator(estimator),
+        None => musig,
+    };
     let (musig, driver) = musig.with_chain_engine(engine, period);
     Ok((musig, Some(driver)))
 }

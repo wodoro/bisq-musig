@@ -6,8 +6,8 @@ use bdk_electrum::BdkElectrumClient;
 use bdk_electrum::bdk_core::bitcoin::bip32::Xpriv;
 use bdk_electrum::electrum_client::Client;
 use bdk_wallet::bitcoin::{
-    Address, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, XOnlyPublicKey, absolute,
-    secp256k1,
+    Address, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, XOnlyPublicKey,
+    absolute, secp256k1,
 };
 use bdk_wallet::coin_selection::CoinSelectionAlgorithm;
 use bdk_wallet::descriptor::{Descriptor, ExtendedDescriptor};
@@ -20,6 +20,7 @@ use rand::RngCore as _;
 use secp::Scalar;
 
 use crate::bmp_wallet::STOP_GAP;
+use crate::cpfp::{self, CpfpRequest};
 use crate::error::WalletErrorKind::MalformedPsbt;
 use crate::error::{Result, WalletErrorKind};
 
@@ -65,7 +66,9 @@ pub trait ProtocolWalletApi {
         tap_tree: Option<TapTree<XOnlyPublicKey>>,
     ) -> Result<()>;
 
-    /// Lock one UTXO and exclude it from coin selection.
+    /// Lock one UTXO and exclude it from coin selection. Whether the lock outlives a restart
+    /// depends on the implementor: `BMPWallet` persists it at once, a bare `bdk_wallet::Wallet`
+    /// only stages it for its owner's next persist, and `MemWallet` has no storage.
     fn lock_utxo(&mut self, utxo: OutPoint) -> Result<()>;
     /// List currently unspent UTXOs that are locked.
     fn list_locked_utxos(&self) -> Vec<OutPoint>;
@@ -73,6 +76,10 @@ pub trait ProtocolWalletApi {
     fn unlock_utxo(&mut self, utxo: OutPoint) -> Result<()>;
     /// Whether an outpoint is currently locked.
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool;
+    /// Builds and signs a child of an unconfirmed tx that pays this wallet, such as the anchor of
+    /// a Warning Tx, so that the two confirm together at the request's target (ADR-0003 D4 (b)).
+    /// The child is not broadcast nor recorded: it goes out with its parent as a package.
+    fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction>;
 }
 
 pub struct MemWallet {
@@ -236,6 +243,10 @@ impl ProtocolWalletApi for MemWallet {
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.wallet.is_outpoint_locked(utxo)
     }
+
+    fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction> {
+        self.wallet.build_cpfp_child(request)
+    }
 }
 
 impl ProtocolWalletApi for Wallet {
@@ -298,6 +309,11 @@ impl ProtocolWalletApi for Wallet {
 
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.is_outpoint_locked(utxo)
+    }
+
+    fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction> {
+        let locked: Vec<OutPoint> = self.list_locked_unspent().collect();
+        cpfp::build_cpfp_child(self, request, &|outpoint| locked.contains(&outpoint))
     }
 }
 

@@ -20,7 +20,8 @@ use zeroize::Zeroizing;
 use crate::error::{self, Reason};
 use crate::pb::musigrpc::{
     CloseTradeRequest, CustomCloseTradeRequest, CustomPayoutPsbtRequest, DepositTxSignatureRequest,
-    NonceSharesRequest, PartialSignaturesRequest, PubKeySharesRequest, SwapTxSignatureRequest,
+    NonceSharesRequest, PartialSignaturesRequest, PubKeySharesRequest, PublishWarningTxRequest,
+    SwapTxSignatureRequest,
 };
 
 /// A step of a trade, as the table of ADR-0009 D4 names it.
@@ -34,6 +35,7 @@ pub(crate) enum Step {
     CloseTrade(CloseBranch),
     SignCustomPayoutTx,
     CustomCloseTrade,
+    PublishWarningTx,
 }
 
 /// The three ways to close a trade; whether another may follow is the state machine's answer.
@@ -71,6 +73,7 @@ impl_whole_request_step!(NonceSharesRequest, Step::GetNonceShares);
 impl_whole_request_step!(DepositTxSignatureRequest, Step::SignDepositTx);
 impl_whole_request_step!(CustomPayoutPsbtRequest, Step::SignCustomPayoutTx);
 impl_whole_request_step!(CustomCloseTradeRequest, Step::CustomCloseTrade);
+impl_whole_request_step!(PublishWarningTxRequest, Step::PublishWarningTx);
 
 impl StepRequest for PartialSignaturesRequest {
     /// With `buyerReadyToRelease`, only the trade id and the flag are used (2693220).

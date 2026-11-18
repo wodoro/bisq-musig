@@ -22,7 +22,7 @@ use protocol::multisig::{MultisigErrorKind, PointExt as _};
 use protocol::receiver::Receiver;
 use protocol::state::{ClosureType, TradeState};
 use protocol::transaction::{
-    RedirectTxBuilder, TransactionErrorKind, TransactionExt as _, WarningTxBuilder,
+    ClaimTxBuilder, RedirectTxBuilder, TransactionErrorKind, TransactionExt as _, WarningTxBuilder,
     swap_tx_key_spend_sighash,
 };
 use testenv::TestEnv;
@@ -181,6 +181,13 @@ impl ProtocolWalletApi for TestWallet {
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.wallet.is_utxo_locked(utxo)
     }
+
+    fn build_cpfp_child(
+        &mut self,
+        request: &wallet::cpfp::CpfpRequest<'_>,
+    ) -> wallet::error::Result<Transaction> {
+        self.wallet.build_cpfp_child(request)
+    }
 }
 
 pub(crate) struct Trader {
@@ -202,10 +209,19 @@ impl Trader {
         u32::from(matches!(role, Role::BuyerAsMaker | Role::BuyerAsTaker))
     }
 
-    /// `InitTrade`, with `wallet` as the trade wallet.
-    fn init_with(role: Role, wallet: TestWallet) -> Result<(Self, PubKeys)> {
+    /// `InitTrade` on regtest with the locks of `profile`, with `wallet` as the trade wallet.
+    fn init_with(
+        role: Role,
+        wallet: TestWallet,
+        profile: protocol::timelocks::NetworkProfile,
+    ) -> Result<(Self, PubKeys)> {
         let mut trader = Self {
-            model: TradeModel::new(format!("{role:?}"), role, Network::Regtest),
+            model: TradeModel::with_timelocks(
+                format!("{role:?}"),
+                role,
+                Network::Regtest,
+                profile,
+            )?,
             wallet,
             prepared_fee_rate: FEE_RATE,
         };
@@ -332,6 +348,20 @@ impl Trade {
     /// A trade whose traders get their wallets from `wallet`, buyer first.
     fn with_wallets(
         buyer_is_maker: bool,
+        wallet: impl FnMut(Role) -> Result<TestWallet>,
+    ) -> Result<Self> {
+        Self::with_profile(
+            buyer_is_maker,
+            protocol::timelocks::profile(Network::Regtest),
+            wallet,
+        )
+    }
+
+    /// A trade on regtest with the locks of `profile`, whose traders get their wallets from
+    /// `wallet`, buyer first.
+    fn with_profile(
+        buyer_is_maker: bool,
+        profile: protocol::timelocks::NetworkProfile,
         mut wallet: impl FnMut(Role) -> Result<TestWallet>,
     ) -> Result<Self> {
         let (buyer_role, seller_role) = if buyer_is_maker {
@@ -339,8 +369,8 @@ impl Trade {
         } else {
             (Role::BuyerAsTaker, Role::SellerAsMaker)
         };
-        let (buyer, buyer_keys) = Trader::init_with(buyer_role, wallet(buyer_role)?)?;
-        let (seller, seller_keys) = Trader::init_with(seller_role, wallet(seller_role)?)?;
+        let (buyer, buyer_keys) = Trader::init_with(buyer_role, wallet(buyer_role)?, profile)?;
+        let (seller, seller_keys) = Trader::init_with(seller_role, wallet(seller_role)?, profile)?;
         Ok(Self {
             buyer,
             seller,
@@ -1247,7 +1277,7 @@ fn the_claim_tx_sequence_is_the_csv_operand_of_the_escrow_it_spends() -> Result<
     use protocol::transaction::NetworkParams as _;
 
     let leaf_script = |claim_key: &XOnlyPublicKey, network: Network| -> Result<ScriptBuf> {
-        match warning_escrow_tap_tree(claim_key, network)? {
+        match warning_escrow_tap_tree(claim_key, network.claim_lock_time())? {
             TapTree::Leaf(miniscript) => Ok(miniscript.encode()),
             TapTree::Tree { .. } => anyhow::bail!("one leaf expected"),
         }
@@ -1286,7 +1316,12 @@ fn the_claim_tx_sequence_is_the_csv_operand_of_the_escrow_it_spends() -> Result<
 
     // The other networks use other locks, built by the same code.
     let claim_key = trade.buyer.model.keys.my_multisig_script_key.expect("set");
-    for network in [Network::Bitcoin, Network::Testnet4, Network::Signet] {
+    for network in [
+        Network::Bitcoin,
+        Network::Testnet,
+        Network::Testnet4,
+        Network::Signet,
+    ] {
         let model = TradeModel::new("csv".into(), Role::BuyerAsMaker, network);
         assert_eq!(
             model.buyer_txs.claim.builder.lock_time()?.to_sequence(),
@@ -1304,7 +1339,7 @@ fn the_claim_tx_sequence_is_the_csv_operand_of_the_escrow_it_spends() -> Result<
 #[test]
 fn the_penalty_is_signed_up_to_the_highest_fee_rate_and_not_above() -> Result<()> {
     // INV-0001-11 edge: 444 wu at 250,000 sat/kwu is 111,000 sat.
-    use super::MAX_FEE_RATE;
+    use protocol::fees::FEE_RATE_CAP as MAX_FEE_RATE;
     let mut trade = Trade::set_up(true)?;
     trade.release_swap_partial_signature()?;
     trade.close_cooperatively()?;
@@ -1382,6 +1417,48 @@ fn the_penalty_can_be_signed_again_at_any_fee_rate() -> Result<()> {
 }
 
 #[test]
+fn presigned_txs_over_their_fee_budget_are_refused_before_any_nonce_is_used() -> Result<()> {
+    // INV-0003-05 for the presigned budget of ADR-0003 D2. BP + SP is 260,000 sat here, so the
+    // budget is 13,000 sat. At 10,000 sat/kwu the seller's Warning Tx (846 wu) and its Redirect
+    // Tx with two receivers (788 wu) pay 16,340 sat; at 7,000 sat/kwu, 11,438 sat.
+    for (fee_rate, refused) in [(10_000, true), (7_000, false)] {
+        let fee_rate = FeeRate::from_sat_per_kwu(fee_rate);
+        let mut trade = Trade::new(true)?;
+        trade.buyer.prepared_fee_rate = fee_rate;
+        trade.seller.prepared_fee_rate = fee_rate;
+        let [from_buyer, from_seller] = trade.exchange_nonce_shares()?;
+        let receivers = receivers_with(
+            from_seller.redirection_amount_msat,
+            fee_rate,
+            [0.5, 0.5],
+            false,
+        );
+        for (trader, peer) in [
+            (&mut trade.buyer, &from_seller),
+            (&mut trade.seller, &from_buyer),
+        ] {
+            let result = trader.get_partial_signatures(peer.clone(), &receivers);
+            if !refused {
+                result?;
+                continue;
+            }
+            let error = result.expect_err("over the budget");
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(ProtocolErrorKind::FeeBudgetExceeded { fee, budget })
+                        if *fee == Amount::from_sat(16_340) && *budget == Amount::from_sat(13_000)
+                ),
+                "{error:?}"
+            );
+            // No nonce was used: there is no partial signature to send.
+            assert!(trader.model.my_partial_signatures_on_peer_txs().is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn the_nonce_shares_message_carries_the_half_psbt_and_redirection_amount() -> Result<()> {
     // RD-27: the conversion takes every field, so none can be left at a placeholder value.
     let mut trade = Trade::new(true)?;
@@ -1401,7 +1478,7 @@ fn the_nonce_shares_message_carries_the_half_psbt_and_redirection_amount() -> Re
 #[test]
 fn client_amounts_and_fee_rates_out_of_bounds_are_refused() -> Result<()> {
     // RP-14, with the provisional bounds.
-    use super::{MAX_FEE_RATE, MIN_FEE_RATE};
+    use protocol::fees::{FEE_RATE_CAP as MAX_FEE_RATE, FEE_RATE_FLOOR as MIN_FEE_RATE};
     type SetFeeRate = fn(&mut TradeModel, FeeRate) -> Result<(), ProtocolErrorKind>;
     let model = || TradeModel::new("bounds".into(), Role::SellerAsMaker, Network::Regtest);
     let out_of_bounds =
@@ -1459,29 +1536,35 @@ fn client_amounts_and_fee_rates_out_of_bounds_are_refused() -> Result<()> {
 fn prepared_txs_have_the_agreed_versions_lock_times_and_sequences() -> Result<()> {
     // INV-0001-07.
     use bdk_wallet::bitcoin::Sequence;
-    use protocol::transaction::{NetworkParams as _, REDIRECT_LOCK_TIME, REDIRECT_TX_VERSION};
-    for network in [
-        Network::Bitcoin,
-        Network::Testnet,
-        Network::Testnet4,
-        Network::Signet,
-        Network::Regtest,
+    use protocol::transaction::{NetworkParams as _, REDIRECT_TX_VERSION};
+    // INV-0002-04: the sequences as literals, so that a change of the profile shows here too.
+    let mainnet = [0x5A0, 1, 0x5A0];
+    for (network, [warning, redirect, claim]) in [
+        (Network::Bitcoin, mainnet),
+        (Network::Testnet, mainnet),
+        (Network::Testnet4, mainnet),
+        (Network::Signet, mainnet),
+        (Network::Regtest, [5, 1, 5]),
     ] {
         let model = TradeModel::new("locks".into(), Role::BuyerAsMaker, network);
+        assert_eq!(
+            model.timelocks,
+            protocol::timelocks::profile(network).timelocks
+        );
         for txs in [&model.buyer_txs, &model.seller_txs] {
             assert_eq!(
-                *txs.redirect.builder.lock_time()?,
-                REDIRECT_LOCK_TIME,
+                txs.warning.builder.lock_time()?.to_sequence(),
+                Sequence(warning),
                 "{network}"
             );
             assert_eq!(
-                *txs.warning.builder.lock_time()?,
-                network.warning_lock_time(),
+                txs.redirect.builder.lock_time()?.to_sequence(),
+                Sequence(redirect),
                 "{network}"
             );
             assert_eq!(
-                *txs.claim.builder.lock_time()?,
-                network.claim_lock_time(),
+                txs.claim.builder.lock_time()?.to_sequence(),
+                Sequence(claim),
                 "{network}"
             );
         }
@@ -1507,7 +1590,7 @@ fn prepared_txs_have_the_agreed_versions_lock_times_and_sequences() -> Result<()
                 (
                     prepared.redirect.builder.unsigned_tx()?.clone(),
                     REDIRECT_TX_VERSION,
-                    REDIRECT_LOCK_TIME.to_sequence(),
+                    network.redirect_lock_time().to_sequence(),
                 ),
                 (
                     prepared.claim.builder.unsigned_tx()?.clone(),
@@ -1878,8 +1961,10 @@ fn cooperative_trade_messages(
     let escrow_script =
         |key_ctx: &protocol::multisig::KeyCtx, leaf_key: &Scalar| -> Result<ScriptBuf> {
             let leaf_key = leaf_key.base_point_mul().to_public_key().into();
-            let merkle_root =
-                protocol::script_paths::warning_escrow_merkle_root(&leaf_key, Network::Regtest)?;
+            let merkle_root = protocol::script_paths::warning_escrow_merkle_root(
+                &leaf_key,
+                protocol::timelocks::REGTEST_TIMELOCKS.claim_lock_time(),
+            )?;
             Ok(key_ctx
                 .with_taproot_tweak(Some(&merkle_root))?
                 .p2tr_address(Network::Regtest)
@@ -1997,6 +2082,49 @@ fn receivers_with(
     receivers
 }
 
+// The setters keep the first value, so these replace the builders `TradeModel::new` set up.
+
+fn warning_lock_of_6(t: &mut Trader) {
+    for txs in [&mut t.model.buyer_txs, &mut t.model.seller_txs] {
+        txs.warning.builder = WarningTxBuilder::default();
+        txs.warning
+            .builder
+            .set_lock_time(relative::LockTime::from_height(6));
+    }
+}
+
+fn redirect_lock_of_2(t: &mut Trader) {
+    for txs in [&mut t.model.buyer_txs, &mut t.model.seller_txs] {
+        txs.redirect.builder = RedirectTxBuilder::default();
+        txs.redirect
+            .builder
+            .set_lock_time(relative::LockTime::from_height(2));
+    }
+}
+
+/// INV-0002-05 for C, which is in the claim leaf of each escrow and in the Claim Txs: as a peer
+/// with another profile would hold it, in both.
+fn claim_lock_of_6(t: &mut Trader) {
+    claim_leaf_lock_of_6(t);
+    claim_tx_lock_of_6(t);
+}
+
+/// As [`claim_lock_of_6`], in the claim leaf of each escrow only: the Warning Txs pay to another
+/// escrow key.
+fn claim_leaf_lock_of_6(t: &mut Trader) {
+    t.model.timelocks.claim = 6;
+}
+
+/// As [`claim_lock_of_6`], in the Claim Txs only: their sequence differs.
+fn claim_tx_lock_of_6(t: &mut Trader) {
+    for txs in [&mut t.model.buyer_txs, &mut t.model.seller_txs] {
+        txs.claim.builder = ClaimTxBuilder::default();
+        txs.claim
+            .builder
+            .set_lock_time(relative::LockTime::from_height(6));
+    }
+}
+
 #[test]
 fn traders_that_disagree_on_the_prepared_txs_fail_before_the_deposit_is_signed() -> Result<()> {
     // INV-0001-19 (fail closed). The seller's side diverges; the outputs hash case is in
@@ -2011,26 +2139,12 @@ fn traders_that_disagree_on_the_prepared_txs_fail_before_the_deposit_is_signed()
     let network = Network::Regtest;
     let agreed: SellerReceivers =
         |available, fee_rate| receivers_with(available, fee_rate, [0.5, 0.5], false);
-    // The setters keep the first value, so replace the builders `TradeModel::new` set up.
-    let warning_lock = |t: &mut Trader| {
-        for txs in [&mut t.model.buyer_txs, &mut t.model.seller_txs] {
-            txs.warning.builder = WarningTxBuilder::default();
-            txs.warning
-                .builder
-                .set_lock_time(relative::LockTime::from_height(6));
-        }
-    };
-    let redirect_lock = |t: &mut Trader| {
-        for txs in [&mut t.model.buyer_txs, &mut t.model.seller_txs] {
-            txs.redirect.builder = RedirectTxBuilder::default();
-            txs.redirect
-                .builder
-                .set_lock_time(relative::LockTime::from_height(2));
-        }
-    };
-    let cases: [(&str, Diverge, SellerReceivers); 6] = [
-        ("warning lock", warning_lock, agreed),
-        ("redirect lock", redirect_lock, agreed),
+    let cases: [(&str, Diverge, SellerReceivers); 9] = [
+        ("warning lock", warning_lock_of_6, agreed),
+        ("redirect lock", redirect_lock_of_2, agreed),
+        ("claim lock", claim_lock_of_6, agreed),
+        ("claim lock in the leaf", claim_leaf_lock_of_6, agreed),
+        ("claim lock in the Claim Txs", claim_tx_lock_of_6, agreed),
         (
             "prepared fee rate",
             |t| t.prepared_fee_rate = FeeRate::from_sat_per_kwu(2_600),
@@ -2059,6 +2173,10 @@ fn traders_that_disagree_on_the_prepared_txs_fail_before_the_deposit_is_signed()
     assert_ne!(
         network.redirect_lock_time(),
         relative::LockTime::from_height(2)
+    );
+    assert_ne!(
+        network.claim_lock_time(),
+        relative::LockTime::from_height(6)
     );
     for (name, diverge, seller_receivers) in cases {
         let mut trade = Trade::new(true)?;
@@ -2108,8 +2226,91 @@ fn traders_that_disagree_on_the_prepared_txs_fail_before_the_deposit_is_signed()
     Ok(())
 }
 
+#[test]
+fn traders_whose_timing_policies_differ_on_the_same_locks_still_agree() -> Result<()> {
+    // INV-0002-05: the timing policy is local and in no tx, so a peer with other margins builds
+    // and signs the same txs.
+    let mut trade = Trade::new(true)?;
+    trade.seller.model.timing = protocol::timelocks::TimingPolicy {
+        response_margin: 1,
+        swap_margin: 1,
+        ..protocol::timelocks::REGTEST_TIMING
+    };
+    assert_ne!(trade.seller.model.timing, trade.buyer.model.timing);
+    let nonces = trade.exchange_nonce_shares()?;
+    let partial_signatures = trade.exchange_partial_signatures(nonces)?;
+    trade.sign_deposit_txs(partial_signatures)?;
+    assert_eq!(
+        trade.buyer.model.deposit_psbt()?.unsigned_tx,
+        trade.seller.model.deposit_psbt()?.unsigned_tx
+    );
+    Ok(())
+}
+
+#[test]
+fn after_our_warning_no_key_share_is_released_and_no_normal_close_follows() -> Result<()> {
+    // INV-0002-13, the converse of the test above: once a trader is in its own Warning state, it
+    // yields no key share for the peer's payout, and no release or cooperative close follows,
+    // even with the peer's share for its own payout at hand.
+    let mut trade = trade_with_signed_swap_tx()?;
+    // Each trader's key share for the other's payout, taken out of band.
+    let buyers_share = *trade
+        .buyer
+        .model
+        .keys
+        .peers_payout_ctx()
+        .my_key_share()?
+        .prv_key()?;
+    let sellers_share = *trade
+        .seller
+        .model
+        .keys
+        .peers_payout_ctx()
+        .my_key_share()?
+        .prv_key()?;
+    for (trader, peers_share) in [
+        (&mut trade.buyer, sellers_share),
+        (&mut trade.seller, buyers_share),
+    ] {
+        let model = &mut trader.model;
+        model.decide_to_post_my_warning_tx()?;
+        let own = model.state;
+        assert!(
+            model.my_private_key_share_for_peer_output().is_err(),
+            "{own:?}"
+        );
+        // A ready-to-release state lies behind or off the order: no change, an error or a no-op.
+        assert!(
+            !matches!(model.set_buyer_ready_to_release(), Ok(true)),
+            "{own:?}"
+        );
+        assert!(
+            !matches!(model.set_seller_ready_to_release(), Ok(true)),
+            "{own:?}"
+        );
+        assert_eq!(model.state, own);
+        assert!(
+            model.my_private_key_share_for_peer_output().is_err(),
+            "{own:?}"
+        );
+        model.set_peer_private_key_share_for_my_output(peers_share)?;
+        assert!(
+            model
+                .close_trade(ClosureType::Cooperative, &mut trader.wallet)
+                .is_err(),
+            "{own:?}"
+        );
+        assert_eq!(trader.model.state, own);
+        assert!(
+            trader.model.my_private_key_share_for_peer_output().is_err(),
+            "{own:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Whether the node of `env` would take `tx` into its mempool now, or why not.
-fn mempool_accepts(env: &TestEnv, tx: &Transaction) -> Result<Result<(), String>> {
+pub(crate) fn mempool_accepts(env: &TestEnv, tx: &Transaction) -> Result<Result<(), String>> {
     let answer = env
         .bitcoind_client()
         .test_mempool_accept(std::slice::from_ref(tx))?;
@@ -2126,7 +2327,7 @@ fn mempool_accepts(env: &TestEnv, tx: &Transaction) -> Result<Result<(), String>
 
 /// Mines blocks until the node of `env` accepts `tx`, which it may refuse only for its relative
 /// lock until then, and returns how many blocks that took.
-fn blocks_until_accepted(env: &mut TestEnv, tx: &Transaction) -> Result<u32> {
+pub(crate) fn blocks_until_accepted(env: &mut TestEnv, tx: &Transaction) -> Result<u32> {
     for blocks in 0..20 {
         match mempool_accepts(env, tx)? {
             Ok(()) => return Ok(blocks),
@@ -2144,9 +2345,8 @@ fn a_bitcoin_node_accepts_each_prepared_tx_exactly_from_its_first_valid_height()
     // INV-0001-08, 11, 15 on regtest, for the txs the live TradeModel path builds: the seller's
     // Warning Tx and its answers, the buyer's Redirect Tx and Penalty Tx and the seller's Claim
     // Tx.
+    use protocol::fees::FEE_RATE_FLOOR as MIN_FEE_RATE;
     use protocol::transaction::NetworkParams as _;
-
-    use super::MIN_FEE_RATE;
     let blocks = |lock: relative::LockTime| lock.to_consensus_u32();
     let network = Network::Regtest;
     let mut env = TestEnv::new()?;
@@ -2217,6 +2417,648 @@ fn a_bitcoin_node_accepts_each_prepared_tx_exactly_from_its_first_valid_height()
         "the escrow is spent"
     );
     Ok(())
+}
+
+impl TestWallet {
+    /// Tells the wallet that `tx` is in the block `block`, as a chain sync would.
+    fn record_confirmed(&mut self, tx: &Transaction, block: BlockId) -> Result<()> {
+        let mut tx_update = TxUpdate::default();
+        tx_update.anchors = [(
+            ConfirmationBlockTime {
+                block_id: block,
+                confirmation_time: 0,
+            },
+            tx.compute_txid(),
+        )]
+        .into();
+        tx_update.txs = vec![Arc::new(tx.clone())];
+        let chain = self.wallet.latest_checkpoint().insert(block);
+        self.wallet.apply_update(Update {
+            chain: Some(chain),
+            tx_update,
+            ..Update::default()
+        })?;
+        Ok(())
+    }
+}
+
+impl TestWallet {
+    /// Gives the wallet one more confirmed coin of `value`, in a block above its tip.
+    pub(crate) fn add_confirmed_coin(&mut self, value: Amount) -> Result<OutPoint> {
+        let script_pubkey = self
+            .wallet
+            .reveal_next_address(KeychainKind::External)
+            .script_pubkey();
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value,
+                script_pubkey,
+            }],
+        };
+        let height = self.wallet.latest_checkpoint().height() + 1;
+        self.record_confirmed(
+            &tx,
+            BlockId {
+                height,
+                hash: BlockHash::all_zeros(),
+            },
+        )?;
+        Ok(OutPoint::new(tx.compute_txid(), 0))
+    }
+}
+
+#[test]
+fn our_warning_tx_pays_its_presigned_rate_from_its_two_inputs_and_has_its_anchor() -> Result<()> {
+    let trade = Trade::set_up(true)?;
+    for model in [&trade.buyer.model, &trade.seller.model] {
+        let own = model.my_warning_tx()?;
+        assert_eq!(own.anchor_vout, 1, "escrow first, anchor second");
+        let paid: Amount = own.tx.output.iter().map(|o| o.value).sum();
+        assert_eq!(own.spent, paid + own.fee);
+        let rate = own.fee / own.tx.weight();
+        let just_above = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() + 5);
+        assert!(rate >= FEE_RATE && rate < just_above, "{rate}");
+    }
+    Ok(())
+}
+
+#[test]
+fn our_warning_is_decided_only_from_a_state_with_an_edge_to_it_and_no_error_state() -> Result<()> {
+    // INV-0004-10 for posting our Warning Tx, and the state order for the rest.
+    let mut trade = trade_with_signed_swap_tx()?;
+    let buyer = &mut trade.buyer.model;
+    buyer.decide_to_post_my_warning_tx()?;
+    assert_eq!(buyer.state, TradeState::BuyersWarning);
+    buyer.decide_to_post_my_warning_tx()?;
+    assert_eq!(
+        buyer.state,
+        TradeState::BuyersWarning,
+        "a retry is no change"
+    );
+
+    let seller = &mut trade.seller.model;
+    seller.error_state = Some(protocol::state::TradeErrorState::Reorged {
+        txid: bdk_wallet::bitcoin::Txid::all_zeros(),
+        block: BlockHash::all_zeros(),
+    });
+    assert!(matches!(
+        seller.decide_to_post_my_warning_tx(),
+        Err(ProtocolErrorKind::InErrorState)
+    ));
+    assert_eq!(seller.state, TradeState::BuyerReadyToRelease);
+    seller.error_state = None;
+    // Once the seller revealed its key share for the buyer's payout, its Warning Tx would let it
+    // take back what it gave.
+    seller.set_seller_ready_to_release()?;
+    assert!(matches!(
+        seller.decide_to_post_my_warning_tx(),
+        Err(ProtocolErrorKind::IllegalStateTransition { .. })
+    ));
+    assert_eq!(seller.state, TradeState::SellerReadyToRelease);
+
+    // A closed trade posts no Warning Tx either.
+    let mut trade = Trade::set_up(true)?;
+    trade.release_swap_partial_signature()?;
+    trade.close_cooperatively()?;
+    for model in [&mut trade.buyer.model, &mut trade.seller.model] {
+        let closed = model.state;
+        assert!(model.decide_to_post_my_warning_tx().is_err());
+        assert_eq!(model.state, closed);
+    }
+    Ok(())
+}
+
+/// The node's floor for a new tx, as `CoreRpcChain::relay_floor` reads it.
+fn node_relay_floor(client: &bdk_bitcoind_rpc::bitcoincore_rpc::Client) -> Result<FeeRate> {
+    use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    let info = client.get_mempool_info()?;
+    // The conversion the daemon's backend reads its relay floor with.
+    Ok(crate::chain_backend::rate_of_per_kvb(
+        info.mempool_min_fee.max(info.min_relay_tx_fee),
+    ))
+}
+
+pub(crate) fn tip_of(env: &TestEnv) -> Result<u32> {
+    Ok(u32::try_from(env.block_count()?)?)
+}
+
+/// Mines a block of exactly `txs`, from the mempool, and returns its height.
+pub(crate) fn mine_exactly(env: &TestEnv, txs: &[&Transaction]) -> Result<u32> {
+    use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    let client = env.bitcoin_core_rpc_client()?;
+    let address = client.get_new_address(None, None)?.assume_checked();
+    let txids: Vec<String> = txs.iter().map(|tx| tx.compute_txid().to_string()).collect();
+    let _: serde_json::Value = client.call(
+        "generateblock",
+        &[
+            serde_json::json!(address.to_string()),
+            serde_json::json!(txids),
+        ],
+    )?;
+    tip_of(env)
+}
+
+/// Sends large `OP_RETURN` fillers from confirmed coins of the node, at 5 sat/vB and up, until the
+/// node's minimum for a new tx passes `rate` (its mempool is to be small), and returns that
+/// minimum.
+pub(crate) fn fill_mempool_above(
+    client: &bdk_bitcoind_rpc::bitcoincore_rpc::Client,
+    rate: FeeRate,
+) -> Result<FeeRate> {
+    use anyhow::Context as _;
+    use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    let mut coins = client
+        .list_unspent(Some(1), None, None, None, None)?
+        .into_iter();
+    let data_output = serde_json::json!([{ "data": "00".repeat(99_000) }]);
+    for sat_per_vb in 5..200 {
+        let floor = node_relay_floor(client)?;
+        if floor > rate {
+            return Ok(floor);
+        }
+        let coin = coins
+            .next()
+            .context("out of coins to fill the mempool with")?;
+        let inputs = serde_json::json!([{ "txid": coin.txid.to_string(), "vout": coin.vout }]);
+        let raw: String = client.call("createrawtransaction", &[inputs, data_output.clone()])?;
+        let funded: serde_json::Value = client.call(
+            "fundrawtransaction",
+            &[
+                serde_json::json!(raw),
+                serde_json::json!({ "add_inputs": false, "fee_rate": sat_per_vb }),
+            ],
+        )?;
+        let signed: serde_json::Value =
+            client.call("signrawtransactionwithwallet", &[funded["hex"].clone()])?;
+        let _: serde_json::Value = client.call("sendrawtransaction", &[signed["hex"].clone()])?;
+    }
+    anyhow::bail!("the mempool minimum never passed {rate}")
+}
+
+/// A trade on `env` whose prepared txs and receivers are at `fee_rate`, with its Deposit Tx
+/// confirmed and known to both wallets, which hold their change from it.
+pub(crate) fn trade_with_a_confirmed_deposit_at(
+    env: &mut TestEnv,
+    fee_rate: FeeRate,
+) -> Result<(Trade, Transaction)> {
+    let mut trade = Trade::with_wallets(true, |role| {
+        TestWallet::funded_on_chain(env, Trader::keychain(role))
+    })?;
+    trade.buyer.prepared_fee_rate = fee_rate;
+    trade.seller.prepared_fee_rate = fee_rate;
+    let [from_buyer, from_seller] = trade.exchange_nonce_shares()?;
+    // The receivers of the Redirect Tx at the same rate.
+    let receivers = receivers_with(
+        from_seller.redirection_amount_msat,
+        fee_rate,
+        [0.5, 0.5],
+        false,
+    );
+    let partial_signatures = [
+        trade
+            .buyer
+            .get_partial_signatures(from_seller, &receivers)?,
+        trade
+            .seller
+            .get_partial_signatures(from_buyer, &receivers)?,
+    ];
+    trade.sign_deposit_txs(partial_signatures)?;
+    let deposit_tx = trade
+        .buyer
+        .model
+        .signed_deposit_tx_with(trade.seller.model.deposit_psbt()?.clone())?;
+    env.broadcast(&deposit_tx)?;
+    let hash = env.mine_block()?;
+    let height = u32::try_from(env.block_count()?)?;
+    for trader in [&mut trade.buyer, &mut trade.seller] {
+        trader
+            .wallet
+            .record_confirmed(&deposit_tx, BlockId { height, hash })?;
+    }
+    Ok((trade, deposit_tx))
+}
+
+/// Submits `parent` and `child` with `submitpackage`, mines a block of exactly the two, checks
+/// that both confirmed in it and returns its height.
+fn package_confirms(
+    env: &TestEnv,
+    client: &bdk_bitcoind_rpc::bitcoincore_rpc::Client,
+    parent: &Transaction,
+    child: &Transaction,
+) -> Result<u32> {
+    use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    use bdk_wallet::bitcoin::consensus::encode::serialize_hex;
+    let package: serde_json::Value = client.call(
+        "submitpackage",
+        &[serde_json::json!([
+            serialize_hex(parent),
+            serialize_hex(child)
+        ])],
+    )?;
+    assert_eq!(package["package_msg"], "success", "{package}");
+    let tip = tip_of(env)?;
+    let height = mine_exactly(env, &[parent, child])?;
+    assert_eq!(height, tip + 1);
+    for tx in [parent, child] {
+        let info = client.get_raw_transaction_info(&tx.compute_txid(), None)?;
+        assert_eq!(info.confirmations, Some(1), "{}", tx.compute_txid());
+    }
+    Ok(height)
+}
+
+#[test]
+fn low_fee_warning_and_redirect_txs_are_bumped_by_cpfp_children_on_regtest() -> Result<()> {
+    // RW-31 and ADR-0003 D4 (b): a Warning Tx presigned at the floor, refused alone once the
+    // node's mempool minimum has risen above it, goes out and confirms with a child of its anchor
+    // and a confirmed coin of the poster's wallet, at the target the bump policy computes. Then
+    // RW-25 and INV-0003-13 on a node that enforces BIP 431: the peer's version 3 Redirect Tx,
+    // refused alone as well, goes out and confirms with a version 3 child of its anchor.
+    use anyhow::Context as _;
+    use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    use protocol::fees::{self, BumpInput, FEE_RATE_FLOOR};
+    use wallet::cpfp::{CpfpFunding, CpfpRequest};
+
+    let mut config = testenv::Config::default();
+    config.bitcoind.args.extend([
+        "-maxmempool=5",
+        "-datacarriersize=100000",
+        "-minrelaytxfee=0.00001",
+    ]);
+    let mut env = TestEnv::new_with_conf(config)?;
+    env.mine_blocks(300)?;
+    let (mut trade, deposit_tx) = trade_with_a_confirmed_deposit_at(&mut env, FEE_RATE_FLOOR)?;
+
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let spent: Amount = warning_tx
+        .input
+        .iter()
+        .map(|input| deposit_tx.output[input.previous_output.vout as usize].value)
+        .sum();
+    let paid: Amount = warning_tx.output.iter().map(|output| output.value).sum();
+    let warning_fee = spent - paid;
+    let warning_rate = warning_fee / warning_tx.weight();
+    assert!(warning_rate >= FEE_RATE_FLOOR && warning_rate < FeeRate::from_sat_per_kwu(300));
+    blocks_until_accepted(&mut env, &warning_tx)?;
+
+    let client = env.bitcoin_core_rpc_client()?;
+    // The node setup the filler relies on, so that a node that ignores it fails here, by name.
+    let mempool: serde_json::Value = client.call("getmempoolinfo", &[])?;
+    assert_eq!(mempool["loaded"], true, "{mempool}");
+    assert_eq!(mempool["maxmempool"], 5_000_000, "-maxmempool=5: {mempool}");
+    let relay_floor = fill_mempool_above(&client, warning_rate)?;
+    let refused = mempool_accepts(&env, &warning_tx)?.expect_err("refused alone");
+    assert!(refused.contains("min fee not met"), "{refused}");
+
+    let target = fees::bump_target(
+        fees::bump_policy(Network::Regtest),
+        &BumpInput {
+            presigned: warning_rate,
+            estimate: Some(crate::fee_estimate::REGTEST_FEE_ESTIMATE),
+            relay_floor: Some(relay_floor),
+            previous_target: None,
+            blocks_to_deadline: None,
+            blocks_since_bump: 0,
+        },
+    );
+    assert_eq!(target, relay_floor);
+    let anchor = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .anchor_address()?
+        .script_pubkey();
+    let own_vout = warning_tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == anchor)
+        .context("the anchor")?;
+    let child = trade.seller.wallet.build_cpfp_child(&CpfpRequest {
+        parent: &warning_tx,
+        own_vout: u32::try_from(own_vout)?,
+        parent_fee: warning_fee,
+        target,
+        funding: CpfpFunding::WalletCoins,
+        max_package_fee: fees::bump_spend_cap(spent),
+    })?;
+    assert_eq!(child.version, warning_tx.version);
+    assert_eq!(child.input.len(), 2, "the anchor and the deposit change");
+
+    let h_w = package_confirms(&env, &client, &warning_tx, &child)?;
+
+    // The buyer's answer, valid from h_W (R = 1), at the floor as well.
+    let escrow = warning_tx.output[0].value;
+    let h_r = redirect_confirms_with_a_truc_child(&env, &client, &mut trade.buyer, escrow)?;
+    assert_eq!(h_r, h_w + 1);
+    Ok(())
+}
+
+/// The Redirect Tx of `trader`, the buyer, refused alone at the node's minimum, goes
+/// out with a version 3 child of its anchor from the buyer's wallet; returns the block both are
+/// in. `escrow` is the value of the Warning escrow it spends.
+fn redirect_confirms_with_a_truc_child(
+    env: &TestEnv,
+    client: &bdk_bitcoind_rpc::bitcoincore_rpc::Client,
+    trader: &mut Trader,
+    escrow: Amount,
+) -> Result<u32> {
+    use anyhow::Context as _;
+    use protocol::fees;
+    use wallet::cpfp::{CpfpFunding, CpfpRequest};
+
+    let redirect_tx = trader.model.buyer_txs.redirect.builder.signed_tx()?.clone();
+    assert_eq!(
+        redirect_tx.version,
+        protocol::transaction::REDIRECT_TX_VERSION
+    );
+    let refused = mempool_accepts(env, &redirect_tx)?.expect_err("refused alone");
+    assert!(refused.contains("min fee not met"), "{refused}");
+    let redirect_paid: Amount = redirect_tx.output.iter().map(|output| output.value).sum();
+    let anchor = trader
+        .model
+        .buyer_txs
+        .redirect
+        .builder
+        .anchor_address()?
+        .script_pubkey();
+    let own_vout = redirect_tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == anchor)
+        .context("the Redirect Tx's anchor")?;
+    let child = trader.wallet.build_cpfp_child(&CpfpRequest {
+        parent: &redirect_tx,
+        own_vout: u32::try_from(own_vout)?,
+        parent_fee: escrow - redirect_paid,
+        target: node_relay_floor(client)?,
+        funding: CpfpFunding::WalletCoins,
+        max_package_fee: fees::bump_spend_cap(escrow),
+    })?;
+    assert_eq!(child.version, protocol::transaction::TRUC_TX_VERSION);
+    assert!(child.vsize() <= 1_000, "{}", child.vsize());
+    package_confirms(env, client, &redirect_tx, &child)
+}
+
+#[test]
+fn the_redirect_and_the_claim_race_exactly_at_the_boundary_heights() -> Result<()> {
+    // INV-0002-09 on regtest (R = 1, C = 5) and ADR-0002 D5, for a Warning Tx of each trader:
+    // from the Warning Tx's block h_W, a Redirect Tx mined in block h_W + C - 1, the last block
+    // the Claim Tx cannot be in, wins; one not mined by then races a Claim Tx, which a block
+    // h_W + C can hold and which then takes the escrow. The node agrees with the tips
+    // `TimelockParams` computes, and `choose_response` (INV-0002-10) answers with the Redirect
+    // Tx by the tip at which it still wins.
+    use protocol::timelocks::{REGTEST_TIMING, Response, ResponseInput, choose_response};
+    let timelocks = protocol::timelocks::REGTEST_TIMELOCKS;
+    let response_at = |h_w: u32, tip: u32| {
+        choose_response(
+            &timelocks,
+            &REGTEST_TIMING,
+            &ResponseInput {
+                key_held: false,
+                warning_height: h_w,
+                start_tip: h_w,
+                messages_processed: false,
+                tip,
+            },
+        )
+    };
+    let mut env = TestEnv::new()?;
+    for (seller_posts, redirect_first) in
+        [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let case = format!("seller posts: {seller_posts}, redirect first: {redirect_first}");
+        let mut trade = Trade::with_wallets(true, |role| {
+            TestWallet::funded_on_chain(&mut env, Trader::keychain(role))
+        })?;
+        let nonce_shares = trade.exchange_nonce_shares()?;
+        let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
+        trade.sign_deposit_txs(partial_signatures)?;
+        let (buyer, seller) = (&trade.buyer.model, &trade.seller.model);
+        let deposit_tx = buyer.signed_deposit_tx_with(seller.deposit_psbt()?.clone())?;
+        env.broadcast(&deposit_tx)?;
+        env.mine_block()?;
+        // The poster's Warning Tx and Claim Tx, and the other trader's Redirect Tx.
+        let (warning_tx, claim_tx, redirect_tx) = if seller_posts {
+            (
+                seller.seller_txs.warning.builder.signed_tx()?.clone(),
+                seller.seller_txs.claim.builder.signed_tx()?.clone(),
+                buyer.buyer_txs.redirect.builder.signed_tx()?.clone(),
+            )
+        } else {
+            (
+                buyer.buyer_txs.warning.builder.signed_tx()?.clone(),
+                buyer.buyer_txs.claim.builder.signed_tx()?.clone(),
+                seller.seller_txs.redirect.builder.signed_tx()?.clone(),
+            )
+        };
+        blocks_until_accepted(&mut env, &warning_tx)?;
+        env.broadcast(&warning_tx)?;
+        let h_w = mine_exactly(&env, &[&warning_tx])?;
+        assert_eq!(
+            response_at(h_w, h_w),
+            Response::Wait,
+            "{case}: the grace runs"
+        );
+
+        while tip_of(&env)? < timelocks.first_claim_tip(h_w) - 1 {
+            env.mine_block()?;
+        }
+        // Tip h_W + C - 2: the Redirect Tx is valid, the Claim Tx not yet, and the daemon has
+        // chosen the Redirect Tx, at its response deadline at the latest.
+        let last_tip = tip_of(&env)?;
+        assert!(last_tip >= timelocks.first_redirect_tip(h_w), "{case}");
+        assert!(
+            last_tip >= REGTEST_TIMING.response_deadline(&timelocks, h_w),
+            "{case}"
+        );
+        assert_eq!(response_at(h_w, last_tip), Response::Redirect, "{case}");
+        assert_eq!(
+            mempool_accepts(&env, &claim_tx)?,
+            Err("non-BIP68-final".to_owned()),
+            "{case}"
+        );
+        mempool_accepts(&env, &redirect_tx)?.map_err(anyhow::Error::msg)?;
+        if redirect_first {
+            env.broadcast(&redirect_tx)?;
+            let height = mine_exactly(&env, &[&redirect_tx])?;
+            assert_eq!(height, h_w + u32::from(timelocks.claim) - 1, "{case}");
+            assert_eq!(
+                mempool_accepts(&env, &claim_tx)?,
+                Err("missing-inputs".to_owned()),
+                "{case}: the escrow is spent"
+            );
+            continue;
+        }
+        env.mine_block()?;
+        // Tip h_W + C - 1, the first claim tip: both are valid and race for block h_W + C.
+        assert_eq!(tip_of(&env)?, timelocks.first_claim_tip(h_w), "{case}");
+        mempool_accepts(&env, &claim_tx)?.map_err(anyhow::Error::msg)?;
+        mempool_accepts(&env, &redirect_tx)?.map_err(anyhow::Error::msg)?;
+        env.broadcast(&claim_tx)?;
+        let height = mine_exactly(&env, &[&claim_tx])?;
+        assert_eq!(height, h_w + u32::from(timelocks.claim), "{case}");
+        assert_eq!(
+            mempool_accepts(&env, &redirect_tx)?,
+            Err("missing-inputs".to_owned()),
+            "{case}: too late"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unconfirmed_redirect_at_the_first_claim_tip_is_not_displaced_by_the_claim() -> Result<()> {
+    // SR-17 with both txs valid at tip h_W + C - 1 and the Redirect Tx already in the mempool:
+    // the Claim Tx, presigned at the same rate but the smaller tx, pays less and cannot replace
+    // it, and block h_W + C holds the Redirect Tx. This characterizes a node today. A Redirect
+    // Tx priced out by the market needs the reserve child of ADR-0003 D4 (e) (INV-0003-11, not
+    // built, a mainnet gate) to get into the mempool first; that race is the reserve's test.
+    use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    let timelocks = protocol::timelocks::REGTEST_TIMELOCKS;
+    let mut env = TestEnv::new()?;
+    let (trade, _) = trade_with_a_confirmed_deposit_at(&mut env, FEE_RATE)?;
+    let (buyer, seller) = (&trade.buyer.model, &trade.seller.model);
+    let warning_tx = seller.seller_txs.warning.builder.signed_tx()?.clone();
+    let claim_tx = seller.seller_txs.claim.builder.signed_tx()?.clone();
+    let redirect_tx = buyer.buyer_txs.redirect.builder.signed_tx()?.clone();
+    let paid = |tx: &Transaction| tx.output.iter().map(|o| o.value).sum::<Amount>();
+    assert!(
+        paid(&claim_tx) > paid(&redirect_tx),
+        "from one escrow, the Claim Tx pays the smaller fee"
+    );
+    blocks_until_accepted(&mut env, &warning_tx)?;
+    env.broadcast(&warning_tx)?;
+    let h_w = mine_exactly(&env, &[&warning_tx])?;
+    while tip_of(&env)? < timelocks.first_claim_tip(h_w) - 1 {
+        env.mine_block()?;
+    }
+    env.broadcast(&redirect_tx)?;
+    // An empty block: the Redirect Tx waits in the mempool while the Claim Tx's lock ends.
+    assert_eq!(
+        mine_exactly(&env, &[])?,
+        timelocks.first_claim_tip(h_w),
+        "tip h_W + C - 1"
+    );
+    let refused = mempool_accepts(&env, &claim_tx)?.expect_err("no replacement");
+    assert!(refused.starts_with("insufficient fee"), "{refused}");
+    env.mine_block()?;
+    let client = env.bitcoin_core_rpc_client()?;
+    let redirect = client.get_raw_transaction_info(&redirect_tx.compute_txid(), None)?;
+    assert_eq!(redirect.confirmations, Some(1), "in block h_W + C");
+    assert_eq!(
+        mempool_accepts(&env, &claim_tx)?,
+        Err("missing-inputs".to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn the_fee_rate_floor_is_taken_alone_by_a_node_with_default_relay_settings() -> Result<()> {
+    // INV-0003-16 on regtest: a node started without fee options asks no more of a tx on its
+    // own than `FEE_RATE_FLOOR`, and takes the Warning, Redirect and Claim Txs presigned at the
+    // floor alone from their first valid tips. A Bitcoin Core release that raises its default
+    // minimum fails here.
+    use protocol::fees::FEE_RATE_FLOOR;
+    let mut env = TestEnv::new()?;
+    let client = env.bitcoin_core_rpc_client()?;
+    let floor = node_relay_floor(&client)?;
+    assert!(floor <= FEE_RATE_FLOOR, "{floor} above {FEE_RATE_FLOOR}");
+    let (trade, _) = trade_with_a_confirmed_deposit_at(&mut env, FEE_RATE_FLOOR)?;
+    let (buyer, seller) = (&trade.buyer.model, &trade.seller.model);
+    let warning_tx = seller.seller_txs.warning.builder.signed_tx()?.clone();
+    blocks_until_accepted(&mut env, &warning_tx)?;
+    env.broadcast(&warning_tx)?;
+    mine_exactly(&env, &[&warning_tx])?;
+    let redirect_tx = buyer.buyer_txs.redirect.builder.signed_tx()?;
+    mempool_accepts(&env, redirect_tx)?.map_err(anyhow::Error::msg)?;
+    let claim_tx = seller.seller_txs.claim.builder.signed_tx()?;
+    blocks_until_accepted(&mut env, claim_tx)?;
+    Ok(())
+}
+
+#[test]
+fn the_mainnet_locks_hold_on_a_node_exactly_at_their_boundary_heights() -> Result<()> {
+    // INV-0002-04 and INV-0002-09 once with the mainnet profile (W = 1440, R = 1, C = 1440), on
+    // regtest: 1440 is a two-byte operand of the claim leaf's CSV and the sequence 0x000005A0,
+    // where the regtest profile has the one-byte OP_5. A node takes the Warning Tx and the Claim
+    // Tx exactly from the tips `TimelockParams` computes, and the Redirect Tx at once.
+    use protocol::timelocks::{MAINNET_TIMELOCKS, MAINNET_TIMING, NetworkProfile};
+    let timelocks = MAINNET_TIMELOCKS;
+    let profile = NetworkProfile {
+        timelocks,
+        timing: MAINNET_TIMING,
+    };
+    let mut env = TestEnv::new()?;
+    let mut trade = Trade::with_profile(true, profile, |role| {
+        TestWallet::funded_on_chain(&mut env, Trader::keychain(role))
+    })?;
+    let nonce_shares = trade.exchange_nonce_shares()?;
+    let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
+    trade.sign_deposit_txs(partial_signatures)?;
+    let (buyer, seller) = (&trade.buyer.model, &trade.seller.model);
+    let deposit_tx = buyer.signed_deposit_tx_with(seller.deposit_psbt()?.clone())?;
+    let warning_tx = seller.seller_txs.warning.builder.signed_tx()?.clone();
+    let claim_tx = seller.seller_txs.claim.builder.signed_tx()?.clone();
+    let redirect_tx = buyer.buyer_txs.redirect.builder.signed_tx()?.clone();
+    let sequence = |tx: &Transaction| tx.input[0].sequence.to_consensus_u32();
+    assert_eq!(sequence(&claim_tx), 0x0000_05A0);
+    assert!(warning_tx.input.iter().all(|i| sequence_is(i, 1440)));
+    assert_eq!(sequence(&redirect_tx), 1);
+    env.broadcast(&deposit_tx)?;
+    let h_d = mine_exactly(&env, &[&deposit_tx])?;
+    let mine_to = |env: &mut TestEnv, tip: u32| -> Result<()> {
+        let count = tip.saturating_sub(tip_of(env)?);
+        if count > 0 {
+            env.mine_blocks(usize::try_from(count)?)?;
+        }
+        assert_eq!(tip_of(env)?, tip);
+        Ok(())
+    };
+
+    mine_to(&mut env, timelocks.first_warning_tip(h_d) - 1)?;
+    assert_eq!(
+        mempool_accepts(&env, &warning_tx)?,
+        Err("non-BIP68-final".to_owned())
+    );
+    env.mine_block()?;
+    assert_eq!(tip_of(&env)?, timelocks.first_warning_tip(h_d));
+    env.broadcast(&warning_tx)?;
+    let h_w = mine_exactly(&env, &[&warning_tx])?;
+    assert_eq!(h_w, h_d + u32::from(timelocks.warning));
+    mempool_accepts(&env, &redirect_tx)?.map_err(anyhow::Error::msg)?;
+
+    mine_to(&mut env, timelocks.first_claim_tip(h_w) - 1)?;
+    assert_eq!(
+        mempool_accepts(&env, &claim_tx)?,
+        Err("non-BIP68-final".to_owned())
+    );
+    env.mine_block()?;
+    mempool_accepts(&env, &claim_tx)?.map_err(anyhow::Error::msg)?;
+    env.broadcast(&claim_tx)?;
+    let height = mine_exactly(&env, &[&claim_tx])?;
+    assert_eq!(height, h_w + u32::from(timelocks.claim));
+    assert_eq!(
+        mempool_accepts(&env, &redirect_tx)?,
+        Err("missing-inputs".to_owned()),
+        "the escrow is claimed"
+    );
+    Ok(())
+}
+
+/// Whether `input` has a relative lock of `blocks` blocks.
+fn sequence_is(input: &TxIn, blocks: u16) -> bool {
+    input.sequence == relative::LockTime::from_height(blocks).to_sequence()
 }
 
 /// The keys of one trader, for a chain engine that watches its trade.

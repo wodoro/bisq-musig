@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Client, Error as CoreError, RpcApi};
-use bdk_wallet::bitcoin::{FeeRate, Network, ScriptBuf, Transaction, Wtxid, consensus};
+use bdk_wallet::bitcoin::{Amount, FeeRate, Network, ScriptBuf, Transaction, Wtxid, consensus};
 use bdk_wallet::serde_json::Value;
 use chain::ChainApiError;
 use chain::observe::{
@@ -15,6 +15,8 @@ use chain::observe::{
 };
 use tokio::task;
 use tracing::debug;
+
+use crate::fee_estimate::FeeSource;
 
 /// Bitcoin Core's `RPC_INVALID_PARAMETER`, answered for a height above the tip.
 const RPC_INVALID_PARAMETER: i32 = -8;
@@ -275,11 +277,31 @@ impl Broadcaster for CoreRpcChain {
     fn relay_floor(&self) -> BoxFuture<'_, Option<FeeRate>> {
         Box::pin(async move {
             let info = self.blocking(RpcApi::get_mempool_info).await.ok()?;
-            // Both are BTC per kvB, so sat per kvB, and a kvB is 4000 weight units.
-            let sat_per_kvb = info.mempool_min_fee.max(info.min_relay_tx_fee).to_sat();
-            Some(FeeRate::from_sat_per_kwu(sat_per_kvb.div_ceil(4)))
+            Some(rate_of_per_kvb(
+                info.mempool_min_fee.max(info.min_relay_tx_fee),
+            ))
         })
     }
+}
+
+/// The node's own estimate (`estimatesmartfee`, conservative by default), `None` while it has
+/// too little data, as on a fresh chain, or when the call fails.
+impl FeeSource for CoreRpcChain {
+    fn fetch(&self, target_blocks: u16) -> BoxFuture<'_, Option<FeeRate>> {
+        Box::pin(async move {
+            let estimate = self
+                .blocking(move |c| c.estimate_smart_fee(target_blocks, None))
+                .await
+                .map_err(|e| debug!(error = %e, "The node gave no fee estimate."))
+                .ok()?;
+            estimate.fee_rate.map(rate_of_per_kvb)
+        })
+    }
+}
+
+/// A rate the node gives as an amount per kvB, rounded up: a kvB is 4000 weight units.
+pub(crate) fn rate_of_per_kvb(per_kvb: Amount) -> FeeRate {
+    FeeRate::from_sat_per_kwu(per_kvb.to_sat().div_ceil(4))
 }
 
 #[cfg(test)]
@@ -287,6 +309,18 @@ mod tests {
     use bdk_wallet::serde_json;
 
     use super::*;
+
+    #[test]
+    fn a_rate_per_kvb_is_rounded_up_to_whole_sat_per_kwu() {
+        for (sat_per_kvb, sat_per_kwu) in
+            [(0, 0), (1, 1), (1_000, 250), (1_001, 251), (4_003, 1_001)]
+        {
+            assert_eq!(
+                rate_of_per_kvb(Amount::from_sat(sat_per_kvb)),
+                FeeRate::from_sat_per_kwu(sat_per_kwu)
+            );
+        }
+    }
 
     #[test]
     fn node_rejections_map_to_outcomes() {
