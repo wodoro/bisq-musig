@@ -10,11 +10,14 @@ use bdk_wallet::bitcoin::Network;
 use bmp_tracing::LogConfig;
 use bmp_tracing::tracing::{error, info, warn};
 use chain::CBFScanner;
+use chain::cbf::{CbfChain, CbfConfig};
 use chain::observe::ChainSource as _;
 use clap::Parser;
 use futures_util::never::Never;
 use rpc::auth::{self, AuthToken, BindPolicy, Cookie, InstanceId};
-use rpc::bmp_wallet_service::{BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl};
+use rpc::bmp_wallet_service::{
+    BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, CoreThenPeersChainApi,
+};
 use rpc::chain_backend::CoreRpcChain;
 use rpc::chain_engine::ChainEngine;
 use rpc::daemon::{self, DaemonImpl, DaemonWallet, Services};
@@ -94,14 +97,19 @@ struct Cli {
     #[arg(long)]
     dev_legacy_wallet_rpc: bool,
 
-    /// Run the daemon's chain engine on the Bitcoin Core RPC node (ADR-0005 D3 (d)): it watches
-    /// every trade's deposit and outputs, resubmits the trade txs it broadcast until they are
-    /// final, closes the buyer's trade from a Swap Tx on chain, and serves
-    /// SubscribeTradeChainStatus. Needs --wallet-dir. The node is trusted with every watched
-    /// output, so it should be the user's own and local; this mode has none of the privacy of
-    /// compact block filters, whose backend is not written yet. Without this flag nothing watches
-    /// the chain for open trades. musigd exits at start if the node gives no tip or is on another
-    /// network than the wallet. Syncs every --wallet-poll-secs (default 10, at least 1).
+    /// Run the daemon's chain engine on the Bitcoin Core RPC node (ADR-0005 D3 (d)) instead of on
+    /// compact block filters from the --wallet-peer peers. The chain engine watches every trade's
+    /// deposit and outputs, resubmits the trade txs it broadcast until they are final, closes the
+    /// buyer's trade from a Swap Tx on chain, and serves SubscribeTradeChainStatus; it needs
+    /// --wallet-dir. Without this flag, on regtest, it runs on compact block filters if a
+    /// --wallet-peer is given (ADR-0005 D3 (a)), and trade txs go out through the peers when the
+    /// node does not answer. The peers then see which blocks the daemon fetches and which txs it
+    /// sends, so they should be the user's own. On the other networks that filter node would
+    /// download every header and filter from genesis at each start, so there nothing watches the
+    /// chain for open trades without this flag. With this flag the node is trusted with every
+    /// watched output, so it should be the user's own and local, every tx goes to it only, and
+    /// musigd exits at start if the node gives no tip or is on another network than the wallet.
+    /// Syncs every --wallet-poll-secs (default 10, at least 1).
     #[arg(long)]
     chain_watch: bool,
 }
@@ -140,31 +148,111 @@ async fn core_rpc_chain_engine(
     )))
 }
 
-/// `musig` with the chain engine and its task if `--chain-watch` is given, else as it is, with a
-/// warning when trades run unwatched.
+/// What the chain engine runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainBackend {
+    CoreRpc,
+    CompactFilters,
+    /// No engine: nothing watches the chain for open trades.
+    None,
+}
+
+/// Whether a compact block filter node can download every header and filter from genesis at
+/// each start. `bip157` 0.6.3 keeps no headers on disk, so on any other network than regtest
+/// trade calls would wait for that download (RW-02 follow-up: a recent checkpoint or persisted
+/// headers, after which this goes).
+const fn genesis_sync_is_cheap(network: Network) -> bool {
+    matches!(network, Network::Regtest)
+}
+
+/// `--chain-watch` picks the Bitcoin Core RPC node; else the wallet's peers serve compact block
+/// filters where [`genesis_sync_is_cheap`].
+const fn chain_backend(chain_watch: bool, has_peers: bool, network: Network) -> ChainBackend {
+    if chain_watch {
+        ChainBackend::CoreRpc
+    } else if has_peers && genesis_sync_is_cheap(network) {
+        ChainBackend::CompactFilters
+    } else {
+        ChainBackend::None
+    }
+}
+
+/// What to warn of when no chain engine runs: nothing, where trades are refused anyway.
+const fn unwatched_warning(has_peers: bool, network: Network) -> Option<&'static str> {
+    if !trades_allowed_on(network) {
+        return None;
+    }
+    Some(if has_peers {
+        "No --chain-watch: the chain engine runs on compact block filters by default on regtest \
+         only, as on other networks their node would download the chain from genesis at each \
+         start. Nothing watches the chain for open trades: a peer's Warning Tx, a Swap Tx and a \
+         conflicting spend of a deposit input go unseen, and a closing tx is sent once per \
+         CloseTrade or CustomCloseTrade call, to be repeated after an unknown outcome."
+    } else {
+        "Neither --chain-watch nor --wallet-peer: nothing watches the chain for open trades. A \
+         peer's Warning Tx, a Swap Tx and a conflicting spend of a deposit input go unseen, and \
+         a closing tx is sent once per CloseTrade or CustomCloseTrade call, to be repeated after \
+         an unknown outcome."
+    })
+}
+
+/// How often a running chain engine syncs.
+fn engine_sync_period(wallet_poll_secs: Option<u64>) -> Result<Duration, Failure> {
+    match wallet_poll_secs.unwrap_or(DEFAULT_CHAIN_WATCH_SECS) {
+        0 => Err(Failure::config(
+            "the chain engine (--chain-watch, or compact block filters with a --wallet-peer on \
+             regtest) needs a --wallet-poll-secs of at least 1",
+        )),
+        secs => Ok(Duration::from_secs(secs)),
+    }
+}
+
+/// The chain engine on a compact block filter node of the wallet's peers, which also sends the
+/// trade txs. It scans from above the node's checkpoint, the lowest height it has a header for.
+fn cbf_chain_engine(cbf: &CbfChain, outbox: Arc<StoreOutbox>) -> Arc<ChainEngine> {
+    let base_height = cbf.base_height();
+    info!(
+        base_height,
+        "Chain engine on compact block filters of the --wallet-peer peers."
+    );
+    Arc::new(ChainEngine::new(
+        Arc::new(cbf.clone()) as _,
+        Arc::new(cbf.clone()),
+        outbox,
+        base_height,
+    ))
+}
+
+/// `musig` with the chain engine and its task on `backend`, else as it is, with a warning when
+/// trades run unwatched.
 async fn with_chain_watch(
     musig: MusigImpl,
     cli: &Cli,
+    backend: ChainBackend,
     rpc_client: &Arc<BitcoinCoreClient>,
+    cbf: Option<&CbfChain>,
     outbox: Arc<StoreOutbox>,
 ) -> Result<(MusigImpl, Option<JoinHandle<()>>), Failure> {
-    if !cli.chain_watch {
-        if trades_allowed_on(cli.wallet_network) {
-            warn!(
-                "No --chain-watch: nothing watches the chain for open trades. A peer's Warning \
-                 Tx, a Swap Tx and a conflicting spend of a deposit input go unseen."
-            );
+    let engine = match (backend, cbf) {
+        (ChainBackend::None, _) => {
+            let has_peers = !cli.wallet_peers.is_empty();
+            if let Some(warning) = unwatched_warning(has_peers, cli.wallet_network) {
+                warn!("{warning}");
+            }
+            return Ok((musig, None));
         }
-        return Ok((musig, None));
-    }
-    let secs = cli.wallet_poll_secs.unwrap_or(DEFAULT_CHAIN_WATCH_SECS);
-    if secs == 0 {
-        return Err(Failure::config(
-            "--chain-watch needs a --wallet-poll-secs of at least 1",
-        ));
-    }
-    let engine = core_rpc_chain_engine(rpc_client, cli.wallet_network, outbox).await?;
-    let (musig, driver) = musig.with_chain_engine(engine, Duration::from_secs(secs));
+        (ChainBackend::CoreRpc, _) => {
+            core_rpc_chain_engine(rpc_client, cli.wallet_network, outbox).await?
+        }
+        (ChainBackend::CompactFilters, Some(cbf)) => cbf_chain_engine(cbf, outbox),
+        (ChainBackend::CompactFilters, None) => {
+            return Err(Failure::other(
+                "no compact block filter node was built for the chain engine",
+            ));
+        }
+    };
+    let period = engine_sync_period(cli.wallet_poll_secs)?;
+    let (musig, driver) = musig.with_chain_engine(engine, period);
     Ok((musig, Some(driver)))
 }
 
@@ -356,19 +444,42 @@ fn parse_credentials(text: &str) -> Option<(&str, &str)> {
     (!user.is_empty() && !pass.is_empty()).then_some((user, pass))
 }
 
+/// The compact block filter node of the chain engine, if the engine runs on one: only with a
+/// wallet, whose trades it watches.
+fn cbf_chain(
+    cli: &Cli,
+    backend: ChainBackend,
+    peers: &CBFScanner,
+) -> Result<Option<CbfChain>, Failure> {
+    if backend != ChainBackend::CompactFilters || cli.wallet_dir.is_none() {
+        return Ok(None);
+    }
+    CbfChain::new(CbfConfig::new(cli.wallet_network, peers.peers.clone()))
+        .map(Some)
+        .map_err(|e| Failure::config(format!("--wallet-peer: {e}")))
+}
+
 type BmpWallet = Arc<BMPWalletServiceImpl<CBFScanner>>;
 type WalletSync = JoinHandle<rpc::wallet::Result<Never>>;
 
 /// The bisq2-facing wallet service is optional: without `--wallet-dir` there is no `BMPWallet` to
 /// serve, and so no wallet to fund trades from either.
+///
+/// With `cbf`, a tx the node does not take for want of an answer goes to the filter node's peers.
 fn bmp_wallet(
     cli: &Cli,
     rpc_client: &Arc<BitcoinCoreClient>,
     peers: CBFScanner,
+    cbf: Option<&CbfChain>,
 ) -> Option<(BmpWallet, WalletSync)> {
     cli.wallet_dir.as_ref().map(|dir| {
+        let core = Arc::new(BitcoinCoreChainApi::new(Arc::clone(rpc_client)));
+        let broadcaster: Arc<dyn chain::ChainApi> = match cbf {
+            Some(cbf) => Arc::new(CoreThenPeersChainApi::new(core, Arc::new(cbf.clone()))),
+            None => core,
+        };
         let mut service = BMPWalletServiceImpl::new(dir.clone(), cli.wallet_network)
-            .with_broadcaster(Arc::new(BitcoinCoreChainApi::new(Arc::clone(rpc_client))));
+            .with_broadcaster(broadcaster);
 
         if let Some(secs) = cli.wallet_poll_secs {
             service = service.with_poll_period(Duration::from_secs(secs));
@@ -410,7 +521,9 @@ async fn serve(
         wallet
     });
 
-    let (bmp_wallet, wallet_sync) = bmp_wallet(&cli, &rpc_client, peers).unzip();
+    let backend = chain_backend(cli.chain_watch, !peers.peers.is_empty(), cli.wallet_network);
+    let cbf = cbf_chain(&cli, backend, &peers)?;
+    let (bmp_wallet, wallet_sync) = bmp_wallet(&cli, &rpc_client, peers, cbf.as_ref()).unzip();
 
     // Trades are funded from, signed by and paid out to the same BMPWallet the user sees.
     let (musig, chain_driver) = if let Some(service) = &bmp_wallet {
@@ -427,7 +540,7 @@ async fn serve(
         info!(store = %dir.join(STORE_FILE).display(), "Trades are kept in the trade store.");
         let musig = MusigImpl::with_trade_wallet(Arc::clone(service) as _)
             .with_trade_store(dir, Arc::clone(&outbox));
-        with_chain_watch(musig, &cli, &rpc_client, outbox).await?
+        with_chain_watch(musig, &cli, backend, &rpc_client, cbf.as_ref(), outbox).await?
     } else {
         warn!("No --wallet-dir given: the MuSig trade service will refuse every trade.");
         if cli.chain_watch {
@@ -516,6 +629,90 @@ mod tests {
     use clap::CommandFactory as _;
 
     use super::*;
+
+    #[test]
+    fn the_chain_engine_runs_on_core_if_asked_else_on_the_wallet_peers_on_regtest() {
+        use ChainBackend::{CompactFilters, CoreRpc, None};
+        // (--chain-watch, a --wallet-peer given, network, backend)
+        let cases = [
+            (true, true, Network::Regtest, CoreRpc),
+            (true, false, Network::Bitcoin, CoreRpc),
+            (false, true, Network::Regtest, CompactFilters),
+            // A download from genesis at each start: not by default yet.
+            (false, true, Network::Signet, None),
+            (false, true, Network::Testnet4, None),
+            (false, false, Network::Regtest, None),
+            (false, false, Network::Signet, None),
+            (false, true, Network::Bitcoin, None),
+        ];
+        for (chain_watch, has_peers, network, backend) in cases {
+            assert_eq!(
+                chain_backend(chain_watch, has_peers, network),
+                backend,
+                "{chain_watch} {has_peers} {network}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_filter_node_is_built_only_for_an_engine_on_compact_filters_with_a_wallet() {
+        // `--chain-watch` keeps every tx and watch on the node, as its help promises: no filter
+        // node and no peers fallback for the wallet's sends.
+        const PEER: &str = "127.0.0.1:18444";
+        let peers = CBFScanner::from_hostnames(&[PEER.to_owned()]).unwrap();
+        // (with --wallet-dir, further options, a filter node built)
+        let cases: [(bool, &[&str], bool); 4] = [
+            (true, &[], true),
+            (true, &["--chain-watch"], false),
+            (false, &[], false),
+            (true, &["--wallet-network", "signet"], false),
+        ];
+        for (wallet_dir, options, built) in cases {
+            let wallet_dir: &[&str] = if wallet_dir {
+                &["--wallet-dir", "w"]
+            } else {
+                &[]
+            };
+            let args = ["musigd", "--data-dir", "d", "--wallet-peer", PEER];
+            let cli = Cli::try_parse_from(args.iter().chain(wallet_dir).chain(options)).unwrap();
+            let has_peers = !cli.wallet_peers.is_empty();
+            let backend = chain_backend(cli.chain_watch, has_peers, cli.wallet_network);
+            let node = cbf_chain(&cli, backend, &peers).ok().flatten();
+            assert_eq!(node.is_some(), built, "{options:?}");
+        }
+    }
+
+    #[test]
+    fn unwatched_trades_are_warned_of_with_the_reason_and_not_where_trades_are_refused() {
+        let peers_off_regtest = unwatched_warning(true, Network::Signet).unwrap();
+        assert!(
+            peers_off_regtest.contains("regtest only"),
+            "{peers_off_regtest}"
+        );
+        let no_peer = unwatched_warning(false, Network::Regtest).unwrap();
+        assert!(
+            no_peer.starts_with("Neither --chain-watch nor --wallet-peer"),
+            "{no_peer}"
+        );
+        for warning in [peers_off_regtest, no_peer] {
+            assert!(warning.contains("sent once per CloseTrade"), "{warning}");
+        }
+        assert_eq!(unwatched_warning(true, Network::Bitcoin), None);
+        assert_eq!(unwatched_warning(false, Network::Bitcoin), None);
+    }
+
+    #[test]
+    fn a_running_chain_engine_needs_a_poll_period_of_at_least_one_second() {
+        assert!(matches!(
+            engine_sync_period(Some(0)),
+            Err(Failure::Config(message)) if message.contains("--wallet-poll-secs")
+        ));
+        assert!(matches!(engine_sync_period(Some(1)), Ok(d) if d == Duration::from_secs(1)));
+        assert!(matches!(
+            engine_sync_period(None),
+            Ok(d) if d == Duration::from_secs(DEFAULT_CHAIN_WATCH_SECS)
+        ));
+    }
 
     /// INV-0009-07: every option is reviewed, and none carries a secret.
     #[test]

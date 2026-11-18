@@ -16,6 +16,7 @@ use chain::observe::{
     BlockRef, BoxFuture, BroadcastOutcome, Broadcaster, ChainSource, ChainWatcher, HeaderRef,
     Submission, SyncReport, Watch, WatchFact, WatchKey,
 };
+use futures_util::future;
 use protocol::chain_watch::{
     ANSWERS_PEER_WARNINGS, FINAL_DEPTH, Party, SpendClass, SpendContext, TradeTxids, WatchedOutput,
     classify_spend, confirmations,
@@ -172,6 +173,9 @@ impl Outbox for MemoryOutbox {
 /// Submits along the ADR-0005 D6 fallback chain: a package as a package; where the backend has
 /// no package relay, the parent alone if it pays the relay floor, then the child. A parent below
 /// the floor is answered [`BroadcastOutcome::FeeTooLow`]: only a rebuilt tx can help (D6 (4)).
+/// A backend that takes packages answers for the package with anything short of
+/// [`BroadcastOutcome::PackagesUnsupported`]: a P2P one only says `Relayed` or `Unknown`, and
+/// the refusal count of the resubmissions tells whether the package got into a block.
 pub async fn submit_with_fallback(
     broadcaster: &dyn Broadcaster,
     submission: &Submission,
@@ -207,6 +211,11 @@ pub async fn submit_with_fallback(
 
 /// How long the engine waits for one call to its chain source or broadcaster (ADR-0005 D6).
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many resubmissions run together. A P2P broadcaster waits for a peer's fetch, which never
+/// comes for a tx the peers have already, so resubmitting one by one after a restart would take
+/// that wait once per queued tx.
+const RESUBMIT_CONCURRENCY: usize = 8;
 
 /// The alert of a status that syncs failed to bring up to date.
 pub const STALE_ALERT: &str = "the chain source is not answering: this status may be out of date";
@@ -293,13 +302,14 @@ struct Registry {
     /// invalid, or a competing spend of an input is final. Each stays in every snapshot until a
     /// block holds the tx after all (another version of it, say).
     dropped_txs: BTreeMap<String, BTreeMap<Txid, String>>,
-    /// The queued txs whose resubmissions did not reach the network, block after block.
+    /// The queued txs that no node took at their resubmissions, block after block.
     refusals: BTreeMap<Txid, Refusal>,
     /// Restored entries to submit at the next sync, without waiting for a new block.
     resubmit_due: bool,
 }
 
-/// A queued tx that the node refused at the last `blocks` resubmissions in a row.
+/// A queued tx that no node took at the last `blocks` resubmissions in a row: it was refused, or
+/// only handed to peers ([`BroadcastOutcome::Relayed`]), and it is still in no block.
 struct Refusal {
     trade_id: String,
     blocks: u32,
@@ -307,14 +317,22 @@ struct Refusal {
 }
 
 impl Refusal {
-    /// After [`FINAL_DEPTH`] blocks of refusals the tx is unlikely to be waiting for a block only,
+    /// After [`FINAL_DEPTH`] blocks of this the tx is unlikely to be waiting for a block only,
     /// and the client should know (ADR-0005 D5, at-risk flag).
     fn alert(&self, txid: Txid) -> Option<String> {
         (self.blocks >= FINAL_DEPTH).then(|| {
-            format!(
-                "tx {txid} was refused at the last {} blocks, last as {:?}",
-                self.blocks, self.last
-            )
+            if self.last == BroadcastOutcome::Relayed {
+                format!(
+                    "tx {txid} was handed to peers at the last {} blocks and is still in no \
+                     block: a peer may have refused it",
+                    self.blocks
+                )
+            } else {
+                format!(
+                    "tx {txid} was refused at the last {} blocks, last as {:?}",
+                    self.blocks, self.last
+                )
+            }
         })
     }
 }
@@ -708,9 +726,13 @@ impl ChainEngine {
         events
     }
 
-    /// Resubmits every outbox entry the scanned chain has not confirmed, and drops those that
-    /// are final, whose input a competing tx spent for good, or that the network calls invalid.
+    /// Resubmits every outbox entry the scanned chain has not confirmed, in batches of
+    /// [`RESUBMIT_CONCURRENCY`] submitted together, and drops those that are final, whose input
+    /// a competing tx spent for good, or that the network calls invalid. The entries of a batch
+    /// reach the node in no set order: a queued child of a queued parent may be refused for its
+    /// missing input and goes out again at the next block, after its parent.
     async fn resubmit(&self, watcher: &ChainWatcher) {
+        let mut due = vec![];
         for entry in self.outbox.entries() {
             let txid = entry.txid();
             let input_facts: Vec<_> = entry
@@ -742,19 +764,25 @@ impl ChainEngine {
                 Some(WatchFact::Seen(_)) => {
                     self.registry().refusals.remove(&txid);
                 }
-                Some(WatchFact::Unseen) | None => {
-                    let outcome = submit_with_fallback(
-                        &self.timed_broadcaster(),
-                        &entry.submission,
-                        entry.parent_fee_rate,
-                    )
-                    .await;
-                    if !outcome.reached_network() {
-                        warn!(trade_id = entry.trade_id, %txid, ?outcome, "Resubmission refused.");
-                    }
-                    self.count_refusal(&entry, &outcome);
-                    self.drop_if_invalid(&entry, &outcome);
+                Some(WatchFact::Unseen) | None => due.push(entry),
+            }
+        }
+        let broadcaster = self.timed_broadcaster();
+        for batch in due.chunks(RESUBMIT_CONCURRENCY) {
+            let submissions: Vec<_> = batch
+                .iter()
+                .map(|entry| {
+                    submit_with_fallback(&broadcaster, &entry.submission, entry.parent_fee_rate)
+                })
+                .collect();
+            let outcomes = future::join_all(submissions).await;
+            for (entry, outcome) in batch.iter().zip(outcomes) {
+                if !outcome.reached_network() {
+                    let txid = entry.txid();
+                    warn!(trade_id = entry.trade_id, %txid, ?outcome, "Resubmission refused.");
                 }
+                self.count_refusal(entry, &outcome);
+                self.drop_if_invalid(entry, &outcome);
             }
         }
         let queued: BTreeSet<_> = self
@@ -768,12 +796,19 @@ impl ChainEngine {
             .retain(|txid, _| queued.contains(txid));
     }
 
-    /// Counts the blocks a queued tx has been refused at in a row. A timelocked tx refused until
-    /// its lock ends is no news, and an invalid one is dropped.
+    /// Counts the blocks in a row at which no node took a queued tx. A fetch by a peer is not
+    /// taking it: over P2P a refusal has no answer, so a tx a peer fetched and dropped looks the
+    /// same as one on its way into a block, and only the chain tells them apart. A peer that has
+    /// the tx already, such as the wallet's Bitcoin Core node that took it first, does not fetch
+    /// it, so the alert after [`FINAL_DEPTH`] blocks is also raised for a tx waiting in its
+    /// mempool, say for a low fee. A P2P backend also cannot tell a timelocked tx from a refused
+    /// one; the outbox holds none yet (the Claim Tx is not sent, WP-06). A timelocked tx the node
+    /// refuses until its lock ends is no news, and an invalid one is dropped.
     fn count_refusal(&self, entry: &OutboxEntry, outcome: &BroadcastOutcome) {
         let txid = entry.txid();
         let mut registry = self.registry();
-        if outcome.reached_network()
+        let taken = outcome.reached_network() && *outcome != BroadcastOutcome::Relayed;
+        if taken
             || matches!(
                 outcome,
                 BroadcastOutcome::NotYetValid { .. } | BroadcastOutcome::Invalid(_)

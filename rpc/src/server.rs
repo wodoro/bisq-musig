@@ -153,7 +153,11 @@ impl MusigImpl {
     }
 
     /// Broadcasts a signed closing tx in a task of the runtime, not of the request, so that a
-    /// cancelled call cannot stop it half way (see [`broadcast_trade_tx`]).
+    /// cancelled call cannot stop it half way (see [`broadcast_trade_tx`]). The trade is closed
+    /// already, so the retry contract of `CloseTrade` and `CustomCloseTrade` is this: with a
+    /// chain engine the tx stays queued and is resubmitted at every block until it is final;
+    /// without one (ADR-0005 D8) it goes out once per call, and a client that got an error with
+    /// an unknown outcome must call again, or nothing sends it (RW-24).
     async fn broadcast_closing_tx(&self, trade_id: String, tx: Transaction) -> Result<Txid> {
         let trade_wallet = Arc::clone(self.trade_wallet()?);
         let engine = self.chain_engine.clone();
@@ -1992,10 +1996,26 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
     }
 
-    /// A trade wallet over a test wallet, whose first `publish` has an unknown outcome.
+    /// A trade wallet over a test wallet, whose first `publish` has an unknown outcome. It
+    /// records every tx it is asked to publish.
     struct FirstPublishFails {
         wallet: tokio::sync::Mutex<crate::protocol::trade_tests::TestWallet>,
         failed: std::sync::atomic::AtomicBool,
+        published: Mutex<Vec<Transaction>>,
+    }
+
+    impl FirstPublishFails {
+        fn new(wallet: crate::protocol::trade_tests::TestWallet) -> Self {
+            Self {
+                wallet: tokio::sync::Mutex::new(wallet),
+                failed: std::sync::atomic::AtomicBool::new(false),
+                published: Mutex::default(),
+            }
+        }
+
+        fn published(&self) -> Vec<Transaction> {
+            self.published.lock().unwrap().clone()
+        }
     }
 
     #[tonic::async_trait]
@@ -2017,6 +2037,7 @@ mod tests {
 
         async fn publish(&self, tx: &Transaction) -> anyhow::Result<Txid> {
             let txid = tx.compute_txid();
+            self.published.lock().unwrap().push(tx.clone());
             if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return Ok(txid);
             }
@@ -2054,10 +2075,7 @@ mod tests {
         let musig = MusigImpl {
             trade_models,
             steps: Arc::default(),
-            trade_wallet: Some(Arc::new(FirstPublishFails {
-                wallet: tokio::sync::Mutex::new(seller.wallet),
-                failed: std::sync::atomic::AtomicBool::new(false),
-            })),
+            trade_wallet: Some(Arc::new(FirstPublishFails::new(seller.wallet))),
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
         };
@@ -2119,12 +2137,9 @@ mod tests {
         let musig = MusigImpl {
             trade_models: Arc::default(),
             steps: Arc::default(),
-            trade_wallet: Some(Arc::new(FirstPublishFails {
-                wallet: tokio::sync::Mutex::new(crate::protocol::trade_tests::TestWallet::funded(
-                    0,
-                )),
-                failed: std::sync::atomic::AtomicBool::new(false),
-            })),
+            trade_wallet: Some(Arc::new(FirstPublishFails::new(
+                crate::protocol::trade_tests::TestWallet::funded(0),
+            ))),
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
         };
@@ -2146,6 +2161,105 @@ mod tests {
             .unwrap();
         let queued: Vec<_> = outbox.entries().into_iter().map(|e| e.submission).collect();
         assert_eq!(queued, vec![Submission::Single(good)]);
+    }
+
+    /// The seller's daemon of `trade` without a chain engine, and its trade wallet.
+    fn seller_without_an_engine(
+        seller: crate::protocol::trade_tests::Trader,
+    ) -> (MusigImpl, Arc<FirstPublishFails>) {
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(seller.model));
+        let wallet = Arc::new(FirstPublishFails::new(seller.wallet));
+        let musig = MusigImpl {
+            trade_models,
+            steps: Arc::default(),
+            trade_wallet: Some(Arc::clone(&wallet) as _),
+            chain_engine: None,
+            durable: Arc::default(),
+        };
+        (musig, wallet)
+    }
+
+    #[tokio::test]
+    async fn without_an_engine_a_forced_close_publishes_the_swap_tx_on_every_call() {
+        // RW-24, ADR-0005 D8: the engine is optional. Without one nothing resubmits a closing
+        // tx, so each CloseTrade publishes it through the trade wallet, and the client retries
+        // one whose outcome is unknown.
+        let mut trade = crate::protocol::trade_tests::trade_with_signed_swap_tx().unwrap();
+        trade.seller.model.set_seller_ready_to_release().unwrap();
+        let (musig, wallet) = seller_without_an_engine(trade.seller);
+        musig
+            .close_trade(forced_close())
+            .await
+            .expect_err("the first publish has an unknown outcome");
+        let signed_swap_tx = musig
+            .trade_model("SellerAsTaker")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .signed_swap_tx()
+            .unwrap()
+            .clone();
+        assert!(
+            musig
+                .trade_model("SellerAsTaker")
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_closed()
+        );
+        let retried = musig
+            .close_trade(forced_close())
+            .await
+            .unwrap()
+            .into_inner();
+        let swap_tx: Transaction =
+            consensus::deserialize(&retried.swap_tx.expect("the Swap Tx")).unwrap();
+        // The whole tx, witness included: a retry sends the stored signed tx, not a new one.
+        assert_eq!(swap_tx, signed_swap_tx);
+        assert_eq!(wallet.published(), vec![swap_tx.clone(), swap_tx]);
+    }
+
+    #[tokio::test]
+    async fn without_an_engine_a_custom_close_publishes_the_custom_payout_tx_on_every_call() {
+        let mut trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
+        for trader in [&mut trade.buyer, &mut trade.seller] {
+            let model = &mut trader.model;
+            model
+                .set_sellers_custom_payout_amount_excluding_fee(Amount::from_sat(100_000))
+                .unwrap();
+            model
+                .set_custom_payout_tx_fee_rate(FeeRate::from_sat_per_kwu(1_000))
+                .unwrap();
+            model.compute_custom_payout_tx().unwrap();
+            model.sign_custom_payout_psbt(&mut trader.wallet).unwrap();
+        }
+        let buyers_psbt = trade.buyer.model.custom_payout_psbt().unwrap().serialize();
+        let (musig, wallet) = seller_without_an_engine(trade.seller);
+        let close = || {
+            Request::new(CustomCloseTradeRequest {
+                trade_id: "SellerAsTaker".to_owned(),
+                peers_custom_payout_psbt: buyers_psbt.clone(),
+            })
+        };
+        musig
+            .custom_close_trade(close())
+            .await
+            .expect_err("the first publish has an unknown outcome");
+        let model = musig.trade_model("SellerAsTaker").unwrap();
+        let signed_custom_tx = {
+            let model = model.lock().unwrap();
+            assert!(model.is_closed(), "closed before the broadcast");
+            model.signed_custom_payout_tx().unwrap()
+        };
+        let retried = musig
+            .custom_close_trade(close())
+            .await
+            .unwrap()
+            .into_inner();
+        let custom_tx: Transaction = consensus::deserialize(&retried.custom_payout_tx).unwrap();
+        assert_eq!(custom_tx, signed_custom_tx);
+        assert_eq!(wallet.published(), vec![custom_tx.clone(), custom_tx]);
     }
 
     #[tokio::test]

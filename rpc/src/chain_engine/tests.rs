@@ -613,6 +613,74 @@ async fn a_broadcaster_that_never_answers_ends_as_unknown_and_the_next_block_is_
     assert_eq!(status.deposit.confirmations, 1);
 }
 
+/// A broadcaster that answers a submission only once `together` of them wait at the same time.
+struct Gathering {
+    together: u32,
+    waiting: watch::Sender<u32>,
+    answered: Mutex<u32>,
+}
+
+impl Broadcaster for Gathering {
+    fn submit<'a>(&'a self, _: &'a Submission) -> BoxFuture<'a, BroadcastOutcome> {
+        Box::pin(async move {
+            self.waiting.send_modify(|n| *n += 1);
+            let mut waiting = self.waiting.subscribe();
+            if waiting.wait_for(|n| *n >= self.together).await.is_err() {
+                return BroadcastOutcome::Unknown("gone".to_owned());
+            }
+            *self.answered.lock().unwrap() += 1;
+            BroadcastOutcome::Accepted
+        })
+    }
+
+    fn supports_packages(&self) -> bool {
+        false
+    }
+
+    fn relay_floor(&self) -> BoxFuture<'_, Option<FeeRate>> {
+        Box::pin(async { None })
+    }
+}
+
+#[tokio::test]
+async fn queued_txs_are_resubmitted_together_not_one_wait_after_another() {
+    // A P2P broadcaster waits for each fetch, which never comes for a tx the peers have already:
+    // one by one, the queued txs of a restarted daemon would hold the scan for a wait each.
+    // (queued, answered once this many wait at once): three in one batch, and nine, of which
+    // the last goes out in a second batch.
+    let full_batch = u32::try_from(RESUBMIT_CONCURRENCY).unwrap();
+    for (queued, together) in [(3, 3), (full_batch + 1, full_batch)] {
+        let f = fixture(Party::Seller);
+        let broadcaster = Arc::new(Gathering {
+            together,
+            waiting: watch::Sender::new(0),
+            answered: Mutex::new(0),
+        });
+        let engine = ChainEngine::new(
+            Arc::clone(&f.chain) as Arc<dyn ChainSource>,
+            Arc::clone(&broadcaster) as Arc<dyn Broadcaster>,
+            Arc::clone(&f.outbox) as Arc<dyn Outbox>,
+            0,
+        )
+        .with_call_timeout(Duration::from_secs(1));
+        for marker in 0..u8::try_from(queued).unwrap() {
+            let spent = OutPoint::new(Txid::from_byte_array([40 + marker; 32]), 0);
+            let entry = OutboxEntry {
+                trade_id: TRADE.to_owned(),
+                submission: Submission::Single(tx(&[spent], 200 + u64::from(marker), false)),
+                parent_fee_rate: None,
+            };
+            engine.enqueue(&entry).unwrap();
+        }
+        engine.sync(&NO_KEYS).await.unwrap();
+        assert_eq!(
+            *broadcaster.answered.lock().unwrap(),
+            queued,
+            "each waited for the others of its batch"
+        );
+    }
+}
+
 /// A broadcaster whose submissions wait until they are let through.
 struct Stalled {
     chain: Arc<MockChain>,
@@ -814,6 +882,101 @@ async fn a_tx_refused_block_after_block_is_alerted_until_the_node_takes_it() {
         f.chain.mine();
         assert!(!refused(&status(&f).await));
     }
+}
+
+#[tokio::test]
+async fn a_tx_only_handed_to_peers_and_in_no_block_is_alerted_after_the_final_depth() {
+    // ADR-0005 D6 on P2P (INV-0005-24's broadcaster): a peer's fetch is the only answer, so a tx
+    // that peers fetched and dropped looks like one on its way into a block. Only the chain tells
+    // them apart, and the alert must not wait for an answer that never comes.
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+    };
+    f.engine.enqueue(&entry).unwrap();
+    let alerted = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains("handed to peers"));
+    f.chain.script_outcome(Some(BroadcastOutcome::Relayed));
+    for _ in 1..FINAL_DEPTH {
+        assert!(!alerted(&status(&f).await));
+        f.chain.mine();
+    }
+    let s = status(&f).await;
+    assert!(alerted(&s), "{:?}", s.alerts);
+    assert_eq!(f.outbox.entries(), vec![entry], "still queued");
+    f.chain.mine();
+    assert!(alerted(&status(&f).await), "and at every block after");
+
+    f.chain.script_outcome(None);
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    assert!(!alerted(&status(&f).await), "gone once a block holds it");
+}
+
+#[tokio::test]
+async fn a_timelocked_tx_on_a_p2p_backend_is_alerted_until_wp06_decides() {
+    // A P2P backend gives no `NotYetValid`: a tx whose lock has not ended is fetched or not like
+    // any other, so it is alerted on after FINAL_DEPTH blocks although nothing is wrong. No
+    // timelocked tx is queued yet; the Claim Tx (WP-06) must exempt itself or flip this test.
+    let mut timelocked = tx(
+        &[OutPoint::new(Txid::from_byte_array([60; 32]), 0)],
+        300,
+        true,
+    );
+    timelocked.lock_time = LockTime::from_height(10_000).unwrap();
+    timelocked.input[0].sequence = Sequence::ENABLE_LOCKTIME_NO_RBF;
+    let txid = timelocked.compute_txid().to_string();
+    let alerted = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains(&txid));
+    for outcome in [
+        BroadcastOutcome::Relayed,
+        BroadcastOutcome::Unknown("no peer fetched it".to_owned()),
+    ] {
+        let f = fixture(Party::Seller);
+        f.engine.track(TRADE, f.trade.clone());
+        let entry = OutboxEntry {
+            trade_id: TRADE.to_owned(),
+            submission: Submission::Single(timelocked.clone()),
+            parent_fee_rate: None,
+        };
+        f.engine.enqueue(&entry).unwrap();
+        f.chain.script_outcome(Some(outcome));
+        for _ in 1..FINAL_DEPTH {
+            assert!(!alerted(&status(&f).await));
+            f.chain.mine();
+        }
+        let s = status(&f).await;
+        assert!(alerted(&s), "{:?}", s.alerts);
+    }
+}
+
+#[tokio::test]
+async fn a_package_backend_answers_for_the_package_and_is_not_asked_for_the_parent_alone() {
+    // ADR-0005 D6 on P2P: a package that no peer fetched, or that peers fetched and may not have
+    // taken, is neither `PackagesUnsupported` nor `FeeTooLow`, so path (3) does not run, also
+    // with the parent below the relay floor (only the package can carry it then). The package
+    // goes out again at the next block, and the refusal count alerts on it (above).
+    let chain = MockChain::new();
+    chain.set_relay_floor(Some(FeeRate::from_sat_per_vb_u32(10)));
+    let parent = tx(&[OutPoint::new(Txid::from_byte_array([1; 32]), 0)], 1, true);
+    let child = tx(&[OutPoint::new(parent.compute_txid(), 0)], 2, true);
+    let package = Submission::Package { parent, child };
+    let below_floor = Some(FeeRate::from_sat_per_vb_u32(1));
+    for outcome in [
+        BroadcastOutcome::Unknown("no peer fetched it".to_owned()),
+        BroadcastOutcome::Relayed,
+    ] {
+        chain.script_outcome(Some(outcome.clone()));
+        assert_eq!(
+            submit_with_fallback(&chain, &package, below_floor).await,
+            outcome
+        );
+    }
+    assert_eq!(
+        chain.submissions(),
+        vec![package.clone(), package],
+        "the package only"
+    );
 }
 
 #[tokio::test]

@@ -946,6 +946,41 @@ impl ChainApi for BitcoinCoreChainApi {
     }
 }
 
+/// Publishes through the Bitcoin Core node and, when that node did not judge the tx, to the
+/// compact block filter peers, so that a daemon whose node is down, still starting up or refusing
+/// its credentials gets its txs out. A refusal by the node stands: a peer that fetches a tx says
+/// nothing about whether it takes it. A node that took the tx is not followed by the peers, also
+/// when it has no peers itself; the chain engine resubmits a trade tx through the peers at the
+/// next block. Plain payments take the same path, and a peer's fetch makes them `Ok` as well,
+/// but no outbox holds them, so no engine alert follows one that never confirms. It lives here,
+/// not in the chain crate, because what counts as the node's verdict is Bitcoin Core's RPC
+/// errors.
+pub struct CoreThenPeersChainApi {
+    core: Arc<dyn ChainApi>,
+    peers: Arc<dyn ChainApi>,
+}
+
+impl CoreThenPeersChainApi {
+    pub fn new(core: Arc<dyn ChainApi>, peers: Arc<dyn ChainApi>) -> Self {
+        Self { core, peers }
+    }
+}
+
+impl ChainApi for CoreThenPeersChainApi {
+    fn transaction_broadcast(&self, tx: &Transaction) -> std::result::Result<Txid, ChainApiError> {
+        match self.core.transaction_broadcast(tx) {
+            Err(error) if !is_verdict_of_node(&error) => {
+                warn!(
+                    txid = %tx.compute_txid(),
+                    "The Bitcoin Core node did not judge the tx ({error}); sending to the peers."
+                );
+                self.peers.transaction_broadcast(tx)
+            }
+            answered => answered,
+        }
+    }
+}
+
 /// gRPC adapter serving `wallet.Wallet`, the contract bisq2's `WalletGrpcClient` speaks.
 ///
 /// A password arrives as a plain `String` in the decoded request. Each adapter moves it into a
@@ -1521,6 +1556,13 @@ fn is_rejected_by_node(error: &ChainApiError) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether the node judged the tx, for [`CoreThenPeersChainApi`]: it answered the call with an
+/// RPC error. Of the refusals of [`is_rejected_by_node`], a node still starting up (-28) and one
+/// that refused the credentials (HTTP 401 or 403) read nothing of the tx.
+fn is_verdict_of_node(error: &ChainApiError) -> bool {
+    rpc_error_code(error).is_some_and(|code| code != RPC_IN_WARMUP)
 }
 
 const ABANDON_WARNING: &str = "The transaction was abandoned in this wallet only. It was not \
@@ -2969,12 +3011,24 @@ mod tests {
         UtxoInfo,
         Transaction,
     ) {
+        trade_tx_through(ScriptedBroadcaster::new(outcomes)).await
+    }
+
+    /// As [`trade_tx_with`], through `broadcaster`.
+    async fn trade_tx_through(
+        broadcaster: Arc<dyn ChainApi>,
+    ) -> (
+        tempfile::TempDir,
+        BMPWalletServiceImpl<FundingChainDataSource>,
+        UtxoInfo,
+        Transaction,
+    ) {
         use bdk_wallet::bitcoin::absolute::LockTime;
         use bdk_wallet::bitcoin::transaction::Version;
         use bdk_wallet::bitcoin::{OutPoint, TxIn, TxOut};
 
         let (dir, service) = funded_service().await;
-        let service = service.with_broadcaster(ScriptedBroadcaster::new(outcomes));
+        let service = service.with_broadcaster(broadcaster);
         let coin = service.utxos().await.unwrap().remove(0);
         let outpoint = OutPoint::new(coin.tx_id, coin.vout);
         TradeWallet::lock(&service)
@@ -2995,6 +3049,77 @@ mod tests {
             }],
         };
         (dir, service, coin, tx)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_tx_only_the_peers_got_is_recorded_whatever_they_answered() {
+        // With the node down or starting up, a peer's fetch is all the wallet learns: it says
+        // nothing of whether the peers took the tx, which may be on the network either way. So
+        // it is recorded, its coin counted as spent until the tx confirms or is abandoned, and
+        // whether it is mined is the chain engine's to tell (its alert after FINAL_DEPTH blocks).
+        // (the node's answer, the peers' answer, published)
+        for (node, peers, published) in [
+            (Outcome::Fail, Outcome::Accept, true),
+            (Outcome::Rpc(RPC_IN_WARMUP), Outcome::Accept, true),
+            (Outcome::Fail, Outcome::Fail, false),
+        ] {
+            let to_peers = ScriptedBroadcaster::new([peers]);
+            let broadcaster = CoreThenPeersChainApi::new(
+                ScriptedBroadcaster::new([node]),
+                Arc::clone(&to_peers) as _,
+            );
+            let (_dir, service, _coin, tx) = trade_tx_through(Arc::new(broadcaster)).await;
+            let txid = tx.compute_txid();
+            let result = TradeWallet::publish(&service, &tx).await;
+            match result {
+                Ok(published_txid) => assert!(published && published_txid == txid),
+                Err(err) => assert!(
+                    !published && err.downcast_ref::<BroadcastFailed>().is_some(),
+                    "{err}"
+                ),
+            }
+            assert_eq!(to_peers.seen(), vec![txid]);
+            assert!(
+                service
+                    .transactions()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.tx_id == txid),
+                "recorded"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_payment_only_the_peers_got_is_recorded_and_answered_as_sent() {
+        // As for a trade tx: with the node down, a peer's fetch is all the wallet learns. The
+        // payment is in no outbox, so its confirmation is the user's to watch.
+        let (_dir, service) = funded_service().await;
+        let to_peers = ScriptedBroadcaster::new([Outcome::Accept]);
+        let service = service.with_broadcaster(Arc::new(CoreThenPeersChainApi::new(
+            ScriptedBroadcaster::new([Outcome::Fail]),
+            Arc::clone(&to_peers) as _,
+        )));
+        let txid = service
+            .send_to_address(
+                PASSWORD,
+                REGTEST_ADDRESS.parse().unwrap(),
+                Amount::from_sat(10_000),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(to_peers.seen(), vec![txid]);
+        assert!(
+            service
+                .transactions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.tx_id == txid),
+            "recorded"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3213,6 +3338,68 @@ mod tests {
             assert_eq!(is_rejected_by_node(&error), rejected, "{what}");
             assert_eq!(is_already_in_utxo_set(&error), in_utxo_set, "{what}");
             assert_eq!(refused(error).is_node_warming_up(), warming_up, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_tx_goes_to_the_peers_only_when_the_node_did_not_answer() {
+        use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
+        use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
+        use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::simple_http::Error as HttpError;
+
+        /// The node refused the call for its credentials, with HTTP status `code`.
+        fn refused(code: u16) -> std::result::Result<Txid, ChainApiError> {
+            Err(ChainApiError::backend(CoreError::JsonRpc(
+                JsonRpcError::Transport(Box::new(HttpError::HttpErrorCode(code))),
+            )))
+        }
+
+        type Answering = fn() -> std::result::Result<Txid, ChainApiError>;
+        struct Answer(Answering, AtomicU32);
+        impl ChainApi for Answer {
+            fn transaction_broadcast(
+                &self,
+                _: &Transaction,
+            ) -> std::result::Result<Txid, ChainApiError> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0()
+            }
+        }
+        let tx = Transaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        let relayed = || Ok(Txid::all_zeros());
+        // (the node's answer, the peers asked, broadcast)
+        let cases: [(Answering, u32, bool); 6] = [
+            (|| Ok(Txid::all_zeros()), 0, true),
+            // Refused as invalid: the node's word stands, and the peers are not asked.
+            (|| Err(rpc_error(-26)), 0, false),
+            // Still starting up: the node read nothing.
+            (|| Err(rpc_error(RPC_IN_WARMUP)), 1, true),
+            // Credentials refused before the call ran: the node read nothing either.
+            (|| refused(401), 1, true),
+            (|| refused(403), 1, true),
+            (
+                || {
+                    Err(ChainApiError::backend(std::io::Error::from(
+                        std::io::ErrorKind::ConnectionRefused,
+                    )))
+                },
+                1,
+                true,
+            ),
+        ];
+        for (core_answer, peers_asked, ok) in cases {
+            let peers = Arc::new(Answer(relayed, AtomicU32::new(0)));
+            let api = CoreThenPeersChainApi::new(
+                Arc::new(Answer(core_answer, AtomicU32::new(0))),
+                Arc::clone(&peers) as _,
+            );
+            assert_eq!(api.transaction_broadcast(&tx).is_ok(), ok);
+            assert_eq!(peers.1.load(Ordering::SeqCst), peers_asked);
         }
     }
 

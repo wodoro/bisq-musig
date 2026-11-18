@@ -74,6 +74,13 @@ const CLAIM_RESERVE: Amount = Amount::from_sat(2_000);
 
 const WALLET_POLL_PERIOD: Duration = Duration::from_millis(200);
 
+/// The port of the Bitcoin Core RPC URL of a daemon that is to reach no node: a privileged port,
+/// which no test's node binds, so that nothing answers there.
+const CLOSED_PORT: u16 = 1;
+
+/// How many of the last lines of each musigd log a failed run prints.
+const LOG_TAIL_LINES: usize = 60;
+
 /// How long to wait for a chain event: 60 s, or `MUSIG_E2E_WAIT_SECS` on a slow machine.
 ///
 /// # Panics
@@ -131,6 +138,19 @@ enum Ending {
     /// Both traders sign a Custom Payout Tx instead, which the seller's daemon broadcasts when it
     /// closes; the buyer's chain engine classifies it.
     CustomPayout,
+}
+
+/// What a musigd process runs its chain engine on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineOn {
+    /// `--chain-watch`: the node's RPC, which also takes the daemon's txs.
+    CoreRpc,
+    /// The default, compact block filters from the node's P2P port. The RPC URL names a closed
+    /// port, so that the daemon sees the chain and sends its txs through its peers only.
+    CompactFilters,
+    /// The default with the node's RPC reachable, as bisq2 runs regtest: the wallet's sends go
+    /// to the node first, and the engine resubmits them to a peer (the node) that has them.
+    CompactFiltersBesideCore,
 }
 
 /// Where the daemons' wallets sync from.
@@ -251,9 +271,9 @@ impl Daemon {
     /// The musigd binary on `dir`, as bisq2 runs it: the data directory (lock, cookie, trade
     /// store) in `dir/data`, the wallet in `dir/wallet`, the bitcoind credentials in a file, a
     /// port the daemon picks and names in its cookie, and every call with the cookie's token.
-    /// Compact block filters from the node's P2P port and the chain engine on its RPC. Its output
-    /// goes to a `musigd-<n>.log` in `dir`.
-    async fn musigd(env: &TestEnv, dir: &Path) -> anyhow::Result<Self> {
+    /// Compact block filters from the node's P2P port and the chain engine on `engine_on`. Its
+    /// output goes to a `musigd-<n>.log` in `dir`.
+    async fn musigd(env: &TestEnv, dir: &Path, engine_on: EngineOn) -> anyhow::Result<Self> {
         static STARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let peer = env.p2p_socket_addr().context("bitcoind has no P2P port")?;
         let data_dir = dir.join("data");
@@ -265,20 +285,23 @@ impl Daemon {
         let start = STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let log_path = dir.join(format!("musigd-{start}.log"));
         let log = std::fs::File::create(&log_path)?;
+        let (rpc_port, chain_watch) = match engine_on {
+            EngineOn::CoreRpc => (env.bitcoin_rpc_port(), &["--chain-watch"][..]),
+            EngineOn::CompactFilters => (CLOSED_PORT, &[][..]),
+            EngineOn::CompactFiltersBesideCore => (env.bitcoin_rpc_port(), &[][..]),
+        };
         let child = std::process::Command::new(env!("CARGO_BIN_EXE_musigd"))
             .args(["--port", "0", "--data-dir"])
             .arg(&data_dir)
-            .args([
-                "--bitcoin-rpc-url",
-                &format!("http://127.0.0.1:{}", env.bitcoin_rpc_port()),
-            ])
+            .args(["--bitcoin-rpc-url", &format!("http://127.0.0.1:{rpc_port}")])
             .arg("--bitcoin-rpc-credentials-file")
             .arg(&credentials)
             .arg("--wallet-dir")
             .arg(dir.join("wallet"))
             .args(["--wallet-network", "regtest"])
             .args(["--wallet-peer", &peer.to_string()])
-            .args(["--wallet-poll-secs", "1", "--chain-watch"])
+            .args(["--wallet-poll-secs", "1"])
+            .args(chain_watch)
             // Every request and response body, which is logged below `info`, so that the log
             // scan of INV-0004-18 sees them, whatever the shell or CI sets.
             .env("RUST_LOG", "info,rpc=trace,musigd=trace")
@@ -1749,8 +1772,7 @@ async fn swap_on_chain(
 
 /// RW-17: the compact-filter wallet must follow a batch of 101 blocks mined at once, with a
 /// payment to it in the first, after it synced. This shape never reproduced the reported halt,
-/// and a halt that heals within the wait passes; the shape that halts (the wallet down while the
-/// batch is mined) is open with WP-08.
+/// and a halt that heals within the wait passes; the restart shape is the test after this one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cbf_wallet_follows_a_batch_of_101_blocks() -> anyhow::Result<()> {
     let mut env = TestEnv::new()?;
@@ -1783,12 +1805,54 @@ async fn a_cbf_wallet_follows_a_batch_of_101_blocks() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// RW-17, the shape the report describes: the wallet's daemon is down while a batch of 101 blocks
+/// with a payment to it is mined, and the restarted daemon on the same wallet syncs them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cbf_wallet_down_while_101_blocks_are_mined_syncs_them_after_a_restart()
+-> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CompactFilters)?;
+    let address = t.start(&env, Side::Seller).await?.new_address().await?;
+    env.fund_address(&address, FUNDING)?;
+    env.mine_block()?;
+    wait_for_free_balance(t.daemon(Side::Seller)?, FUNDING).await?;
+
+    let address = t.daemon(Side::Seller)?.new_address().await?;
+    t.kill(Side::Seller);
+    env.fund_address(&address, FUNDING)?;
+    env.mine_blocks(101)?;
+    let daemon = t.start(&env, Side::Seller).await?;
+    wait_for_free_balance(daemon, FUNDING * 2).await?;
+    // The halt the report names would heal at the next poll and still pass the wait above: no
+    // sync of the run may have ended in it.
+    for file in std::fs::read_dir(t.dirs[Side::Seller as usize].path())? {
+        let path = file?.path();
+        if path.extension().is_some_and(|e| e == "log") {
+            let log = std::fs::read_to_string(&path)?;
+            ensure!(
+                !log.contains("stopped before producing updates"),
+                "{} has the RW-17 halt",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A trade on two musigd processes, each killed (SIGKILL) and started again at every stored phase
 /// of the trade (ADR-0004, RP-03): a setup is aborted, a signed trade goes on from its store, and
 /// the chain engine watches it again, also for blocks mined while the daemon was down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trade_goes_on_across_kills_of_both_daemons() -> anyhow::Result<()> {
-    trade_across_kills(Ending::Cooperative).await
+    trade_across_kills(Ending::Cooperative, EngineOn::CoreRpc).await
+}
+
+/// As above, with no Bitcoin Core RPC to reach: musigd's default chain engine, on compact block
+/// filters, sees the trade and sends its txs through the P2P port only (ADR-0005 D3 (a)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trade_goes_on_across_kills_of_both_daemons_on_compact_block_filters_only()
+-> anyhow::Result<()> {
+    trade_across_kills(Ending::Cooperative, EngineOn::CompactFilters).await
 }
 
 /// As above, but the seller force-closes while the buyer's daemon is down, and the Swap Tx is
@@ -1796,15 +1860,64 @@ async fn a_trade_goes_on_across_kills_of_both_daemons() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_after_a_restart()
 -> anyhow::Result<()> {
-    trade_across_kills(Ending::SwapOnChain).await
+    trade_across_kills(Ending::SwapOnChain, EngineOn::CoreRpc).await
+}
+
+/// As above, on compact block filters only: the seller's forced close goes out over P2P, and the
+/// buyer's restarted daemon finds the Swap Tx by filter and extracts the adaptor from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_on_compact_block_filters()
+-> anyhow::Result<()> {
+    trade_across_kills(Ending::SwapOnChain, EngineOn::CompactFilters).await
+}
+
+/// As above, with the node's RPC reachable but no `--chain-watch`, the regtest default: the
+/// node takes the sends, and the engine on compact block filters still finds the Swap Tx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_on_filters_beside_core()
+-> anyhow::Result<()> {
+    trade_across_kills(Ending::SwapOnChain, EngineOn::CompactFiltersBesideCore).await
 }
 
 /// The two traders' daemons, each with a temporary directory holding its data and wallet
 /// directories and its logs.
 struct Traders {
     dirs: [tempfile::TempDir; 2],
+    engine_on: EngineOn,
     seller: Option<Daemon>,
     buyer: Option<Daemon>,
+}
+
+/// Prints the end of every musigd log before the directories go. The test harness shows the
+/// output of a failed test only, so a failure keeps its evidence and a pass prints nothing.
+impl Drop for Traders {
+    fn drop(&mut self) {
+        // Killed first, so that each log is complete.
+        self.kill(Side::Seller);
+        self.kill(Side::Buyer);
+        for dir in &self.dirs {
+            let Ok(files) = std::fs::read_dir(dir.path()) else {
+                continue;
+            };
+            let mut logs: Vec<_> = files
+                .filter_map(|file| Some(file.ok()?.path()))
+                .filter(|path| path.extension().is_some_and(|e| e == "log"))
+                .collect();
+            logs.sort();
+            for path in logs {
+                let Ok(log) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let lines: Vec<&str> = log.lines().collect();
+                let tail = &lines[lines.len().saturating_sub(LOG_TAIL_LINES)..];
+                eprintln!(
+                    "--- last lines of {} ---\n{}",
+                    path.display(),
+                    tail.join("\n")
+                );
+            }
+        }
+    }
 }
 
 /// One of [`Traders`].
@@ -1815,13 +1928,14 @@ enum Side {
 }
 
 impl Traders {
-    fn new() -> anyhow::Result<Self> {
+    fn new(engine_on: EngineOn) -> anyhow::Result<Self> {
         let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
         for dir in &dirs {
             std::fs::create_dir(dir.path().join("wallet"))?;
         }
         Ok(Self {
             dirs,
+            engine_on,
             seller: None,
             buyer: None,
         })
@@ -1847,7 +1961,7 @@ impl Traders {
     /// until then, as the trade store opens with the wallet (INV-0004-19).
     async fn start(&mut self, env: &TestEnv, side: Side) -> anyhow::Result<&mut Daemon> {
         let dir = self.dirs[side as usize].path().to_owned();
-        let mut daemon = Daemon::musigd(env, &dir).await?;
+        let mut daemon = Daemon::musigd(env, &dir, self.engine_on).await?;
         let locked = trade_status(&mut daemon, TRADE_ID)
             .await
             .expect_err("the trade store is locked until the wallet is open");
@@ -1898,10 +2012,10 @@ async fn wait_for_free_balance(daemon: &mut Daemon, confirmed: Amount) -> anyhow
     clippy::too_many_lines,
     reason = "one end-to-end scenario, best read top to bottom"
 )]
-async fn trade_across_kills(ending: Ending) -> anyhow::Result<()> {
+async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Result<()> {
     use Side::{Buyer, Seller};
     let mut env = TestEnv::new()?;
-    let mut t = Traders::new()?;
+    let mut t = Traders::new(engine_on)?;
     for side in [Seller, Buyer] {
         let address = t.start(&env, side).await?.new_address().await?;
         env.fund_address(&address, FUNDING)?;
@@ -2112,6 +2226,7 @@ async fn trade_across_kills(ending: Ending) -> anyhow::Result<()> {
         })
         .await?;
         assert_eq!(status.deposit_tx_id, deposit_txid.to_byte_array());
+        assert!(status.alerts.is_empty(), "{side:?}: {:?}", status.alerts);
     }
     let deposit_tx: Transaction =
         consensus::deserialize(&rpc.get_raw_transaction_info(&deposit_txid, None)?.hex)?;

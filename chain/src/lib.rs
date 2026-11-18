@@ -13,6 +13,7 @@ use bdk_wallet::chain::spk_client::{FullScanRequest, FullScanResponse};
 use thiserror::Error;
 use tokio::select;
 
+pub mod cbf;
 /// An in-memory chain for tests of this workspace's crates, not for production use. It ships in
 /// this crate only because gating it needs a Cargo feature.
 #[doc(hidden)]
@@ -153,7 +154,7 @@ impl CBFScanner {
             .map(Self::new)
     }
 
-    async fn traces(
+    pub(crate) async fn traces(
         mut info_subscriber: Receiver<Info>,
         mut warning_subscriber: UnboundedReceiver<Warning>,
     ) {
@@ -218,6 +219,14 @@ mod tests {
     fn peers(list: &[&str]) -> Result<usize, PeerAddressError> {
         let list: Vec<String> = list.iter().map(|&p| p.to_owned()).collect();
         CBFScanner::from_hostnames(&list).map(|scanner| scanner.peers.len())
+    }
+
+    #[test]
+    fn a_client_that_stopped_reports_the_text_the_rw17_test_scans_for() {
+        // rpc/tests/test_trade_e2e.rs fails on this text in a daemon log: the wallet logs every
+        // sync failure, the first at warn and later ones at debug, which that test keeps.
+        let halt = SyncError::Updates(bdk_kyoto::UpdateError::NodeStopped).to_string();
+        assert!(halt.contains("stopped before producing updates"), "{halt}");
     }
 
     #[test]
