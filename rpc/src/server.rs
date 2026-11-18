@@ -1,6 +1,7 @@
 use std::fmt::{Display, Formatter};
 use std::future::{self, Future};
 use std::marker::{Send, Sync};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
@@ -15,7 +16,7 @@ use drop_stream::DropStreamExt as _;
 use futures_util::stream::{self, BoxStream, Stream, StreamExt as _, TryStream, TryStreamExt as _};
 use prost::Message;
 use protocol::chain_watch::{Party, SpendClass, WatchedOutput};
-use protocol::state::ClosureType;
+use protocol::state::{ClosureType, TradeErrorState, TradeState};
 use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -27,17 +28,18 @@ use wallet::protocol_wallet_api::ProtocolWalletApi;
 use crate::bmp_wallet_service::{BroadcastRejected, status_from};
 use crate::chain_driver::ChainDriver;
 use crate::chain_engine::{ChainEngine, OutboxEntry, TradeChainStatus};
-use crate::error::{self, DaemonError, Reason};
+use crate::durable_trades::DurableTrades;
+use crate::error::{self, DaemonError, Outcome, Reason};
 use crate::pb::convert::{CheckInSignedRange as _, SentNonceShares, TryProtoInto};
 pub use crate::pb::musigrpc::musig_server::MusigServer;
 use crate::pb::musigrpc::{
     CloseTradeRequest, CloseTradeResponse, CustomCloseTradeRequest, CustomCloseTradeResponse,
     CustomPayoutPsbt, CustomPayoutPsbtRequest, DepositPsbt, DepositTxSignatureRequest,
-    NonceSharesMessage, NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest,
-    PubKeySharesRequest, PubKeySharesResponse, PublishDepositTxRequest,
+    GetTradeStatusRequest, NonceSharesMessage, NonceSharesRequest, PartialSignaturesMessage,
+    PartialSignaturesRequest, PubKeySharesRequest, PubKeySharesResponse, PublishDepositTxRequest,
     SubscribeTradeChainStatusRequest, SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest,
     SwapTxSignatureResponse, TradeChainStatus as TradeChainStatusProto, TradeOutputSpend,
-    TxConfirmationStatus, musig_server,
+    TradeStatus, TxConfirmationStatus, musig_server,
 };
 pub use crate::pb::walletrpc::wallet_server::WalletServer;
 use crate::pb::walletrpc::{
@@ -46,6 +48,7 @@ use crate::pb::walletrpc::{
 };
 use crate::protocol::{ExchangedKeys, TradeModel, TradeModelMemoryStore, TradeModelStore as _};
 use crate::replay::{Replay, StepRequest, StepStore};
+use crate::trade_store::StoreOutbox;
 use crate::trade_wallet::TradeWallet;
 use crate::wallet::{TxConfidence, WalletService};
 
@@ -62,6 +65,7 @@ pub struct MusigImpl {
     trade_wallet: Option<Arc<dyn TradeWallet>>,
     steps: Arc<StepStore>,
     chain_engine: Option<Arc<ChainEngine>>,
+    durable: Arc<DurableTrades>,
 }
 
 impl MusigImpl {
@@ -70,6 +74,15 @@ impl MusigImpl {
             trade_wallet: Some(trade_wallet),
             ..Self::default()
         }
+    }
+
+    /// Keeps the trades in the trade store in `dir` (ADR-0004), which opens once the trade
+    /// wallet is open: until then every `Musig` call is `UNAVAILABLE`. `outbox` must be the one
+    /// of the chain engine, if any, and this must be called before [`Self::with_chain_engine`].
+    #[must_use]
+    pub fn with_trade_store(mut self, dir: PathBuf, outbox: Arc<StoreOutbox>) -> Self {
+        self.durable = Arc::new(DurableTrades::in_dir(dir, outbox));
+        self
     }
 
     /// Adds the daemon's chain engine (ADR-0005): trades are tracked from `SignDepositTx`, the
@@ -83,10 +96,12 @@ impl MusigImpl {
         engine: Arc<ChainEngine>,
         interval: Duration,
     ) -> (Self, JoinHandle<()>) {
+        self.durable.set_engine(Arc::clone(&engine));
         let driver = ChainDriver {
             engine: Arc::clone(&engine),
             trade_models: Arc::clone(&self.trade_models),
             trade_wallet: self.trade_wallet.clone(),
+            durable: Arc::clone(&self.durable),
         };
         let task = tokio::spawn(driver.run(interval));
         self.chain_engine = Some(engine);
@@ -168,7 +183,9 @@ impl MusigImpl {
         if engine.is_queued(entry.txid()) {
             return Ok(());
         }
-        engine.enqueue(&entry).map_err(|e| outbox_failure(&e))
+        engine
+            .enqueue(&entry)
+            .map_err(|e| outbox_failure(trade_id, &e))
     }
 
     fn trade_wallet(&self) -> Result<&Arc<dyn TradeWallet>> {
@@ -183,8 +200,8 @@ impl MusigImpl {
             return Err(error::status(
                 Reason::TradesDisabledOnNetwork,
                 format!(
-                    "MuSig trades are disabled on {network}: open trades do not survive a \
-                     restart yet"
+                    "MuSig trades are disabled on {network}: the daemon is not ready for real \
+                     funds yet"
                 ),
             ));
         }
@@ -193,14 +210,25 @@ impl MusigImpl {
 
     fn trade_model(&self, trade_id: &str) -> Result<Arc<Mutex<TradeModel>>> {
         self.trade_models.get_trade_model(trade_id).ok_or_else(|| {
-            error::status(
-                Reason::TradeNotFound,
-                format!("missing trade with id: {trade_id}"),
-            )
+            self.durable
+                .unavailable(trade_id)
+                .unwrap_or_else(|| trade_not_found(trade_id))
         })
     }
 
-    /// Runs the step of `request` once (see [`StepStore::run`]), with its trade locked.
+    /// Opens the trade store and reloads its trades, once the trade wallet is open. Not on the
+    /// blocking pool nor under the wallet lock, as the open waits for the wallet.
+    async fn trades_ready(&self) -> Result<()> {
+        match &self.trade_wallet {
+            Some(trade_wallet) => self.durable.open(&self.trade_models, &**trade_wallet).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Runs the step of `request` once (see [`StepStore::run`]), with its trade locked. The step
+    /// ends by the commit rule of [`DurableTrades::finish`] inside the run, so that only a step
+    /// whose trade record is committed is stored for replay; a failed one, its trade reloaded
+    /// from the committed record, is not.
     async fn handle_musig_request<Req, Res, F>(
         &self,
         request: Request<Req>,
@@ -212,13 +240,15 @@ impl MusigImpl {
         F: FnOnce(Req, &mut TradeModel) -> Result<Res> + Send + 'static,
     {
         handle_request_async(request, |request| async move {
+            self.trades_ready().await?;
             let trade_model = self.trade_model(request.trade_id())?;
-            let steps = Arc::clone(&self.steps);
+            let (steps, durable) = (Arc::clone(&self.steps), Arc::clone(&self.durable));
             run_blocking(move || {
                 let mut trade_model = lock_trade_model(&trade_model)?;
                 let trade_id = request.trade_id().to_owned();
                 steps.run(&trade_id, request.step(), || {
-                    handler(request, &mut trade_model)
+                    let outcome = handler(request, &mut trade_model);
+                    durable.finish(&mut trade_model, outcome)
                 })
             })
             .await
@@ -244,10 +274,11 @@ impl MusigImpl {
     {
         handle_request_async(request, |request| async move {
             let trade_wallet = Arc::clone(self.trade_wallet()?);
+            self.trades_ready().await?;
             // Looked up first, so that a request for an unknown trade fails without waiting
             // for the wallet, which a sync may hold for long.
             let trade_model = self.trade_model(request.trade_id())?;
-            let steps = Arc::clone(&self.steps);
+            let (steps, durable) = (Arc::clone(&self.steps), Arc::clone(&self.durable));
             run_blocking(move || {
                 let trade_id = request.trade_id().to_owned();
                 refuse_if_quarantined(&trade_model)?;
@@ -259,7 +290,8 @@ impl MusigImpl {
                     .map_err(|e| status_from(&e))?;
                 let mut trade_model = lock_trade_model(&trade_model)?;
                 steps.run(&trade_id, request.step(), || {
-                    handler(request, &mut trade_model, &mut *wallet)
+                    let outcome = handler(request, &mut trade_model, &mut *wallet);
+                    durable.finish(&mut trade_model, outcome)
                 })
             })
             .await
@@ -318,7 +350,9 @@ async fn broadcast_trade_tx(
     // entry of the one that may have gone out.
     let engine = chain_engine.filter(|engine| !engine.is_queued(entry.txid()));
     if let Some(engine) = engine {
-        engine.enqueue(&entry).map_err(|e| outbox_failure(&e))?;
+        engine
+            .enqueue(&entry)
+            .map_err(|e| outbox_failure(trade_id, &e))?;
     }
     let published = trade_wallet.publish(tx).await;
     let refused = matches!(&published, Err(e) if e.downcast_ref::<BroadcastRejected>().is_some());
@@ -335,9 +369,18 @@ async fn broadcast_trade_tx(
     published.map_err(|e| status_from(&e))
 }
 
-fn outbox_failure(e: &impl Display) -> Status {
-    error!(error = %e, "The chain engine's outbox failed.");
-    error::status(Reason::StoreFailure, "the outbox could not record the tx")
+/// A tx that could not be put into the outbox: the detail is logged, and the client gets the
+/// store failure of every other step, without table or column names.
+fn outbox_failure(trade_id: &str, error: &impl Display) -> Status {
+    error!(trade_id, %error, "A tx could not be put into the outbox.");
+    error::status(Reason::StoreFailure, "trade store failure")
+}
+
+fn trade_not_found(trade_id: &str) -> Status {
+    error::status(
+        Reason::TradeNotFound,
+        format!("missing trade with id: {trade_id}"),
+    )
 }
 
 /// A tx of a response this daemon encoded.
@@ -411,11 +454,37 @@ fn init_trade_replay(
     }
 }
 
-/// Whether trades may run on `network`. Only test networks: a restart after the deposit is
-/// published strands the deposit, so real coins must not get in yet.
+/// The longest trade id `InitTrade` takes, in bytes. Each id gets a row of the trade store that
+/// outlives a restart, so its size is bounded; bisq2's ids are far shorter.
+const MAX_TRADE_ID_LEN: usize = 256;
+
+/// Whether trades may run on `network`. Only test networks: the daemon is not ready for real
+/// coins yet.
 ///
 /// Do not allow [`Network::Bitcoin`] until:
-/// - a trade's state survives a restart (RP-03);
+/// - the trade store of ADR-0004 is complete: a trade's state and the outbox survive a restart once
+///   musigd runs with `--wallet-dir` (RP-03, WP-03), but the client cannot yet reconcile its view
+///   with the daemon's (`ReconcileTrade` and the unreconciled gate of D7), so a store restored from
+///   an older copy is not detected (no `StaleStore`, and nothing sets a `TradeErrorState` yet); a
+///   retried call gets its stored response only within one run, as the step store is not in the
+///   trade record (D3); closed trades are never erased and aborted setup rows never pruned (D10,
+///   `SETUP_TTL`); and a migration makes no copy of the store first (D9);
+/// - one daemon runs per wallet: the trade store is in the locked `--data-dir`, so a second musigd
+///   on that directory exits before it opens the store (INV-0004-15), but nothing stops two daemons
+///   with different data directories on one `--wallet-dir`, whose sweep of stray coin locks would
+///   release the other's trade coins;
+/// - a trade whose record does not load, and every trade of a store that does not open, is watched
+///   and alerted on (`degraded` and `quarantined` of ADR-0004 D3): today such a trade is not
+///   watched at all, so a peer's Warning Tx would go unanswered; a served trade whose chain watch
+///   cannot be set up again, or whose stored outbox entry does not load, is reported `degraded` by
+///   `GetTradeStatus`, but its watch is not rebuilt, the entry is not sent, and no alert reaches
+///   `SubscribeTradeChainStatus`;
+/// - the store's loss is covered: it is the only copy of each trade's key shares and signatures
+///   (the seed words give its key, not its contents), so the user needs a documented backup, and a
+///   store that is gone must be told from a new install instead of starting empty;
+/// - `PublishDepositTx` returns once the deposit is durable and submits it in the background
+///   (ADR-0005 D5); it still waits for the node, and no work package owns this yet (WP-07, which
+///   was to, left it open);
 /// - the reserved coins of an aborted, abandoned or lost trade can be released, by the daemon or
 ///   through an RPC (RP-04); no RPC unlocks a coin today;
 /// - a replaced or dropped deposit is noticed, reported to the client, and its wallet record and
@@ -432,11 +501,13 @@ fn init_trade_replay(
 ///   vB), and the daemon checks at runtime that its node relays TRUC txs (Bitcoin Core 28+) and the
 ///   prepared tx fee floor (`MIN_FEE_RATE`);
 /// - a chain engine watches every open trade on the default compact-filter backend (ADR-0005 D3
-///   (a)), not only behind `--chain-watch` on a Bitcoin Core node, and its outbox survives a
-///   restart (D8, WP-03);
+///   (a)), not only behind `--chain-watch` on a Bitcoin Core node;
 /// - the Warning Tx can be fee-bumped by a CPFP child from a reserved coin (RW-31, ADR-0003);
 /// - a peer's confirmed Warning Tx is answered by the chain watcher (WP-06) from every state, so
 ///   the known gaps of INV-0001-21 (b)(d) in `protocol::state` are closed (ADR-0004);
+/// - a trade with a `TradeErrorState` refuses to sign our Warning Tx and a Custom Payout Tx
+///   (INV-0004-10); nothing sets an error state yet, so this must land with the first code that
+///   does (WP-06);
 /// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8, WP-10), without
 ///   which a buyer refuses every trade.
 pub const fn trades_allowed_on(network: Network) -> bool {
@@ -455,6 +526,8 @@ impl musig_server::Musig for MusigImpl {
     ) -> Result<Response<PubKeySharesResponse>> {
         handle_request_async(request, |request| async move {
             let trade_wallet = Arc::clone(self.trade_wallet()?);
+            // The first precondition of ADR-0009 D3: STORE_LOCKED until the wallet is open.
+            self.trades_ready().await?;
             if request.trade_id.is_empty() {
                 return Err(
                     DaemonError::new(Reason::InvalidRequest, "trade id must not be empty")
@@ -462,14 +535,31 @@ impl musig_server::Musig for MusigImpl {
                         .into(),
                 );
             }
-            let (steps, trade_models) = (Arc::clone(&self.steps), Arc::clone(&self.trade_models));
+            if request.trade_id.len() > MAX_TRADE_ID_LEN {
+                return Err(DaemonError::new(
+                    Reason::InvalidRequest,
+                    format!("trade id must not be longer than {MAX_TRADE_ID_LEN} bytes"),
+                )
+                .with_field("tradeId")
+                .into());
+            }
+            // A stored trade that is not served: an aborted setup is SETUP_ABORTED (ADR-0009 D4),
+            // an unloadable record TRADE_QUARANTINED.
+            if let Some(refused) = self.durable.unavailable(&request.trade_id) {
+                return Err(refused);
+            }
+            let (steps, trade_models, durable) = (
+                Arc::clone(&self.steps),
+                Arc::clone(&self.trade_models),
+                Arc::clone(&self.durable),
+            );
             run_blocking(move || {
                 // Checked before waiting for the wallet, and again under its lock, which every
                 // init takes: so a concurrent init of the same id takes no key either.
                 if let Some(response) = init_trade_replay(&steps, &trade_models, &request)? {
                     return Ok(response);
                 }
-                // TODO(RP-04): Nothing caps the number of trades or the id length.
+                // TODO(RP-04): Nothing caps the number of trades.
                 let mut wallet = Handle::current()
                     .block_on(trade_wallet.lock())
                     .map_err(|e| status_from(&e))?;
@@ -488,6 +578,7 @@ impl musig_server::Musig for MusigImpl {
                     request.my_role.try_proto_into()?,
                     trade_wallet.network(),
                 );
+                trade_model.set_start_height(current_block_height);
                 trade_model.init_my_key_shares(&mut *wallet)?;
                 let my_key_shares = trade_model.my_key_shares()?;
                 let response = PubKeySharesResponse {
@@ -496,7 +587,9 @@ impl musig_server::Musig for MusigImpl {
                     multisig_script_key: my_key_shares.multisig_script.serialize().into(),
                     current_block_height,
                 };
-                // Recorded first: a lookup that finds the trade then also finds its response.
+                // The setup row first, so that a restart answers the trade as aborted, not as
+                // unknown; then the response, so that a lookup that finds the trade also finds it.
+                durable.add_setup(&trade_model)?;
                 steps.record(&request.trade_id, request.step(), &response);
                 if !trade_models.add_trade_model(trade_model) {
                     return Err(error::status(
@@ -628,6 +721,7 @@ impl musig_server::Musig for MusigImpl {
     ) -> Result<Response<Self::PublishDepositTxStream>> {
         handle_request_async(request, |request| async move {
             let trade_wallet = Arc::clone(self.trade_wallet()?);
+            self.trades_ready().await?;
             let trade_model = self.trade_model(&request.trade_id)?;
             let peers_deposit_psbt: Psbt = request
                 .peers_deposit_psbt
@@ -637,9 +731,13 @@ impl musig_server::Musig for MusigImpl {
             // Broadcast before returning, as the client need not consume the stream. The task
             // is the runtime's, not the request's, so that a cancelled call cannot split the
             // broadcast from keeping the signatures the network accepted (INV-0009-11).
+            // TODO(ADR-0005 D5): Return once the outbox entry is durable and submit in the
+            //  background; the synchronous answer codes the tests pin change with it. No work
+            //  package owns this yet: WP-07 left it open.
             let publish = tokio::spawn(publish_deposit_tx(
                 Arc::clone(&trade_wallet),
                 self.chain_engine.clone(),
+                Arc::clone(&self.durable),
                 request.trade_id.clone(),
                 trade_model,
                 peers_deposit_psbt,
@@ -661,6 +759,7 @@ impl musig_server::Musig for MusigImpl {
         handle_request_async(request, |request| async move {
             // Checked before the trade, as no trade can exist without the wallet.
             let trade_wallet = Arc::clone(self.trade_wallet()?);
+            self.trades_ready().await?;
             let trade_model = self.trade_model(&request.trade_id)?;
             // Keyed on the txid: the maker never needs the fully signed tx, and its wallet picks
             // the tx up from the chain. Off the async workers, as a step may hold the trade.
@@ -680,6 +779,7 @@ impl musig_server::Musig for MusigImpl {
         request: Request<SubscribeTradeChainStatusRequest>,
     ) -> Result<Response<Self::SubscribeTradeChainStatusStream>> {
         handle_request_async(request, |request| async move {
+            self.trades_ready().await?;
             let engine = self.chain_engine.as_ref().ok_or_else(|| {
                 error::status(
                     Reason::IllegalState,
@@ -693,6 +793,54 @@ impl musig_server::Musig for MusigImpl {
             Ok(chain_status_stream(statuses)
                 .on_drop(move || debug!(trade_id, "Trade chain status stream has been dropped."))
                 .box_traced())
+        })
+        .await
+    }
+
+    #[instrument(skip_all)]
+    async fn get_trade_status(
+        &self,
+        request: Request<GetTradeStatusRequest>,
+    ) -> Result<Response<TradeStatus>> {
+        handle_request_async(request, |request| async move {
+            self.trades_ready().await?;
+            let trade_id = request.trade_id;
+            if let Some(trade_model) = self.trade_models.get_trade_model(&trade_id) {
+                // Off the async workers, as a step may hold the trade during wallet work.
+                let durable = Arc::clone(&self.durable);
+                return run_blocking(move || {
+                    let trade_model = lock_trade_model(&trade_model)?;
+                    let state = trade_model.state();
+                    let status = if state == TradeState::Init || !durable.is_stored(&trade_id) {
+                        "setup"
+                    } else if durable.is_degraded(&trade_id) {
+                        "degraded"
+                    } else {
+                        "live"
+                    };
+                    Ok(TradeStatus {
+                        status: status.to_owned(),
+                        state: state.stored_name().to_owned(),
+                        error_state: trade_model
+                            .error_state()
+                            .map_or("", TradeErrorState::stored_name)
+                            .to_owned(),
+                        state_seq: durable.state_seq(&trade_id),
+                        trade_id,
+                    })
+                })
+                .await;
+            }
+            let unavailable = self
+                .durable
+                .unavailable_kind(&trade_id)
+                .ok_or_else(|| trade_not_found(&trade_id))?;
+            Ok(TradeStatus {
+                status: unavailable.name().to_owned(),
+                state_seq: self.durable.state_seq(&trade_id),
+                trade_id,
+                ..TradeStatus::default()
+            })
         })
         .await
     }
@@ -730,27 +878,39 @@ impl musig_server::Musig for MusigImpl {
     ) -> Result<Response<CloseTradeResponse>> {
         let trade_id = request.get_ref().trade_id.clone();
         let engine = self.chain_engine.clone();
+        let durable = Arc::clone(&self.durable);
         let response = self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             let penalty_tx_fee_rate = request.penalty_tx_fee_rate.map(u64::check_in_signed_range).transpose()?;
             // Decoded before the first change to the trade, so that a malformed request leaves
             // it as it was.
             let peer_prv_key_share = request.my_output_peers_prv_key_share.try_proto_into()?;
             let swap_tx = request.swap_tx.try_proto_into()?;
-            trade_model.set_penalty_tx_fee_rate(penalty_tx_fee_rate.map(FeeRate::from_sat_per_kwu))?;
-            trade_model.compute_unsigned_penalty_tx()?;
-            if let Some(peer_prv_key_share) = peer_prv_key_share {
+            let closure_type = if let Some(peer_prv_key_share) = peer_prv_key_share {
                 // Trader receives the private key share from a cooperative peer, closing our trade.
                 trade_model.set_peer_private_key_share_for_my_output(peer_prv_key_share)?;
-                trade_model.aggregate_private_keys_for_my_output()?;
-                trade_model.compute_signed_penalty_tx()?;
-                trade_model.close_trade(ClosureType::Cooperative, wallet)?;
+                Some(ClosureType::Cooperative)
             } else if let Some(swap_tx) = swap_tx {
                 // Buyer supplies a signed swap tx to the Rust server, to close our trade. (Mainly for
                 // testing -- normally the tx would be picked up from the bitcoin network by the server.)
                 trade_model.recover_seller_private_key_share_for_buyer_output(&swap_tx)?;
+                Some(ClosureType::Forced)
+            } else if trade_model.peer_private_key_share_for_my_output().is_some() {
+                // The peer's share, which an earlier close stored before it failed.
+                Some(ClosureType::Cooperative)
+            } else {
+                None
+            };
+            if closure_type.is_some() {
+                // A received secret is committed in a step of its own, before any transition is
+                // tried, so that no later failure loses it (ADR-0004 D3, INV-0004-22).
                 trade_model.aggregate_private_keys_for_my_output()?;
+                durable.commit(trade_model)?;
+            }
+            trade_model.set_penalty_tx_fee_rate(penalty_tx_fee_rate.map(FeeRate::from_sat_per_kwu))?;
+            trade_model.compute_unsigned_penalty_tx()?;
+            if let Some(closure_type) = closure_type {
                 trade_model.compute_signed_penalty_tx()?;
-                trade_model.close_trade(ClosureType::Forced, wallet)?;
+                trade_model.close_trade(closure_type, wallet)?;
             } else {
                 // Peer unresponsive -- force-close our trade by publishing the swap tx. For seller only.
                 trade_model.close_trade(ClosureType::Forced, wallet)?;
@@ -910,6 +1070,7 @@ const fn spend_class_name(class: SpendClass) -> &'static str {
 async fn publish_deposit_tx(
     trade_wallet: Arc<dyn TradeWallet>,
     chain_engine: Option<Arc<ChainEngine>>,
+    durable: Arc<DurableTrades>,
     trade_id: String,
     trade_model: Arc<Mutex<TradeModel>>,
     peers_deposit_psbt: Psbt,
@@ -917,7 +1078,14 @@ async fn publish_deposit_tx(
     let deposit_tx = run_blocking({
         let (trade_model, peers_deposit_psbt) =
             (Arc::clone(&trade_model), peers_deposit_psbt.clone());
-        move || Ok(lock_trade_model(&trade_model)?.signed_deposit_tx_with(peers_deposit_psbt)?)
+        let durable = Arc::clone(&durable);
+        move || {
+            let trade_model = lock_trade_model(&trade_model)?;
+            // A model that a failed commit left ahead of the store commits now, as the deposit
+            // must not go out of a trade a restart would not know.
+            durable.commit(&trade_model)?;
+            Ok(trade_model.signed_deposit_tx_with(peers_deposit_psbt)?)
+        }
     })
     .await?;
     if let Some(engine) = &chain_engine {
@@ -936,13 +1104,40 @@ async fn publish_deposit_tx(
         true,
     )
     .await?;
-    // Only signatures the network accepted are kept.
+    // Only signatures the network accepted are kept. The deposit is out, and its outbox entry
+    // keeps it there, so a failure from here on must not read as a deposit that was not sent.
     run_blocking(move || {
-        lock_trade_model(&trade_model)?.combine_deposit_psbts(peers_deposit_psbt)?;
-        Ok(())
+        let mut trade_model = lock_trade_model(&trade_model)?;
+        let combined = trade_model
+            .combine_deposit_psbts(peers_deposit_psbt)
+            .map_err(Status::from);
+        durable.finish(&mut trade_model, combined)
     })
-    .await?;
+    .await
+    .map_err(|e| deposit_step_failed(&trade_id, txid, &e))?;
     Ok(txid)
+}
+
+/// A `PublishDepositTx` that failed after its deposit was broadcast: the outcome is
+/// `MAYBE_APPLIED` with the deposit's txid, and a retry broadcasts it again. A store failure keeps
+/// its reason; any other failure is `RECORD_FAILED` (the node has the tx, the daemon's record of
+/// it failed). The failure's own text goes to the log only.
+fn deposit_step_failed(trade_id: &str, txid: Txid, failure: &Status) -> Status {
+    error!(trade_id, %txid, error = %failure, "The deposit was broadcast, but its trade step failed.");
+    let reason = match error::detail(failure).map(|detail| detail.reason()) {
+        Some(reason)
+            if reason != Reason::Unspecified && error::class(reason).1 == Outcome::MaybeApplied =>
+        {
+            reason
+        }
+        _ => Reason::RecordFailed,
+    };
+    DaemonError::new(
+        reason,
+        "the deposit was broadcast, but its trade step failed: retry PublishDepositTx",
+    )
+    .with_txid(&txid)
+    .into()
 }
 
 /// The trade wallet's view of `txid`, as a stream of statuses that ends only when the client
@@ -1257,7 +1452,7 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::Internal);
         let detail = error::detail(&status).expect("a detail");
         assert_eq!(detail.reason(), Reason::InternalError);
-        assert_eq!(detail.outcome(), error::Outcome::MaybeApplied);
+        assert_eq!(detail.outcome(), Outcome::MaybeApplied);
         assert_eq!(detail.cause.as_deref(), Some("panic"));
         assert!(
             !status.message().contains("a bug"),
@@ -1554,6 +1749,7 @@ mod tests {
                 steps: Arc::default(),
                 trade_wallet: Some(Arc::new(QueuedFirst(Arc::clone(&engine)))),
                 chain_engine: Some(Arc::clone(&engine)),
+                durable: Arc::default(),
             };
             let published = musig
                 .broadcast_trade_tx("trade", &tx, forget_if_refused)
@@ -1618,6 +1814,7 @@ mod tests {
                 steps: Arc::default(),
                 trade_wallet: Some(Arc::new(FailingPublish(error))),
                 chain_engine: Some(Arc::clone(&engine)),
+                durable: Arc::default(),
             };
             let tx = Transaction {
                 version: Version::TWO,
@@ -1644,6 +1841,7 @@ mod tests {
             steps: Arc::default(),
             trade_wallet: None,
             chain_engine: None,
+            durable: Arc::default(),
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: "trade".to_owned(),
@@ -1696,6 +1894,7 @@ mod tests {
                 Arc::new(MemoryOutbox::default()),
                 0,
             ))),
+            durable: Arc::default(),
         };
         let trade_id = "no-tip";
         assert!(musig.trade_models.add_trade_model(TradeModel::new(
@@ -1741,6 +1940,7 @@ mod tests {
             steps: Arc::default(),
             trade_wallet: None,
             chain_engine: Some(Arc::clone(&engine)),
+            durable: Arc::default(),
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: trade_id.clone(),
@@ -1750,6 +1950,7 @@ mod tests {
             engine: Arc::clone(&engine),
             trade_models,
             trade_wallet: None,
+            durable: Arc::default(),
         };
         driver.sync_once().await.unwrap();
         let status = engine.subscribe(&trade_id).borrow().clone().unwrap();
@@ -1768,6 +1969,7 @@ mod tests {
                 Arc::new(MemoryOutbox::default()),
                 0,
             ))),
+            durable: Arc::default(),
         };
         let subscribe = |trade_id: &str| {
             musig.subscribe_trade_chain_status(Request::new(SubscribeTradeChainStatusRequest {
@@ -1857,6 +2059,7 @@ mod tests {
                 failed: std::sync::atomic::AtomicBool::new(false),
             })),
             chain_engine: Some(Arc::clone(&engine)),
+            durable: Arc::default(),
         };
         (musig, engine, outbox)
     }
@@ -1923,6 +2126,7 @@ mod tests {
                 failed: std::sync::atomic::AtomicBool::new(false),
             })),
             chain_engine: Some(Arc::clone(&engine)),
+            durable: Arc::default(),
         };
         let with_witness = |byte| Transaction {
             version: Version::TWO,
@@ -2026,5 +2230,358 @@ mod tests {
         assert!(!contains(&witness_element), "no witness");
         assert!(!contains(&consensus::serialize(&spending_tx)), "no raw tx");
         assert!(contains(&txid.to_byte_array()), "the txid, as 32 bytes");
+    }
+
+    #[tokio::test]
+    async fn an_overlong_trade_id_is_refused_before_a_key_is_taken() -> anyhow::Result<()> {
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::TestWallet;
+
+        let musig =
+            MusigImpl::with_trade_wallet(Arc::new(StoreWallet::new(TestWallet::funded(9))) as _);
+        let init = |trade_id: String| {
+            Request::new(PubKeySharesRequest {
+                trade_id,
+                my_role: crate::pb::musigrpc::Role::SellerAsMaker.into(),
+            })
+        };
+        let refused = musig
+            .init_trade(init("t".repeat(MAX_TRADE_ID_LEN + 1)))
+            .await
+            .expect_err("too long");
+        let detail = error::detail(&refused).expect("a detail");
+        assert_eq!(detail.reason(), Reason::InvalidRequest);
+        assert_eq!(detail.field.as_deref(), Some("tradeId"));
+        musig.init_trade(init("t".repeat(MAX_TRADE_ID_LEN))).await?;
+        Ok(())
+    }
+
+    /// The reason of `status`, which must carry the error model's detail.
+    fn reason_of(status: &Status) -> Reason {
+        error::detail(status)
+            .unwrap_or_else(|| panic!("no detail in {status}"))
+            .reason()
+    }
+
+    async fn status(musig: &MusigImpl, trade_id: &str) -> Result<(String, String, u64)> {
+        let request = Request::new(GetTradeStatusRequest {
+            trade_id: trade_id.to_owned(),
+        });
+        let status = musig.get_trade_status(request).await?.into_inner();
+        Ok((status.status, status.state, status.state_seq))
+    }
+
+    #[tokio::test]
+    async fn a_trade_status_survives_a_restart_and_a_setup_does_not() -> anyhow::Result<()> {
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::{TestWallet, Trade};
+
+        let dir = tempfile::tempdir()?;
+        let daemon = |wallet: &Arc<StoreWallet>| {
+            MusigImpl::with_trade_wallet(Arc::clone(wallet) as _)
+                .with_trade_store(dir.path().to_path_buf(), Arc::default())
+        };
+        let init = |trade_id: &str| {
+            Request::new(PubKeySharesRequest {
+                trade_id: trade_id.to_owned(),
+                my_role: crate::pb::musigrpc::Role::SellerAsMaker.into(),
+            })
+        };
+        let wallet = Arc::new(StoreWallet::new(TestWallet::funded(9)));
+        wallet
+            .open
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let musig = daemon(&wallet);
+        // INV-0004-19: locked until the wallet is open.
+        let locked = musig
+            .init_trade(init("setup"))
+            .await
+            .expect_err("the store is locked");
+        assert_eq!(reason_of(&locked), Reason::StoreLocked);
+        wallet.open.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let first = musig.init_trade(init("setup")).await?.into_inner();
+        // ADR-0009 D4: the identical request is answered from its stored step, another one is
+        // refused.
+        let replayed = musig.init_trade(init("setup")).await?.into_inner();
+        assert_eq!(replayed, first);
+        let other_role = musig
+            .init_trade(Request::new(PubKeySharesRequest {
+                trade_id: "setup".to_owned(),
+                my_role: crate::pb::musigrpc::Role::BuyerAsTaker.into(),
+            }))
+            .await
+            .expect_err("another role");
+        assert_eq!(reason_of(&other_role), Reason::TradeAlreadyExists);
+        assert_eq!(
+            status(&musig, "setup").await?,
+            ("setup".into(), "Init".into(), 0)
+        );
+        let unknown = status(&musig, "unknown").await.expect_err("unknown");
+        assert_eq!(reason_of(&unknown), Reason::TradeNotFound);
+
+        let trade = Trade::set_up(true)?;
+        let live = trade.seller.model.trade_id().to_owned();
+        musig.durable.commit(&trade.seller.model)?;
+        musig.trade_models.add_trade_model(trade.seller.model);
+        assert_eq!(
+            status(&musig, &live).await?,
+            ("live".into(), "Deposit".into(), 1)
+        );
+        drop(musig);
+
+        let musig = daemon(&wallet);
+        assert_eq!(
+            status(&musig, &live).await?,
+            ("live".into(), "Deposit".into(), 1)
+        );
+        assert_eq!(
+            status(&musig, "setup").await?,
+            ("aborted".into(), String::new(), 0)
+        );
+        let request = Request::new(PartialSignaturesRequest {
+            trade_id: "setup".to_owned(),
+            ..PartialSignaturesRequest::default()
+        });
+        let refused = musig
+            .get_partial_signatures(request)
+            .await
+            .expect_err("aborted");
+        assert_eq!(reason_of(&refused), Reason::SetupAborted);
+        let again = musig
+            .init_trade(init("setup"))
+            .await
+            .expect_err("an aborted id is not reused");
+        assert_eq!(reason_of(&again), Reason::SetupAborted);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_trade_whose_stored_tx_does_not_load_is_reported_degraded() -> anyhow::Result<()> {
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::{TestWallet, Trade};
+
+        let dir = tempfile::tempdir()?;
+        let trade = Trade::set_up(true)?;
+        let seller_id = trade.seller.model.trade_id().to_owned();
+        let wallet = Arc::new(StoreWallet::new(TestWallet::funded(9)));
+        let daemon = || {
+            MusigImpl::with_trade_wallet(Arc::clone(&wallet) as _)
+                .with_trade_store(dir.path().to_path_buf(), Arc::default())
+        };
+        let musig = daemon();
+        musig.trades_ready().await?;
+        musig.durable.commit(&trade.seller.model)?;
+        musig
+            .durable
+            .store()
+            .expect("open")
+            .execute_for_test(&format!(
+                "INSERT INTO outbox (txid, trade_id, entry) VALUES (x'{}', '{seller_id}', x'ff')",
+                "09".repeat(32)
+            ))?;
+        drop(musig);
+
+        let musig = daemon();
+        assert_eq!(
+            status(&musig, &seller_id).await?,
+            ("degraded".into(), "Deposit".into(), 1)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_step_that_fails_after_the_deposit_went_out_says_so() -> anyhow::Result<()> {
+        // The deposit is broadcast, then the commit of the combined PSBTs fails: the client
+        // gets the store failure, told that the deposit is out, and the trade is as committed.
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::{TestWallet, Trade};
+
+        let dir = tempfile::tempdir()?;
+        let mut trade = Trade::set_up(true)?;
+        let seller_id = trade.seller.model.trade_id().to_owned();
+        let peers_psbt = trade.buyer.model.deposit_psbt()?.serialize();
+        let deposit = trade
+            .buyer
+            .model
+            .signed_deposit_tx_with(trade.seller.model.deposit_psbt()?.clone())?;
+        let wallet = Arc::new(StoreWallet::new(std::mem::replace(
+            &mut trade.seller.wallet,
+            TestWallet::funded(9),
+        )));
+        let musig = MusigImpl::with_trade_wallet(wallet as _)
+            .with_trade_store(dir.path().to_path_buf(), Arc::default());
+        musig.trades_ready().await?;
+        musig.durable.commit(&trade.seller.model)?;
+        let committed = trade.seller.model.encode_record();
+        musig.trade_models.add_trade_model(trade.seller.model);
+        musig.durable.store().expect("open").fail_commits()?;
+
+        let request = Request::new(PublishDepositTxRequest {
+            trade_id: seller_id.clone(),
+            peers_deposit_psbt: Some(DepositPsbt {
+                deposit_psbt: peers_psbt,
+            }),
+        });
+        let failed = musig
+            .publish_deposit_tx(request)
+            .await
+            .err()
+            .expect("the commit fails");
+        // MAYBE_APPLIED with the deposit's txid, through the error model (ADR-0009 D3).
+        assert_eq!(failed.code(), tonic::Code::Internal);
+        let detail = error::detail(&failed).expect("a detail");
+        assert_eq!(detail.reason(), Reason::StoreFailure);
+        assert_eq!(detail.outcome(), Outcome::MaybeApplied);
+        assert_eq!(
+            detail.txid.as_deref(),
+            Some(deposit.compute_txid().to_string().as_str())
+        );
+        assert!(
+            failed.message().contains("the deposit was broadcast"),
+            "{}",
+            failed.message()
+        );
+        let model = musig.trade_model(&seller_id)?;
+        assert_eq!(model.lock().unwrap().encode_record(), committed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_close_whose_commit_failed_closes_later_from_the_stored_share() -> anyhow::Result<()>
+    {
+        // ADR-0004 D3, INV-0004-22: the seller's share (message F) reaches the buyer, whose close
+        // commit fails. The share is on disk already, so a close without it, in the same run or
+        // after a restart, closes the trade: the seller does not send it again.
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::{TestWallet, Trade};
+
+        let dir = tempfile::tempdir()?;
+        let mut trade = Trade::set_up(true)?;
+        trade.release_swap_partial_signature()?;
+        let seller = &mut trade.seller.model;
+        seller.compute_signed_swap_tx()?;
+        seller.set_seller_ready_to_release()?;
+        let share = seller.my_private_key_share_for_peer_output()?.serialize();
+        let buyer_id = trade.buyer.model.trade_id().to_owned();
+        let wallet = Arc::new(StoreWallet::new(std::mem::replace(
+            &mut trade.buyer.wallet,
+            TestWallet::funded(9),
+        )));
+        let daemon = || {
+            MusigImpl::with_trade_wallet(Arc::clone(&wallet) as _)
+                .with_trade_store(dir.path().to_path_buf(), Arc::default())
+        };
+        let close = |share: Option<Vec<u8>>| {
+            Request::new(CloseTradeRequest {
+                trade_id: buyer_id.clone(),
+                my_output_peers_prv_key_share: share,
+                ..CloseTradeRequest::default()
+            })
+        };
+        let musig = daemon();
+        musig.trades_ready().await?;
+        musig.durable.commit(&trade.buyer.model)?;
+        musig.trade_models.add_trade_model(trade.buyer.model);
+
+        let store = musig.durable.store().expect("open");
+        store.fail_commits_to("TradeClosed")?;
+        let failed = musig.close_trade(close(Some(share.to_vec()))).await;
+        assert_eq!(failed.err().map(|s| s.code()), Some(tonic::Code::Internal));
+        assert_eq!(
+            status(&musig, &buyer_id).await?,
+            ("live".into(), "BuyerReadyToRelease".into(), 2),
+            "the share is committed, the close is not"
+        );
+        drop((store, musig));
+
+        let musig = daemon();
+        musig.trades_ready().await?;
+        let store = musig.durable.store().expect("open");
+        store.fail_commits_to("TradeClosed")?;
+        let failed = musig.close_trade(close(None)).await;
+        assert_eq!(failed.err().map(|s| s.code()), Some(tonic::Code::Internal));
+        store.heal_commits()?;
+        let closed = musig.close_trade(close(None)).await?.into_inner();
+        assert!(
+            closed.peer_output_prv_key_share.is_some(),
+            "our share goes out"
+        );
+        assert_eq!(
+            status(&musig, &buyer_id).await?,
+            ("live".into(), "TradeClosed:Cooperative".into(), 3)
+        );
+        Ok(())
+    }
+
+    /// ADR-0004 D3 with ADR-0009 D4: a step whose commit failed is not stored for replay, so its
+    /// identical retry runs again and commits; the step stored then is the committed one, and a
+    /// further retry is answered from it without a new commit.
+    async fn a_step_is_replayed_only_once_its_commit_went_through() -> anyhow::Result<()> {
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::{TestWallet, Trade};
+
+        let dir = tempfile::tempdir()?;
+        let mut trade = Trade::set_up(true)?;
+        trade.release_swap_partial_signature()?;
+        let seller = &mut trade.seller.model;
+        seller.compute_signed_swap_tx()?;
+        seller.set_seller_ready_to_release()?;
+        let share = seller.my_private_key_share_for_peer_output()?.serialize();
+        let buyer_id = trade.buyer.model.trade_id().to_owned();
+        let wallet = Arc::new(StoreWallet::new(std::mem::replace(
+            &mut trade.buyer.wallet,
+            TestWallet::funded(9),
+        )));
+        let musig = MusigImpl::with_trade_wallet(wallet as _)
+            .with_trade_store(dir.path().to_path_buf(), Arc::default());
+        let close = || {
+            Request::new(CloseTradeRequest {
+                trade_id: buyer_id.clone(),
+                my_output_peers_prv_key_share: Some(share.to_vec()),
+                ..CloseTradeRequest::default()
+            })
+        };
+        musig.trades_ready().await?;
+        musig.durable.commit(&trade.buyer.model)?;
+        musig.trade_models.add_trade_model(trade.buyer.model);
+
+        let store = musig.durable.store().expect("open");
+        store.fail_commits_to("TradeClosed")?;
+        let failed = musig
+            .close_trade(close())
+            .await
+            .expect_err("the commit fails");
+        assert_eq!(reason_of(&failed), Reason::StoreFailure);
+        store.heal_commits()?;
+        let closed = musig.close_trade(close()).await?.into_inner();
+        assert!(closed.peer_output_prv_key_share.is_some(), "the close ran");
+        assert_eq!(
+            status(&musig, &buyer_id).await?,
+            ("live".into(), "TradeClosed:Cooperative".into(), 3)
+        );
+        store.fail_commits()?;
+        let replayed = musig.close_trade(close()).await?.into_inner();
+        assert_eq!(replayed, closed, "answered from the stored step");
+        assert_eq!(
+            status(&musig, &buyer_id).await?.2,
+            3,
+            "a replay commits nothing"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_step_is_replayed_only_once_its_commit_went_through_on_one_thread()
+    -> anyhow::Result<()> {
+        Box::pin(a_step_is_replayed_only_once_its_commit_went_through()).await
+    }
+
+    /// As above on the runtime musigd runs, where the store's `blocking` runs inside the step's
+    /// `spawn_blocking`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_is_replayed_only_once_its_commit_went_through_on_the_daemons_runtime()
+    -> anyhow::Result<()> {
+        Box::pin(a_step_is_replayed_only_once_its_commit_went_through()).await
     }
 }

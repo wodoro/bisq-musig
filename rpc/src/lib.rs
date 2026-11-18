@@ -5,6 +5,7 @@ pub mod pb {
     pub mod convert;
     pub mod musigd;
     pub mod musigrpc;
+    pub(crate) mod trade_store;
     pub mod walletrpc;
 }
 
@@ -14,6 +15,7 @@ pub mod chain_backend;
 mod chain_driver;
 pub mod chain_engine;
 pub mod daemon;
+mod durable_trades;
 pub mod error;
 pub mod lifecycle;
 mod observable;
@@ -21,5 +23,6 @@ mod protocol;
 mod replay;
 pub mod server;
 mod storage;
+pub mod trade_store;
 pub mod trade_wallet;
 pub mod wallet;

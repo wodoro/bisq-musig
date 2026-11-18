@@ -12,9 +12,9 @@ pub const TRIGGER_DEPTH: u32 = 1;
 pub const FINAL_DEPTH: u32 = 6;
 
 /// Whether the daemon sends its answer (the Redirect or Penalty Tx) to a peer's confirmed Warning
-/// Tx. False while the state machine lacks transitions for some of those answers (the known gaps
-/// of INV-0001-21 in `state`): the watcher then computes and reports the answer, and never sends
-/// it. A test in `state` keeps this equal to "no known gaps".
+/// Tx. While false, the watcher computes and reports the answer and never sends it. A test in
+/// `state` keeps it false while a gap of INV-0001-21 is known: the two left need the
+/// `ConflictingWarning` jump, which the watcher takes in WP-06 together with sending the answer.
 pub const ANSWERS_PEER_WARNINGS: bool = false;
 
 /// The confirmations at `tip` of a tx confirmed at `conf_height`; 0 if `tip` is below it, which

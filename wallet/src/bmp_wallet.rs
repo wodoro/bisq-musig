@@ -5,8 +5,10 @@ use std::time::UNIX_EPOCH;
 use std::vec;
 
 use bdk_electrum::bdk_core::bitcoin::{Address, FeeRate, OutPoint};
-use bdk_wallet::bitcoin::bip32::Xpriv;
+use bdk_wallet::bitcoin::bip32::{ChildNumber, Xpriv};
+use bdk_wallet::bitcoin::hashes::{Hash as _, HashEngine as _, sha256};
 use bdk_wallet::bitcoin::hex::DisplayHex as _;
+use bdk_wallet::bitcoin::secp256k1::Secp256k1;
 use bdk_wallet::bitcoin::{
     Amount, Network, PrivateKey, Psbt, ScriptBuf, Sequence, TapNodeHash, Transaction, Txid, Weight,
     XOnlyPublicKey, consensus, psbt,
@@ -50,10 +52,21 @@ use crate::wallet_info::{PubAddressInfo, TxInfo, TxInputInfo, TxOutputInfo, Utxo
 /// descriptor-driven: it is what lets the per-key sub-wallet in [`load_imported_wallets`] watch
 /// the right script pubkey, and what [`BMPWallet::imported_utxos`] and [`WalletApi::sign`] use
 /// to recognise and tweak-sign the output.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Its `Debug` output never shows the secret (RW-20).
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImportedKey {
     secret: Scalar,
     descriptor: Tr<XOnlyPublicKey>,
+}
+
+impl std::fmt::Debug for ImportedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedKey")
+            .field("secret", &"<redacted>")
+            .field("descriptor", &self.descriptor)
+            .finish()
+    }
 }
 
 impl ImportedKey {
@@ -136,7 +149,7 @@ pub(crate) struct ImportedWallet {
 }
 
 impl ImportedWallet {
-    fn persist(&mut self, storage: &DBStorage) -> Result<bool> {
+    fn persist(&mut self, storage: &DBStorage, db_key: &[u8; 32]) -> Result<bool> {
         if self.wallet.staged().is_none() {
             return Ok(false);
         }
@@ -146,7 +159,9 @@ impl ImportedWallet {
             return Ok(self.wallet.persist(db)?);
         }
 
-        let mut db = storage.sibling(&self.db_name).open(&self.db_name)?;
+        let mut db = storage
+            .sibling(&self.db_name)
+            .open_keyed(&self.db_name, db_key)?;
         Ok(self.wallet.persist(&mut db)?)
     }
 }
@@ -175,7 +190,9 @@ pub struct BMPWallet {
     imported_wallets: Vec<ImportedWallet>,
     signers_loaded: bool,
     db: BMPDatabase<Connection>,
-    last_unused_address: Option<String>,
+    /// Per keychain, the index of the unused address [`Self::next_address`] handed out last
+    /// once the gap was full, mirrored in [`Self::ADDRESS_CURSORS_TABLE`] (RW-04).
+    address_cursors: BTreeMap<KeychainKind, u32>,
     /// External indices handed out to trades, mirrored in [`Self::RESERVED_ADDRESSES_TABLE`]:
     /// `false` while a trade holds the index, `true` once released.
     address_reservations: BTreeMap<u32, bool>,
@@ -191,6 +208,14 @@ pub struct BMPWallet {
     key_verifier: [u8; 32],
 }
 
+/// The hardened path `m/1299534695'/c'/0'` (`MuSg`, c = 0 on mainnet and 1 elsewhere) of the
+/// trade store key; the middle entry is replaced by the network's coin index.
+const TRADE_STORE_KEY_PATH: [u32; 3] = [0x4d75_5367, 0, 0];
+const TRADE_STORE_KEY_TAG: &str = "bisq-musig/trade-store/v1";
+/// The tag of the `SQLCipher` key of the imported keys' wallet databases (RW-19), on the same
+/// path: seed-derived, so a password change needs no rekey of them.
+const IMPORTED_WALLETS_KEY_TAG: &str = "bisq-musig/imported-wallets/v1";
+
 struct Bip86Keys {
     external: (ExtendedDescriptor, KeyMap),
     internal: (ExtendedDescriptor, KeyMap),
@@ -200,6 +225,31 @@ impl BMPWallet {
     pub(crate) const RESERVED_ADDRESSES_TABLE: &'static str = "bmp_reserved_addresses";
     /// Same rows as [`Self::RESERVED_ADDRESSES_TABLE`], never released.
     pub(crate) const RESERVED_KEYS_TABLE: &'static str = "bmp_reserved_keys";
+    pub(crate) const ADDRESS_CURSORS_TABLE: &'static str = "bmp_address_cursors";
+
+    const fn keychain_code(key_chain: KeychainKind) -> u8 {
+        match key_chain {
+            KeychainKind::External => 0,
+            KeychainKind::Internal => 1,
+        }
+    }
+
+    /// Creates the table of [`Self::address_cursors`] if needed and reads it. A row of an
+    /// unknown keychain is skipped.
+    fn load_address_cursors(db: &mut Connection) -> Result<BTreeMap<KeychainKind, u32>> {
+        Connection::init_address_cursors(db, Self::ADDRESS_CURSORS_TABLE)?;
+        Ok(
+            Connection::load_address_cursors(db, Self::ADDRESS_CURSORS_TABLE)?
+                .into_iter()
+                .filter_map(|(code, index)| {
+                    [KeychainKind::External, KeychainKind::Internal]
+                        .into_iter()
+                        .find(|k| Self::keychain_code(*k) == code)
+                        .map(|k| (k, index))
+                })
+                .collect(),
+        )
+    }
 
     /// Creates the reservation tables if needed and reads them: the address reservations, and
     /// the indices held by multisig keys.
@@ -250,6 +300,55 @@ impl BMPWallet {
             .create_wallet(db)?)
     }
 
+    /// The raw `SQLCipher` key of the daemon's trade store (ADR-0004 D2): the private key at
+    /// [`TRADE_STORE_KEY_PATH`] under the BIP32 master of the seed words, hashed with a tagged
+    /// SHA-256. It is not part of `ProtocolWalletApi` and is never written; the caller zeroizes it
+    /// on drop. A wallet restored from the seed words gives the same key.
+    pub fn trade_store_key(&self) -> Result<Zeroizing<[u8; 32]>> {
+        Self::seed_derived_key(
+            self.network(),
+            &Self::load_mnemonic(&self.db)?,
+            TRADE_STORE_KEY_TAG,
+        )
+    }
+
+    /// [`Self::imported_wallets_key`] of this wallet, for tests to open those databases.
+    #[cfg(test)]
+    pub(crate) fn imported_wallets_db_key(&self) -> Result<Zeroizing<[u8; 32]>> {
+        Self::imported_wallets_key(self.network(), &self.db)
+    }
+
+    /// The `SQLCipher` key of the imported keys' wallet databases; see
+    /// [`IMPORTED_WALLETS_KEY_TAG`].
+    fn imported_wallets_key(network: Network, db: &Connection) -> Result<Zeroizing<[u8; 32]>> {
+        Self::seed_derived_key(network, &Self::load_mnemonic(db)?, IMPORTED_WALLETS_KEY_TAG)
+    }
+
+    fn seed_derived_key(
+        network: Network,
+        mnemonic: &Mnemonic,
+        tag: &str,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let seed = Zeroizing::new(mnemonic.to_seed(""));
+        let master = Xpriv::new_master(network, &seed[..])?;
+        let coin = u32::from(network != Network::Bitcoin);
+        let path = [TRADE_STORE_KEY_PATH[0], coin, TRADE_STORE_KEY_PATH[2]]
+            .into_iter()
+            .map(ChildNumber::from_hardened_idx)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let child = master.derive_priv(&Secp256k1::signing_only(), &path)?;
+        let secret = Zeroizing::new(child.private_key.secret_bytes());
+
+        let tag = sha256::Hash::hash(tag.as_bytes());
+        let mut engine = sha256::Hash::engine();
+        engine.input(tag.as_ref());
+        engine.input(tag.as_ref());
+        engine.input(&secret[..]);
+        Ok(Zeroizing::new(
+            sha256::Hash::from_engine(engine).to_byte_array(),
+        ))
+    }
+
     /// Reads the persisted seed phrase and parses it as BIP39.
     fn load_mnemonic(db: &Connection) -> Result<Mnemonic> {
         let text = Zeroizing::new(Connection::get_seed_phrase(db, Self::SEEDS_TABLE_NAME)?);
@@ -268,6 +367,12 @@ impl BMPWallet {
     /// The address to show for receiving: a new one until `STOP_GAP` addresses are unused since
     /// the last used one, then the unused ones in turn, so that the gap stays within what a
     /// restore scans. Addresses reserved for trades are never shown.
+    ///
+    /// Once the gap is full an unused address is shown again, to someone else perhaps: that is
+    /// the price of a gap a restore still crosses, and as no address in turn is used, none is
+    /// tied to a payment. The position in the turn survives a restart (RW-04), so a restarted
+    /// wallet does not show the first unused address to every new payer, and it is kept, not
+    /// reset, when a new address is revealed in between.
     pub fn next_address(&mut self, key_chain: KeychainKind) -> Result<AddressInfo> {
         let unused = self
             .list_unused_addresses_since_last_used(key_chain)
@@ -282,21 +387,23 @@ impl BMPWallet {
             .collect::<Vec<_>>();
 
         let addr = if gap_full && !candidates.is_empty() {
-            // Continue after the address given out last, or start at the beginning
-            let next_index = self.last_unused_address.as_ref().map_or(0, |last_addr| {
-                candidates
-                    .iter()
-                    .position(|info| info.address.to_string() == *last_addr)
-                    .map_or(0, |idx| (idx + 1) % candidates.len())
-            });
-            let selected = candidates[next_index].clone();
-            self.last_unused_address = Some(selected.address.to_string());
+            // The first candidate after the address given out last, or the first one.
+            let last = self.address_cursors.get(&key_chain).copied();
+            let selected = last
+                .and_then(|last| candidates.iter().find(|info| info.index > last))
+                .unwrap_or(&candidates[0])
+                .clone();
+            Connection::store_address_cursor(
+                &mut self.db,
+                Self::ADDRESS_CURSORS_TABLE,
+                Self::keychain_code(key_chain),
+                selected.index,
+            )?;
+            self.address_cursors.insert(key_chain, selected.index);
             selected
         } else {
             let addr = self.reveal_next_address(key_chain);
             self.persist()?;
-            // Reset the index since we've generated new addresses
-            self.last_unused_address = None;
             addr
         };
 
@@ -414,8 +521,9 @@ impl BMPWallet {
             return Err(WalletErrorKind::DuplicateKey);
         }
 
+        let db_key = Self::imported_wallets_key(self.network(), &self.db)?;
         let mut imported_wallet =
-            Self::load_imported_wallet(&key_to_import, self.db.storage(), self.network())?;
+            Self::load_imported_wallet(&key_to_import, self.db.storage(), self.network(), &db_key)?;
         self.seed_from_known_history(&key_to_import, &mut imported_wallet.wallet)?;
         self.imported_keys
             .insert(key_to_import.script_pubkey(), key_to_import);
@@ -605,6 +713,7 @@ impl BMPWallet {
 
         let wallet = Self::create_wallet_from_seed(&mut db, network, mnemonic, lookahead)?;
         let (address_reservations, key_reservations) = Self::load_reservations(&mut db)?;
+        let address_cursors = Self::load_address_cursors(&mut db)?;
 
         Ok(Self {
             wallet,
@@ -612,7 +721,7 @@ impl BMPWallet {
             imported_wallets: Vec::new(),
             signers_loaded: true,
             db: BMPDatabase::new(storage, db),
-            last_unused_address: None,
+            address_cursors,
             address_reservations,
             key_reservations,
             salt,
@@ -1281,14 +1390,16 @@ impl BMPWallet {
         Ok(live.into_iter().collect())
     }
 
+    /// The wallet of `key`, in its own database encrypted with `db_key` (RW-19).
     fn load_imported_wallet(
         key: &ImportedKey,
         storage: &DBStorage,
         network: Network,
+        db_key: &[u8; 32],
     ) -> Result<ImportedWallet> {
         let db_name = format!("bmp_{}.db3", key.internal_key());
         let imported_storage = storage.sibling(&db_name);
-        let mut db = imported_storage.open(&db_name)?;
+        let mut db = imported_storage.open_keyed(&db_name, db_key)?;
         let descriptor = key.descriptor().to_string();
 
         let imported_wallet = if let Some(wallet) = Wallet::load()
@@ -1321,10 +1432,11 @@ impl BMPWallet {
         imported_keys: impl IntoIterator<Item = &'a ImportedKey>,
         storage: &DBStorage,
         network: Network,
+        db_key: &[u8; 32],
     ) -> Result<Vec<ImportedWallet>> {
         imported_keys
             .into_iter()
-            .map(|key| Self::load_imported_wallet(key, storage, network))
+            .map(|key| Self::load_imported_wallet(key, storage, network, db_key))
             .collect()
     }
 
@@ -1388,14 +1500,22 @@ impl BMPWallet {
         for (key_hex, descriptor) in
             Connection::load_imported_key_rows(&mut db, Self::IMPORTED_KEYS_TABLE_NAME)?
         {
+            let key_hex = Zeroizing::new(key_hex);
             let secret = Scalar::from_hex(&key_hex).map_err(WalletErrorKind::generic)?;
             let key = ImportedKey::from_descriptor_str(secret, &descriptor)?;
             Self::insert_imported_key(&mut imported_keys, key)?;
         }
 
-        let imported_wallets =
-            Self::load_imported_wallets(imported_keys.values(), &storage, network)?;
+        // Derived only with keys to load, so a wallet without any loads even if its stored seed
+        // words do not parse.
+        let imported_wallets = if imported_keys.is_empty() {
+            Vec::new()
+        } else {
+            let db_key = Self::imported_wallets_key(network, &db)?;
+            Self::load_imported_wallets(imported_keys.values(), &storage, network, &db_key)?
+        };
         let (address_reservations, key_reservations) = Self::load_reservations(&mut db)?;
+        let address_cursors = Self::load_address_cursors(&mut db)?;
 
         Ok(Self {
             wallet,
@@ -1403,7 +1523,7 @@ impl BMPWallet {
             imported_wallets,
             signers_loaded: false,
             db: BMPDatabase::new(storage, db),
-            last_unused_address: None,
+            address_cursors,
             address_reservations,
             key_reservations,
             salt,
@@ -1615,8 +1735,16 @@ impl WalletApi for BMPWallet {
         };
 
         let storage = self.db.storage().clone();
-        for imported in &mut self.imported_wallets {
-            persisted |= imported.persist(&storage)?;
+        // Derived only when needed, as it hashes the seed.
+        if self
+            .imported_wallets
+            .iter()
+            .any(|w| w.wallet.staged().is_some())
+        {
+            let db_key = Self::imported_wallets_key(self.wallet.network(), &self.db)?;
+            for imported in &mut self.imported_wallets {
+                persisted |= imported.persist(&storage, &db_key)?;
+            }
         }
 
         Ok(persisted)
@@ -1638,9 +1766,10 @@ impl WalletApi for BMPWallet {
                 let input = &mut psbt.inputs[input_index];
                 input.tap_internal_key = Some(signing_key.internal_key());
                 input.tap_merkle_root = signing_key.merkle_root();
-                let signer =
-                    PrivateKey::from_slice(&signing_key.secret().serialize(), self.network())
-                        .map_err(|_e| SignerError::External("Invalid signing key".to_owned()))?;
+                // The signer's own copy is not wiped: `PrivateKey` does not zeroize on drop.
+                let secret = Zeroizing::new(signing_key.secret().serialize());
+                let signer = PrivateKey::from_slice(&*secret, self.network())
+                    .map_err(|_e| SignerError::External("Invalid signing key".to_owned()))?;
 
                 let sw = SignerWrapper::new(
                     signer,

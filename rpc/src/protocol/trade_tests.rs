@@ -387,7 +387,7 @@ impl Trade {
 
     /// The buyer releases its Swap Tx partial signature (`GetPartialSignatures` with
     /// `buyerReadyToRelease`, then `SignSwapTx` on the seller's side).
-    pub(super) fn release_swap_partial_signature(&mut self) -> Result<()> {
+    pub(crate) fn release_swap_partial_signature(&mut self) -> Result<()> {
         self.buyer.model.set_buyer_ready_to_release()?;
         let sigs = self.buyer.model.my_partial_signatures_on_peer_txs()?;
         let swap_sig = *sigs
@@ -2399,6 +2399,7 @@ fn driven(trader: Trader, deposit: &Transaction, lock_failures: u32) -> Result<D
         engine,
         trade_models,
         trade_wallet: Some(Arc::clone(&wallet) as _),
+        durable: Arc::default(),
     };
     Ok(Driven {
         driver,

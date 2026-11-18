@@ -12,9 +12,11 @@ use protocol::chain_watch::{
 };
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
-use tracing::{info, warn};
+use tonic::Status;
+use tracing::{debug, info, warn};
 
 use crate::chain_engine::{ChainEngine, SpendStatus, TradeChainStatus, TradeOracle};
+use crate::durable_trades::DurableTrades;
 use crate::protocol::{PeerWarningTxResponse, TradeModelMemoryStore, TradeModelStore as _};
 use crate::trade_wallet::TradeWallet;
 
@@ -37,6 +39,7 @@ pub struct ChainDriver {
     pub(crate) engine: Arc<ChainEngine>,
     pub(crate) trade_models: Arc<TradeModelMemoryStore>,
     pub(crate) trade_wallet: Option<Arc<dyn TradeWallet>>,
+    pub(crate) durable: Arc<DurableTrades>,
 }
 
 /// Reads the keys of the trades for the engine. It locks a trade model only briefly, under the
@@ -92,6 +95,13 @@ impl ChainDriver {
     /// One sync. From [`STALE_AFTER_FAILED_SYNCS`] failed ones in a row on, the statuses carry
     /// the engine's stale alert until a sync succeeds.
     pub(crate) async fn tick(&self, failed_syncs: &mut u32) {
+        // The stored trades are watched from the first tick after the wallet opens, also with
+        // no `Musig` call (RP-03).
+        if let Some(trade_wallet) = &self.trade_wallet {
+            if let Err(e) = self.durable.open(&self.trade_models, &**trade_wallet).await {
+                debug!(error = %e, "The trade store is not open yet.");
+            }
+        }
         match self.sync_once().await {
             Ok(()) => *failed_syncs = 0,
             Err(e) => {
@@ -170,7 +180,9 @@ impl ChainDriver {
             return;
         }
         // The key import writes the wallet's database, which blocks (Q-18), as publishing does.
-        match task::block_in_place(|| model.close_on_swap_tx(swap_tx, &mut *wallet)) {
+        let closed = task::block_in_place(|| model.close_on_swap_tx(swap_tx, &mut *wallet))
+            .map_err(Status::from);
+        match self.durable.finish(&mut model, closed) {
             Ok(()) => info!(trade_id, "Swap Tx seen: trade closed, payout key imported."),
             Err(e) => warn!(trade_id, error = %e, "Swap Tx seen, but the close failed; retrying."),
         }

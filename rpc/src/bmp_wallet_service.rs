@@ -298,8 +298,16 @@ pub struct BMPWalletServiceImpl<S> {
     tx_confidence_map: Mutex<ObservableHashMap<Txid, TxConfidence>>,
     chain_data_source: Option<S>,
     broadcaster: Option<Arc<dyn ChainApi>>,
-    /// Serializes `rebroadcast_transaction` and `abandon_transaction`, so an abandonment cannot
-    /// release inputs while a rebroadcast is still sending. Acquire before `wallet`.
+    /// Serializes the operations that build or send txs (`send_to_address`, a trade tx's
+    /// `publish`, `rebroadcast_transaction`, `abandon_transaction`), whose broadcasts run with
+    /// the wallet lock released (RW-13): an abandonment cannot release inputs while a
+    /// broadcast is still sending, and a payment is out before the next one is built. A sync
+    /// that runs while the lock is released does not undo a payment: `record_unconfirmed_tx`
+    /// put it into the wallet's tx graph first, and a sync merges into the graph rather than
+    /// replacing it, so its coins count as spent unless a sync reports the tx evicted. Acquire
+    /// before `wallet`.
+    // TODO(RW-13): The sync itself still runs under the wallet lock; a test that a sync during a
+    //  broadcast leaves the payment's coins spent is still to be written.
     tx_operation: AsyncMutex<()>,
     /// Set once `wallet` holds an open wallet (it is never closed again), so that the status
     /// can be read without waiting on the wallet lock, which a sync may hold for a long time.
@@ -689,23 +697,30 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             anyhow::anyhow!("no chain backend configured for broadcasting transactions")
         })?;
 
-        let mut guard = self.wallet.lock().await;
-        let wallet = require_open(&mut guard)?;
+        // Held until the payment is out, so a concurrent send cannot build a conflicting
+        // transaction from the same UTXO set before this one is out.
+        let _operation = self.tx_operation.lock().await;
+        let tx: Transaction = {
+            let mut guard = self.wallet.lock().await;
+            let wallet = require_open(&mut guard)?;
 
-        if !wallet.check_password(&Password::check(password)?)? {
-            return Err(InvalidPassword.into());
-        }
+            if !wallet.check_password(&Password::check(password)?)? {
+                return Err(InvalidPassword.into());
+            }
 
-        // Only now is the wallet's network known, so this is where the address gets tied to it.
-        let address = address.require_network(wallet.network())?;
+            // Only now is the wallet's network known, so this is where the address gets tied to
+            // it.
+            let address = address.require_network(wallet.network())?;
 
-        let tx: Transaction =
-            wallet.send_to_address(&address, amount, fee_rate.unwrap_or(DEFAULT_FEE_RATE))?;
-        self.refresh(wallet);
+            let tx =
+                wallet.send_to_address(&address, amount, fee_rate.unwrap_or(DEFAULT_FEE_RATE))?;
+            self.refresh(wallet);
+            tx
+        };
 
-        // Broadcast while still holding the lock, so a concurrent send can't build a conflicting
-        // transaction from the same UTXO set before this one is out. `transaction_broadcast` is
-        // a blocking network call, so it must not run directly on an async worker thread.
+        // With the wallet lock released (RW-13), so syncs and trade calls go on while the node
+        // answers. `transaction_broadcast` is a blocking network call, so it must not run
+        // directly on an async worker thread.
         let txid =
             task::block_in_place(|| broadcaster.transaction_broadcast(&tx)).map_err(|source| {
                 BroadcastFailed {
@@ -806,6 +821,11 @@ impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServic
             .map_err(|_| WalletNotOpen.into())
     }
 
+    async fn trade_store_key(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+        let wallet = self.wallet.lock().await;
+        Ok(wallet.as_ref().ok_or(WalletNotOpen)?.trade_store_key()?)
+    }
+
     fn network(&self) -> Network {
         self.network
     }
@@ -821,13 +841,14 @@ impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServic
         let broadcaster = self.broadcaster.as_ref().ok_or_else(|| {
             anyhow::anyhow!("no chain backend configured for broadcasting transactions")
         })?;
-        let mut guard = self.wallet.lock().await;
-        let wallet = require_open(&mut guard)?;
+        let _operation = self.tx_operation.lock().await;
+        // Checked first, so that nothing goes out of a closed wallet; it is never closed again.
+        require_open(&mut *self.wallet.lock().await)?;
 
         // Broadcast before recording, unlike `send_to_address`: the peer supplies half the
         // signatures, so the node may reject the tx outright, and a rejected tx must not leave
         // our coins counted as spent. Nothing else can select them meanwhile, as the trade has
-        // them locked.
+        // them locked. The wallet lock is released meanwhile (RW-13).
         let txid = tx.compute_txid();
         let broadcast = task::block_in_place(|| broadcaster.transaction_broadcast(tx));
         let unknown_outcome = match broadcast {
@@ -846,6 +867,8 @@ impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServic
             Err(source) => Some(BroadcastFailed { txid, source }),
         };
 
+        let mut guard = self.wallet.lock().await;
+        let wallet = require_open(&mut guard)?;
         let recorded = wallet.record_unconfirmed_tx(tx);
         self.refresh(wallet);
         // The node has the tx, or may have, so a failure to record it must still name it.
@@ -3303,6 +3326,115 @@ mod tests {
                 .expect("test did not release the broadcaster");
             Ok(tx.compute_txid())
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broadcast_leaves_the_wallet_to_others_but_not_the_next_payment() {
+        // RW-13: while the node answers, the wallet serves syncs and other calls; a second
+        // payment waits until the first is out.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let broadcaster = Arc::new(BlockingBroadcaster {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        });
+        let (_dir, service) = funded_service().await;
+        let service = Arc::new(service.with_broadcaster(broadcaster));
+        let entered = Arc::new(Mutex::new(entered_rx));
+        let wait_entered = || {
+            let entered = Arc::clone(&entered);
+            task::spawn_blocking(move || {
+                entered
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            })
+        };
+        let send = |service: Arc<BMPWalletServiceImpl<FundingChainDataSource>>| async move {
+            service
+                .send_to_address(
+                    PASSWORD,
+                    REGTEST_ADDRESS.parse().unwrap(),
+                    Amount::from_sat(10_000),
+                    None,
+                )
+                .await
+        };
+
+        let first = tokio::spawn(send(Arc::clone(&service)));
+        wait_entered().await.unwrap();
+        let utxos = time::timeout(Duration::from_secs(5), service.utxos()).await;
+        assert!(
+            utxos.is_ok(),
+            "the wallet lock is free during the broadcast"
+        );
+        time::timeout(
+            Duration::from_secs(5),
+            service.sync_once(&FundingChainDataSource),
+        )
+        .await
+        .expect("a sync runs during the broadcast")
+        .unwrap();
+        let mut second = Box::pin(send(Arc::clone(&service)));
+        assert!(
+            (&mut second).now_or_never().is_none(),
+            "the next payment waits for the first broadcast"
+        );
+
+        release_tx.send(()).unwrap();
+        let first = time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("the first payment finishes")
+            .unwrap()
+            .unwrap();
+        let second = tokio::spawn(second);
+        wait_entered().await.unwrap();
+        release_tx.send(()).unwrap();
+        let second = time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the second payment finishes")
+            .unwrap()
+            .unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_tx_broadcast_leaves_the_wallet_lock_free() {
+        // RW-13 on the trade path.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (_dir, service, _coin, tx) = trade_tx_with([]).await;
+        let service = Arc::new(service.with_broadcaster(Arc::new(BlockingBroadcaster {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        })));
+        let publish = tokio::spawn({
+            let service = Arc::clone(&service);
+            let tx = tx.clone();
+            async move { TradeWallet::publish(&*service, &tx).await }
+        });
+        task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)).unwrap())
+            .await
+            .unwrap();
+        let locked = time::timeout(Duration::from_secs(5), TradeWallet::lock(&*service)).await;
+        assert!(
+            locked.is_ok(),
+            "the wallet lock is free during the broadcast"
+        );
+        drop(locked);
+        release_tx.send(()).unwrap();
+        let txid = time::timeout(Duration::from_secs(10), publish)
+            .await
+            .expect("the publish finishes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(txid, tx.compute_txid());
+        let recorded = service.transactions().await.unwrap();
+        assert!(
+            recorded.iter().any(|t| t.tx_id == txid),
+            "recorded after the broadcast"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

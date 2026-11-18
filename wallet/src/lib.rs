@@ -548,6 +548,17 @@ mod tests {
         assert_eq!(loaded.merkle_root(), Some(merkle_root));
         assert_eq!(loaded_wallet.imported_keys(), bmp_wallet.imported_keys());
 
+        // RW-20: the secret never shows in a key's Debug output, which logs and panics use.
+        let shown = format!("{loaded:?} {loaded:#?}");
+        let secret = pk.serialize();
+        assert!(!shown.contains(&secret.to_lower_hex_string()), "{shown}");
+        assert!(!shown.contains(&format!("{secret:?}")), "{shown}");
+        assert!(!shown.contains(&format!("{pk:?}")), "{shown}");
+        assert!(
+            shown.contains("<redacted>") && shown.contains("descriptor"),
+            "{shown}"
+        );
+
         Ok(())
     }
 
@@ -644,6 +655,95 @@ mod tests {
 
         assert!(!wallet.persist()?);
         assert!(!imported_db.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_imported_keys_database_is_encrypted_and_an_old_plaintext_one_is_on_load()
+    -> anyhow::Result<()> {
+        // RW-19: the wallet database of an imported key holds its descriptor and history.
+        let dir = tempfile::tempdir()?;
+        let storage: DBStorage = dir.path().into();
+        let mut wallet = BMPWallet::new(storage.clone(), &test_password(), Network::Regtest)?;
+        let key = new_private_key();
+        wallet.import_private_key(key, None)?;
+        wallet.persist()?;
+        drop(wallet);
+        let imported = ImportedKey::new(key, None)?;
+        let db_name = format!("bmp_{}.db3", imported.internal_key());
+        let db_path = dir.path().join(&db_name);
+        let descriptor = imported.descriptor().to_string();
+        let opens_in_plaintext = |path: &std::path::Path| {
+            Connection::open(path)
+                .and_then(|c| {
+                    c.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                })
+                .is_ok()
+        };
+        let holds = |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        let bytes = std::fs::read(&db_path)?;
+        assert!(!opens_in_plaintext(&db_path));
+        assert!(!holds(&bytes, b"SQLite format 3") && !holds(&bytes, descriptor.as_bytes()));
+
+        // The plaintext database of an earlier version, with an address revealed.
+        std::fs::remove_file(&db_path)?;
+        {
+            let mut db = Connection::open(&db_path)?;
+            let mut sub = bdk_wallet::Wallet::create_single(descriptor.clone())
+                .network(Network::Regtest)
+                .create_wallet(&mut db)?;
+            sub.reveal_next_address(KeychainKind::External);
+            sub.persist(&mut db)?;
+        }
+        assert!(opens_in_plaintext(&db_path));
+        // Left by a crash during an earlier encryption, and removed before this one.
+        for stale in [".encrypting", ".encrypting-journal"] {
+            std::fs::write(dir.path().join(format!("{db_name}{stale}")), b"stale")?;
+        }
+        #[cfg(unix)]
+        let mode = |path: &std::path::Path| -> std::io::Result<u32> {
+            use std::os::unix::fs::PermissionsExt as _;
+            Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let loaded = BMPWallet::load_wallet(storage.clone(), Network::Regtest, &test_password())?;
+        assert_eq!(loaded.imported_keys(), vec![imported]);
+        assert!(!opens_in_plaintext(&db_path), "encrypted on load");
+        #[cfg(unix)]
+        assert_eq!(
+            mode(&db_path)?,
+            0o600,
+            "no more readable than the file it replaced"
+        );
+        let mut db = storage.open_keyed(&db_name, &*loaded.imported_wallets_db_key()?)?;
+        let sub = bdk_wallet::Wallet::load()
+            .descriptor(KeychainKind::External, Some(descriptor))
+            .extract_keys()
+            .load_wallet(&mut db)?
+            .ok_or_else(|| anyhow::anyhow!("the wallet is still in the database"))?;
+        assert_eq!(
+            sub.derivation_index(KeychainKind::External),
+            Some(0),
+            "history kept"
+        );
+        drop((db, loaded));
+        let names: Vec<_> = std::fs::read_dir(dir.path())?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        assert!(!names.iter().any(|n| n.contains("encrypting")), "{names:?}");
+
+        // A file that neither the key nor plaintext opens is refused and left as it is: no
+        // wallet goes on without its imported key's history.
+        std::fs::write(&db_path, [0x5a_u8; 4096])?;
+        let load = BMPWallet::load_wallet(storage, Network::Regtest, &test_password());
+        assert!(load.is_err());
+        assert_eq!(std::fs::read(&db_path)?, [0x5a_u8; 4096]);
         Ok(())
     }
 
@@ -769,8 +869,12 @@ mod tests {
         let mut tx_builder = bmp_wallet.build_tx();
         tx_builder.add_recipient(to_address, to_spend);
 
-        let imported_wallets =
-            BMPWallet::load_imported_wallets(&keys, &mem_storage.store, Network::Regtest)?;
+        let imported_wallets = BMPWallet::load_imported_wallets(
+            &keys,
+            &mem_storage.store,
+            Network::Regtest,
+            &[0; 32],
+        )?;
         let first_key_unspents = imported_wallets[0]
             .wallet
             .list_unspent()
@@ -1644,6 +1748,39 @@ mod tests {
     }
 
     #[test]
+    fn the_turn_of_unused_addresses_goes_on_after_a_restart() -> anyhow::Result<()> {
+        // RW-04: once the gap is full, a restarted wallet goes on after the address it showed
+        // last, instead of showing the first unused one to every new payer.
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        for _ in 0..STOP_GAP {
+            wallet.next_address(KeychainKind::External)?;
+        }
+        let first = wallet.next_address(KeychainKind::External)?;
+        let second = wallet.next_address(KeychainKind::External)?;
+        assert_eq!((first.index, second.index), (0, 1));
+
+        let mut wallet = reload(&mem_storage, wallet)?;
+        let third = wallet.next_address(KeychainKind::External)?;
+        assert_eq!(third.index, 2, "after the restart, the turn goes on");
+        let mut wallet = reload(&mem_storage, wallet)?;
+        let last = u32::try_from(STOP_GAP)? - 1;
+        for index in 3..=last {
+            assert_eq!(wallet.next_address(KeychainKind::External)?.index, index);
+        }
+        assert_eq!(
+            wallet.next_address(KeychainKind::External)?.index,
+            0,
+            "and wraps around"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_list_unused_addresses_since_last_used() -> anyhow::Result<()> {
         let mem_storage = MemDbHandle::new()?;
         let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
@@ -1855,6 +1992,45 @@ mod tests {
             reopened.peek_address(KeychainKind::External, 0),
             original.peek_address(KeychainKind::External, 0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_trade_store_key_is_a_known_answer_of_the_seed_words() -> anyhow::Result<()> {
+        // INV-0004-05 (known answer, ADR-0004 D2): computed independently with HMAC-SHA512
+        // hardened BIP32 derivation and a BIP340-style tagged hash. It survives a password
+        // change and a restore from the seed words.
+        let words: Mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon \
+            abandon abandon abandon about"
+            .parse()?;
+        let expected = [
+            (
+                Network::Bitcoin,
+                "9851668030fbe0620c84d5f4c2688a2158da7d9df6d2750171ce008456cb2480",
+            ),
+            (
+                Network::Regtest,
+                "8e13eba469a3327a5c3c33fd1724ab060b777e5caf48de19bd443c3883ad2965",
+            ),
+            (
+                Network::Testnet,
+                "8e13eba469a3327a5c3c33fd1724ab060b777e5caf48de19bd443c3883ad2965",
+            ),
+        ];
+        for (network, key) in expected {
+            let storage = MemDbHandle::new()?;
+            let mut wallet =
+                BMPWallet::restore(storage.store.clone(), &words, &test_password(), network)?;
+            assert_eq!(
+                wallet.trade_store_key()?.to_lower_hex_string(),
+                key,
+                "{network}"
+            );
+
+            let other_password: Password = "Other-Passw0rd".parse()?;
+            wallet.change_password(&test_password(), &other_password)?;
+            assert_eq!(wallet.trade_store_key()?.to_lower_hex_string(), key);
+        }
         Ok(())
     }
 

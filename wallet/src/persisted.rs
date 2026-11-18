@@ -8,8 +8,9 @@ use base64::engine::general_purpose;
 use bdk_wallet::bitcoin::hex::DisplayHex as _;
 use bdk_wallet::{ChangeSet, WalletPersister};
 use rand::RngCore as _;
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, ErrorCode, named_params};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 use crate::bmp_wallet::ImportedKey;
 
@@ -95,6 +96,26 @@ impl DBStorage {
                     | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
                     | rusqlite::OpenFlags::SQLITE_OPEN_URI,
             ),
+        }
+    }
+
+    /// Opens `db_name` with the raw `SQLCipher` key `key` (RW-19). A file that an earlier version
+    /// wrote in plaintext is encrypted first, into a new file that then replaces it; a file that
+    /// neither `key` nor plaintext opens is an error, and is left as it is. The connection is
+    /// never a plaintext one. In-memory test databases are not encrypted.
+    pub fn open_keyed(&self, db_name: &str, key: &[u8; 32]) -> Result<Connection> {
+        let Self::File(dir) = self else {
+            return Ok(self.open(db_name)?);
+        };
+        let path = dir.join(db_name);
+        let raw_key = Zeroizing::new(format!("x'{}'", key.to_lower_hex_string()));
+        match open_with_raw_key(&path, &raw_key) {
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::NotADatabase => {
+                encrypt_plaintext_db(&path, &raw_key)?;
+                tracing::info!(db_name, "A plaintext wallet database was encrypted.");
+                Ok(open_with_raw_key(&path, &raw_key)?)
+            }
+            opened => Ok(opened?),
         }
     }
 
@@ -265,6 +286,76 @@ impl DBStorage {
     }
 }
 
+/// A connection to `path` with `raw_key`, checked to decrypt the file.
+fn open_with_raw_key(path: &Path, raw_key: &str) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "key", raw_key)?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    Ok(conn)
+}
+
+/// Replaces the plaintext database at `path` by an encrypted copy, written beside it first and
+/// then renamed over it, so a crash leaves either file whole. The copy gets the mode of the file
+/// it replaces. Fails, with nothing changed, if `path` is not a plaintext database. The blocks of
+/// the plaintext file are freed, not overwritten, so they may stay readable on the disk.
+fn encrypt_plaintext_db(path: &Path, raw_key: &str) -> Result<()> {
+    let plain = Connection::open(path)?;
+    plain.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    let encrypted = path.with_extension("db3.encrypting");
+    for stale in [
+        encrypted.clone(),
+        encrypted.with_extension("encrypting-journal"),
+    ] {
+        match fs::remove_file(stale) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    create_with_mode_of(path, &encrypted)?;
+    let user_version: i64 = plain.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    plain.execute(
+        "ATTACH DATABASE ?1 AS encrypted KEY ?2",
+        rusqlite::params![encrypted.to_string_lossy(), raw_key],
+    )?;
+    plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
+    plain.pragma_update(
+        Some(rusqlite::DatabaseName::Attached("encrypted")),
+        "user_version",
+        user_version,
+    )?;
+    plain.execute("DETACH DATABASE encrypted", [])?;
+    drop(plain);
+    fs::File::open(&encrypted)?.sync_all()?;
+    fs::rename(&encrypted, path)?;
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Creates the empty file `copy` with the mode of `original`, as SQLite would create it with the
+/// process umask, which may let others read it.
+#[cfg(unix)]
+fn create_with_mode_of(original: &Path, copy: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let mode = fs::metadata(original)?.permissions().mode() & 0o777;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(copy)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_with_mode_of(_original: &Path, _copy: &Path) -> Result<()> {
+    Ok(())
+}
+
 impl From<&Path> for DBStorage {
     fn from(p: &Path) -> Self {
         Self::File(p.to_path_buf())
@@ -342,6 +433,15 @@ pub trait BMPWalletPersister: WalletPersister {
         index: u32,
         released: bool,
     ) -> Result<()>;
+
+    /// Creates the table of the last address index handed out per keychain, if needed.
+    fn init_address_cursors(db: &mut Self::DB, table: &str) -> Result<()>;
+
+    /// Every row as `(keychain, index)`, the keychain 0 for external and 1 for internal.
+    fn load_address_cursors(db: &mut Self::DB, table: &str) -> Result<Vec<(u8, u32)>>;
+
+    fn store_address_cursor(db: &mut Self::DB, table: &str, keychain: u8, index: u32)
+    -> Result<()>;
 }
 
 impl BMPWalletPersister for Connection {
@@ -434,8 +534,10 @@ impl BMPWalletPersister for Connection {
             ))?;
 
             for key in keys {
+                let secret = Zeroizing::new(key.secret().serialize());
+                let secret_hex = Zeroizing::new(secret.to_lower_hex_string());
                 statement.execute(named_params! {
-                    ":key": key.secret().serialize().to_lower_hex_string(),
+                    ":key": secret_hex.as_str(),
                     ":descriptor": key.descriptor().to_string(),
                 })?;
             }
@@ -486,6 +588,37 @@ impl BMPWalletPersister for Connection {
         db.execute(
             &format!("INSERT OR REPLACE INTO {table} (idx, released) VALUES (:idx, :released)"),
             named_params! { ":idx": index, ":released": released },
+        )?;
+        Ok(())
+    }
+
+    fn init_address_cursors(db: &mut Self::DB, table: &str) -> Result<()> {
+        db.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {table} ( \
+                keychain INTEGER PRIMARY KEY NOT NULL, \
+                idx INTEGER NOT NULL \
+            ) STRICT"
+        ))?;
+        Ok(())
+    }
+
+    fn load_address_cursors(db: &mut Self::DB, table: &str) -> Result<Vec<(u8, u32)>> {
+        let mut statement = db.prepare(&format!("SELECT keychain, idx FROM {table}"))?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, u8>("keychain")?, row.get::<_, u32>("idx")?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn store_address_cursor(
+        db: &mut Self::DB,
+        table: &str,
+        keychain: u8,
+        index: u32,
+    ) -> Result<()> {
+        db.execute(
+            &format!("INSERT OR REPLACE INTO {table} (keychain, idx) VALUES (:keychain, :idx)"),
+            named_params! { ":keychain": keychain, ":idx": index },
         )?;
         Ok(())
     }

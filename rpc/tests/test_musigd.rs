@@ -11,8 +11,13 @@ use std::time::{Duration, Instant};
 use rpc::auth::{BearerAuth, COOKIE_FILE, Cookie};
 use rpc::error::{self, Reason};
 use rpc::lifecycle::exit_code;
+use rpc::pb::bmp_wallet::OpenOrCreateWalletRequest;
+use rpc::pb::bmp_wallet::wallet_client::WalletClient;
 use rpc::pb::musigd::GetInfoRequest;
 use rpc::pb::musigd::daemon_client::DaemonClient;
+use rpc::pb::musigrpc::GetTradeStatusRequest;
+use rpc::pb::musigrpc::musig_client::MusigClient;
+use rpc::trade_store::STORE_FILE;
 use tonic::Code;
 use tonic::transport::Channel;
 
@@ -158,6 +163,65 @@ async fn musigd_serves_only_with_its_cookie_token_and_ends_with_its_owner() {
         !data_dir.join(COOKIE_FILE).exists(),
         "a clean exit removes the cookie"
     );
+}
+
+/// INV-0004-15 with INV-0009-05: the trade store is in the locked data directory, so a second
+/// musigd on that directory exits with 75 before it opens the store, which stays as the first
+/// daemon wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_musigd_never_opens_the_trade_store_of_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let wallet_dir = dir.path().join("wallet");
+    let wallet_dir = wallet_dir.to_str().unwrap();
+    let mut daemon = Running(
+        musigd(&data_dir, &["--wallet-dir", wallet_dir])
+            .spawn()
+            .unwrap(),
+    );
+    let cookie = wait_for_cookie(&mut daemon.0, &data_dir);
+    let channel = Channel::from_shared(format!("http://127.0.0.1:{}", cookie.port))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let auth = BearerAuth::new(&cookie.token);
+    WalletClient::with_interceptor(channel.clone(), auth.clone())
+        .open_or_create_wallet(OpenOrCreateWalletRequest {
+            password: "Trade-Passw0rd".to_owned(),
+        })
+        .await
+        .unwrap();
+    // The first Musig call after the wallet opened opens the store.
+    let status = MusigClient::with_interceptor(channel, auth)
+        .get_trade_status(GetTradeStatusRequest {
+            trade_id: "none".to_owned(),
+        })
+        .await
+        .expect_err("no such trade");
+    assert_eq!(
+        error::detail(&status).map(|d| d.reason()),
+        Some(Reason::TradeNotFound),
+        "{status}"
+    );
+    let store = data_dir.join(STORE_FILE);
+    let before = fs::read(&store).expect("the store is in the data directory");
+    assert!(!Path::new(wallet_dir).join(STORE_FILE).exists());
+
+    let mut second = Running(
+        musigd(&data_dir, &["--wallet-dir", wallet_dir])
+            .spawn()
+            .unwrap(),
+    );
+    let status = wait_for_exit(&mut second.0, Duration::from_secs(5)).expect("exits within 5 s");
+    assert_eq!(status.code(), Some(exit_code::DATA_DIR_IN_USE.into()));
+    assert_eq!(fs::read(&store).unwrap(), before, "the store is untouched");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
 }
 
 /// RD-28, INV-0009-07: credentials come only from a file, and a partial one is refused, as is an

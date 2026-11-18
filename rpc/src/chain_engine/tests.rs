@@ -728,6 +728,7 @@ async fn a_chain_source_that_never_answers_fails_the_sync_and_the_status_says_it
         engine: Arc::clone(&engine),
         trade_models: Arc::default(),
         trade_wallet: None,
+        durable: Arc::default(),
     };
     let status = || engine.subscribe(TRADE).borrow().clone().unwrap();
     let stale = |s: &TradeChainStatus| s.alerts.iter().any(|a| a == STALE_ALERT);

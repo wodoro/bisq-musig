@@ -137,6 +137,28 @@ macro_rules! make_getter_setter {
     };
 }
 
+/// Defines the stored form of a builder (ADR-0004 D3): every field, supplied or derived, as a
+/// public option, so a restored builder is the one that was stored. A builder field missing from
+/// the list fails to compile in `from_parts`.
+macro_rules! builder_parts {
+    ($builder:ident => $parts:ident { $($field:ident: $field_type:ty),* $(,)? }) => {
+        #[derive(Clone, Debug, Default, Eq, PartialEq)]
+        pub struct $parts {
+            $(pub $field: Option<$field_type>,)*
+        }
+
+        impl $builder {
+            pub fn to_parts(&self) -> $parts {
+                $parts { $($field: self.$field.clone(),)* }
+            }
+
+            pub fn from_parts(parts: $parts) -> Self {
+                Self { $($field: parts.$field,)* }
+            }
+        }
+    };
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TxOutput {
     pub outpoint: OutPoint,
@@ -344,6 +366,21 @@ pub struct DepositTxBuilder {
     seller_payout: Option<TxOutput>,
 }
 
+builder_parts!(DepositTxBuilder => DepositTxParts {
+    trade_amount: Amount,
+    buyers_security_deposit: Amount,
+    sellers_security_deposit: Amount,
+    buyer_payout_address: Address,
+    seller_payout_address: Address,
+    trade_fee_receivers: ReceiverList,
+    fee_rate: FeeRate,
+    buyers_half_psbt: Psbt,
+    sellers_half_psbt: Psbt,
+    psbt: Psbt,
+    buyer_payout: TxOutput,
+    seller_payout: TxOutput,
+});
+
 impl DepositTxBuilder {
     make_getter_setter!(trade_amount: Amount);
     make_getter_setter!(buyers_security_deposit: Amount);
@@ -540,6 +577,20 @@ pub struct WarningTxBuilder {
     txid: Option<Txid>,
 }
 
+builder_parts!(WarningTxBuilder => WarningTxParts {
+    buyer_input: TxOutput,
+    seller_input: TxOutput,
+    escrow_address: Address,
+    anchor_address: Address,
+    lock_time: LockTime,
+    fee_rate: FeeRate,
+    buyer_input_signature: Signature,
+    seller_input_signature: Signature,
+    unsigned_tx: Transaction,
+    signed_tx: Transaction,
+    txid: Txid,
+});
+
 impl WarningTxBuilder {
     make_getter_setter!(buyer_input: TxOutput);
     make_getter_setter!(seller_input: TxOutput);
@@ -624,6 +675,17 @@ pub struct RedirectTxBuilder {
     txid: Option<Txid>,
 }
 
+builder_parts!(RedirectTxBuilder => RedirectTxParts {
+    input: TxOutput,
+    receivers: ReceiverList,
+    anchor_address: Address,
+    lock_time: LockTime,
+    input_signature: Signature,
+    unsigned_tx: Transaction,
+    signed_tx: Transaction,
+    txid: Txid,
+});
+
 impl RedirectTxBuilder {
     make_getter_setter!(input: TxOutput);
     make_getter_setter!(receivers: ReceiverList);
@@ -703,6 +765,16 @@ pub struct ForwardingTxBuilder {
     signed_tx: Option<Transaction>,
 }
 
+builder_parts!(ForwardingTxBuilder => ForwardingTxParts {
+    input: TxOutput,
+    payout_address: Address,
+    lock_time: LockTime,
+    fee_rate: FeeRate,
+    input_signature: Signature,
+    unsigned_tx: Transaction,
+    signed_tx: Transaction,
+});
+
 pub type SwapTxBuilder = ForwardingTxBuilder;
 pub type ClaimTxBuilder = ForwardingTxBuilder;
 pub type PenaltyTxBuilder = ForwardingTxBuilder;
@@ -772,6 +844,18 @@ pub struct CustomPayoutTxBuilder {
     // Derived fields:
     psbt: Option<Psbt>,
 }
+
+builder_parts!(CustomPayoutTxBuilder => CustomPayoutTxParts {
+    buyer_input: TxOutput,
+    seller_input: TxOutput,
+    buyer_input_descriptor: Descriptor,
+    seller_input_descriptor: Descriptor,
+    buyer_payout_address: Address,
+    seller_payout_address: Address,
+    seller_payout_amount_excluding_fee: Amount,
+    fee_rate: FeeRate,
+    psbt: Psbt,
+});
 
 impl CustomPayoutTxBuilder {
     make_getter_setter!(buyer_input: TxOutput);
@@ -1558,6 +1642,41 @@ mod tests {
 
         let signed_tx = builder0.signed_tx()?;
         assert_eq!(SIGNED_CUSTOM_PAYOUT_TX_WEIGHT, signed_tx.weight());
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_builder_builds_the_same_signed_tx() -> Result<()> {
+        // ADR-0004 D3: every supplied and derived field survives a restore.
+        let deposit = filled_deposit_tx_builder(false)?;
+        let warning = filled_warning_tx_builder(&deposit)?;
+        let restored = DepositTxBuilder::from_parts(deposit.to_parts());
+        assert_eq!(restored.to_parts(), deposit.to_parts());
+        assert_eq!(restored.signed_tx()?, deposit.signed_tx()?);
+        assert_eq!(restored.seller_payout()?, deposit.seller_payout()?);
+
+        let restored = WarningTxBuilder::from_parts(warning.to_parts());
+        assert_eq!(restored.to_parts(), warning.to_parts());
+        assert_eq!(restored.signed_tx()?, warning.signed_tx()?);
+        assert_eq!(restored.txid()?, warning.txid()?);
+        assert_eq!(
+            restored.buyer_input_sighash()?,
+            warning.buyer_input_sighash()?
+        );
+
+        let redirect = filled_redirect_tx_builder(&warning)?;
+        let restored = RedirectTxBuilder::from_parts(redirect.to_parts());
+        assert_eq!(restored.signed_tx()?, redirect.signed_tx()?);
+        assert_eq!(restored.input_sighash()?, redirect.input_sighash()?);
+
+        let claim = filled_claim_tx_builder(&warning)?;
+        let restored = ClaimTxBuilder::from_parts(claim.to_parts());
+        assert_eq!(restored.signed_tx()?, claim.signed_tx()?);
+
+        let custom = filled_unsigned_custom_payout_tx_builder(&filled_deposit_tx_builder(true)?)?;
+        let restored = CustomPayoutTxBuilder::from_parts(custom.to_parts());
+        assert_eq!(restored.to_parts(), custom.to_parts());
+        assert_eq!(restored.psbt()?, custom.psbt()?);
         Ok(())
     }
 

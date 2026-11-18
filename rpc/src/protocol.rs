@@ -14,7 +14,7 @@ use protocol::chain_watch::{ESCROW_VOUT, Party, TradeTxids};
 use protocol::multisig::{KeyCtx, KeyPair, PointExt as _, SigCtx};
 use protocol::receiver::{REDIRECT_TX_EXTRA_OUTPUTS, Receiver, ReceiverList};
 use protocol::script_paths;
-use protocol::state::{ClosureType, TradeState};
+use protocol::state::{ClosureType, TradeErrorState, TradeState};
 use protocol::transaction::{
     self, ANCHOR_AMOUNT, ClaimTxBuilder, CustomPayoutTxBuilder, DepositTxBuilder,
     NetworkParams as _, PenaltyTxBuilder, RedirectTxBuilder, SwapTxBuilder, TransactionErrorKind,
@@ -70,6 +70,12 @@ pub struct TradeModel {
     my_role: Role,
     network: Network,
     state: TradeState,
+    /// A chain conflict with no edge in the state order (ADR-0004 D6). Nothing sets it yet: the
+    /// chain driver that detects the conflicts is WP-06's.
+    error_state: Option<TradeErrorState>,
+    /// The wallet tip when the trade was created. No tx of the trade is in a block below it, so
+    /// a reloaded trade is watched from there.
+    start_height: u32,
     keys: Keys,
     deposit_tx: DepositTx,
     swap_tx: SwapTx,
@@ -231,6 +237,8 @@ impl TradeModel {
             my_role,
             network,
             state: TradeState::default(),
+            error_state: None,
+            start_height: 0,
             keys: Keys::default(),
             deposit_tx: DepositTx::default(),
             swap_tx: SwapTx::default(),
@@ -250,6 +258,50 @@ impl TradeModel {
         trade_model
     }
 
+    pub fn trade_id(&self) -> &str {
+        &self.trade_id
+    }
+
+    pub const fn network(&self) -> Network {
+        self.network
+    }
+
+    pub const fn state(&self) -> TradeState {
+        self.state
+    }
+
+    pub const fn error_state(&self) -> Option<&TradeErrorState> {
+        self.error_state.as_ref()
+    }
+
+    /// The stable name of our role in the trade store.
+    pub const fn role_name(&self) -> &'static str {
+        record::role_name(self.my_role)
+    }
+
+    /// The height below which no tx of the trade is in a block.
+    pub const fn start_height(&self) -> u32 {
+        self.start_height
+    }
+
+    /// The coins the Deposit Tx spends, ours and the peer's.
+    pub fn deposit_inputs(&self) -> Result<Vec<OutPoint>> {
+        Ok(self
+            .deposit_tx
+            .builder
+            .psbt()?
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect())
+    }
+
+    /// Records the wallet tip at `InitTrade`, see [`Self::start_height`].
+    pub const fn set_start_height(&mut self, height: u32) {
+        self.start_height = height;
+    }
+
     pub const fn am_buyer(&self) -> bool {
         matches!(self.my_role, Role::BuyerAsMaker | Role::BuyerAsTaker)
     }
@@ -264,8 +316,8 @@ impl TradeModel {
             !self.am_buyer() && !self.state.precedes_for_seller(new_state) {
             return Err(ProtocolErrorKind::IllegalStateTransition { role, old_state, new_state });
         }
-        // FIXME: Persist the trade model together with its updated state. Assuming asynchronous
-        //  persistence, we must ensure that the old state continues to be observed meanwhile.
+        // The new state is persisted by the step's commit (`durable_trades`), before its response
+        // leaves, so the old one is observed until then.
         info!(trade_id = self.trade_id, %old_state, %new_state, "Updating trade state.");
         self.state = new_state;
         Ok(true)
@@ -934,6 +986,12 @@ impl TradeModel {
         self.penalty_tx.builder.payout_address()?;
         self.penalty_tx.input_sig_ctx.tweaked_key_ctx()?;
         self.check_presigned_txs_spend_their_parents()?;
+        // No secret nonce is stored, so one still unused here could never sign after a restart
+        // (ADR-0004 D3, INV-0004-03). The Penalty context signs alone and never makes one.
+        for ctx in self.all_sig_ctxs_mut() {
+            ctx.ensure_secret_nonce_used()?;
+        }
+        self.penalty_tx.input_sig_ctx.ensure_secret_nonce_used()?;
         // Now sign the Deposit Tx. It is CRITICAL that we don't share the PSBT or signed tx until
         // the trade state has successfully advanced past `Init` to `Deposit`.
         if self.am_buyer() {
@@ -1030,6 +1088,17 @@ impl TradeModel {
     pub fn my_private_key_share_for_peer_output(&self) -> Result<&Scalar> {
         access!(self, SellerReadyToRelease | TradeClosed(Cooperative))?;
         Ok(self.keys.peers_payout_ctx().my_key_share()?.prv_key()?)
+    }
+
+    /// The peer's key share for our payout output, once received: in `CloseTrade` (message F
+    /// or G) or, for the buyer, from the Swap Tx.
+    pub fn peer_private_key_share_for_my_output(&self) -> Option<Scalar> {
+        self.keys
+            .my_payout_ctx()
+            .peers_key_share()
+            .and_then(KeyPair::prv_key)
+            .ok()
+            .copied()
     }
 
     pub fn set_peer_private_key_share_for_my_output(&mut self, prv_key_share: Scalar) -> Result<()> {
@@ -1598,6 +1667,8 @@ pub enum ProtocolErrorKind {
     Multisig(#[from] protocol::multisig::MultisigErrorKind),
     Wallet(#[from] WalletErrorKind),
 }
+
+mod record;
 
 #[cfg(test)]
 pub(crate) mod trade_tests;

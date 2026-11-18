@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 
+use bdk_wallet::bitcoin::{BlockHash, Txid};
+
 #[expect(clippy::exhaustive_enums)]
 #[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
 pub enum TradeState {
@@ -32,7 +34,7 @@ pub enum TradeState {
     ///   our Warning Tx instead. It may or may not have successfully broadcast or confirmed yet.
     SellersWarning,
     /// The trade closed with the given [`ClosureType`], which may subsequently change, such as from
-    /// [`ClosureType::Cooperative`] to [`ClosureType::BuyersPenaltyTx`]. The trade will not reopen.
+    /// [`ClosureType::Cooperative`] to [`ClosureType::Penalty`]. The trade will not reopen.
     TradeClosed(ClosureType),
 }
 
@@ -46,14 +48,16 @@ pub enum ClosureType {
     SellersRedirect,
     BuyersClaim,
     SellersClaim,
-    BuyersPenaltyTx,
-    SellersPenaltyTx,
+    /// Our Penalty Tx took the peer's escrow. There is one type for both roles, since the peer's
+    /// Penalty Tx is never expected to be used against us: we never post our Warning Tx once we
+    /// released our key share.
+    Penalty,
 }
 
 impl TradeState {
     /// All possible trade states, in (non-unique) topological order with respect to the
     /// [`PartialOrd`] impl of [`TradeState`].
-    pub const VALUES: [Self; 16] = [
+    pub const VALUES: [Self; 15] = [
         Self::Init,
         Self::Deposit,
         Self::BuyerReadyToRelease,
@@ -68,30 +72,32 @@ impl TradeState {
         Self::TradeClosed(ClosureType::SellersRedirect),
         Self::TradeClosed(ClosureType::BuyersClaim),
         Self::TradeClosed(ClosureType::SellersClaim),
-        Self::TradeClosed(ClosureType::BuyersPenaltyTx),
-        Self::TradeClosed(ClosureType::SellersPenaltyTx),
+        Self::TradeClosed(ClosureType::Penalty),
     ];
 
     pub fn precedes_for_buyer(self, new_state: Self) -> bool {
-        use ClosureType::{BuyersClaim, Cooperative, SellersPenaltyTx};
+        use ClosureType::{BuyersClaim, Cooperative, Custom, Forced, SellersRedirect};
         use TradeState::{SellerReadyToRelease, TradeClosed};
 
         match (self, new_state) {
             (_, SellerReadyToRelease)
             | (SellerReadyToRelease, _)
-            | (TradeClosed(Cooperative), TradeClosed(BuyersClaim | SellersPenaltyTx)) => false,
+            | (TradeClosed(Cooperative), TradeClosed(BuyersClaim))
+            | (TradeClosed(Forced | Custom), TradeClosed(SellersRedirect | BuyersClaim)) => false,
             _ => self.precedes(new_state),
         }
     }
 
     pub fn precedes_for_seller(self, new_state: Self) -> bool {
-        use ClosureType::{BuyersPenaltyTx, Cooperative, Forced, SellersClaim};
+        use ClosureType::{BuyersRedirect, Cooperative, Custom, Forced, Penalty, SellersClaim};
         use TradeState::{BuyerReadyToRelease, CustomPayoutSigned, TradeClosed};
 
         match (self, new_state) {
             (BuyerReadyToRelease, TradeClosed(_))
             | (CustomPayoutSigned, TradeClosed(Forced))
-            | (TradeClosed(Cooperative), TradeClosed(SellersClaim | BuyersPenaltyTx)) => false,
+            | (TradeClosed(Cooperative), TradeClosed(SellersClaim))
+            | (TradeClosed(Forced), TradeClosed(Penalty | SellersClaim))
+            | (TradeClosed(Custom), TradeClosed(BuyersRedirect | SellersClaim)) => false,
             _ => self.precedes(new_state),
         }
     }
@@ -101,9 +107,11 @@ impl TradeState {
     }
 
     const fn minimal_predecessors(self) -> &'static [Self] {
-        use ClosureType::Cooperative;
+        use ClosureType::{Cooperative, Custom, Forced};
         use TradeState::{BuyersWarning, CustomPayoutSigned, SellersWarning, TradeClosed};
         const COOP: TradeState = TradeClosed(Cooperative);
+        const FORCED: TradeState = TradeClosed(Forced);
+        const CUSTOM: TradeState = TradeClosed(Custom);
 
         match self {
             Self::Init => &[],
@@ -111,36 +119,40 @@ impl TradeState {
             Self::BuyerReadyToRelease | CustomPayoutSigned | BuyersWarning | SellersWarning => {
                 &[Self::Deposit]
             }
-            Self::SellerReadyToRelease | TradeClosed(Cooperative | ClosureType::Forced) => {
+            Self::SellerReadyToRelease | TradeClosed(Cooperative | Forced) => {
                 &[Self::BuyerReadyToRelease]
             }
-            TradeClosed(ClosureType::Custom) => &[CustomPayoutSigned],
-            TradeClosed(ClosureType::BuyersRedirect) => &[SellersWarning],
-            TradeClosed(ClosureType::SellersRedirect) => &[BuyersWarning],
-            TradeClosed(ClosureType::BuyersClaim) => &[BuyersWarning, COOP],
-            TradeClosed(ClosureType::SellersClaim) => &[SellersWarning, COOP],
-            TradeClosed(ClosureType::BuyersPenaltyTx | ClosureType::SellersPenaltyTx) => &[COOP],
+            TradeClosed(Custom) => &[CustomPayoutSigned],
+            // A closure that did not confirm (a Swap Tx or a Custom Payout Tx still unconfirmed
+            // when the peer's Warning Tx confirms) changes to the response closure (ADR-0004 D6).
+            TradeClosed(ClosureType::BuyersRedirect) => &[SellersWarning, CUSTOM],
+            TradeClosed(ClosureType::SellersRedirect) => &[BuyersWarning, FORCED, CUSTOM],
+            TradeClosed(ClosureType::BuyersClaim) => &[BuyersWarning, COOP, FORCED, CUSTOM],
+            TradeClosed(ClosureType::SellersClaim) => &[SellersWarning, COOP, FORCED, CUSTOM],
+            TradeClosed(ClosureType::Penalty) => &[COOP, FORCED, CUSTOM],
         }
     }
 
+    /// One bit per state but `Init`, set in that state and in every state after it, so the bits
+    /// of a state are the states at or before it and `<` is the subset order (a down-set
+    /// encoding). Every transition, closure-type changes included, goes up in this order.
     const fn bits(self) -> u16 {
         match self {
-            Self::Init /*                                      -*/ => 0x000, // .. .... ....
-            Self::Deposit /*                                   -*/ => 0x001, // .. .... ...1
-            Self::BuyerReadyToRelease /*                       -*/ => 0x003, // .. .... ..11
-            Self::SellerReadyToRelease /*                      -*/ => 0x007, // .. .... .111
-            Self::CustomPayoutSigned /*                        -*/ => 0x00b, // .. .... 1.11
-            Self::BuyersWarning /*                             -*/ => 0x01b, // .. ...1 1.11
-            Self::SellersWarning /*                            -*/ => 0x02b, // .. ..1. 1.11
-            Self::TradeClosed(ClosureType::Cooperative) /*     -*/ => 0x047, // .. .1.. .111
-            Self::TradeClosed(ClosureType::Forced) /*          -*/ => 0x08f, // .. 1... 1111
-            Self::TradeClosed(ClosureType::Custom) /*          -*/ => 0x10b, // .1 .... 1.11
-            Self::TradeClosed(ClosureType::BuyersRedirect) /*  -*/ => 0x22b, // 1. ..1. 1.11
-            Self::TradeClosed(ClosureType::SellersRedirect) /* -*/ => 0x21b, // 1. ...1 1.11
-            Self::TradeClosed(ClosureType::BuyersClaim) /*     -*/ => 0x05f, // .. .1.1 1111
-            Self::TradeClosed(ClosureType::SellersClaim) /*    -*/ => 0x06f, // .. .11. 1111
-            Self::TradeClosed(ClosureType::BuyersPenaltyTx) /* -*/ => 0x147, // .1 .1.. .111
-            Self::TradeClosed(ClosureType::SellersPenaltyTx) /*-*/ => 0x247, // 1. .1.. .111
+            Self::Init /*                                      -*/ => 0x0000, // .. .... .... ....
+            Self::Deposit /*                                   -*/ => 0x0001, // .. .... .... ...1
+            Self::BuyerReadyToRelease /*                       -*/ => 0x0003, // .. .... .... ..11
+            Self::SellerReadyToRelease /*                      -*/ => 0x0007, // .. .... .... .111
+            Self::CustomPayoutSigned /*                        -*/ => 0x000b, // .. .... .... 1.11
+            Self::BuyersWarning /*                             -*/ => 0x001f, // .. .... ...1 1111
+            Self::SellersWarning /*                            -*/ => 0x002b, // .. .... ..1. 1.11
+            Self::TradeClosed(ClosureType::Cooperative) /*     -*/ => 0x0047, // .. .... .1.. .111
+            Self::TradeClosed(ClosureType::Forced) /*          -*/ => 0x008f, // .. .... 1... 1111
+            Self::TradeClosed(ClosureType::Custom) /*          -*/ => 0x010b, // .. ...1 .... 1.11
+            Self::TradeClosed(ClosureType::BuyersRedirect) /*  -*/ => 0x032b, // .. ..11 ..1. 1.11
+            Self::TradeClosed(ClosureType::SellersRedirect) /* -*/ => 0x059f, // .. .1.1 1..1 1111
+            Self::TradeClosed(ClosureType::BuyersClaim) /*     -*/ => 0x09df, // .. 1..1 11.1 1111
+            Self::TradeClosed(ClosureType::SellersClaim) /*    -*/ => 0x11ef, // .1 ...1 111. 1111
+            Self::TradeClosed(ClosureType::Penalty) /*         -*/ => 0x21cf, // 1. ...1 11.. 1111
         }
     }
 }
@@ -157,6 +169,119 @@ impl PartialOrd for TradeState {
         } else {
             None
         }
+    }
+}
+
+impl TradeState {
+    /// The stable name of this state in the trade store, such as `TradeClosed:Penalty`. Unlike
+    /// [`Display`] and [`Self::bits`], it never changes once released (ADR-0004 D3).
+    pub const fn stored_name(self) -> &'static str {
+        match self {
+            Self::Init => "Init",
+            Self::Deposit => "Deposit",
+            Self::BuyerReadyToRelease => "BuyerReadyToRelease",
+            Self::SellerReadyToRelease => "SellerReadyToRelease",
+            Self::CustomPayoutSigned => "CustomPayoutSigned",
+            Self::BuyersWarning => "BuyersWarning",
+            Self::SellersWarning => "SellersWarning",
+            Self::TradeClosed(ClosureType::Cooperative) => "TradeClosed:Cooperative",
+            Self::TradeClosed(ClosureType::Forced) => "TradeClosed:Forced",
+            Self::TradeClosed(ClosureType::Custom) => "TradeClosed:Custom",
+            Self::TradeClosed(ClosureType::BuyersRedirect) => "TradeClosed:BuyersRedirect",
+            Self::TradeClosed(ClosureType::SellersRedirect) => "TradeClosed:SellersRedirect",
+            Self::TradeClosed(ClosureType::BuyersClaim) => "TradeClosed:BuyersClaim",
+            Self::TradeClosed(ClosureType::SellersClaim) => "TradeClosed:SellersClaim",
+            Self::TradeClosed(ClosureType::Penalty) => "TradeClosed:Penalty",
+        }
+    }
+
+    /// The state with the given stored name. Both Penalty names of the time before RP-05 load as
+    /// `TradeClosed:Penalty` (ADR-0004 D9); an unknown name gives `None`.
+    pub fn from_stored_name(name: &str) -> Option<Self> {
+        match name {
+            "TradeClosed:BuyersPenaltyTx" | "TradeClosed:SellersPenaltyTx" => {
+                Some(Self::TradeClosed(ClosureType::Penalty))
+            }
+            _ => Self::VALUES.into_iter().find(|s| s.stored_name() == name),
+        }
+    }
+
+    /// The one move outside the order that [`TradeErrorState::ConflictingWarning`] authorises:
+    /// from the own Warning state to the peer's, whose Warning Tx confirmed instead of ours
+    /// (ADR-0004 D6). `None` in every other state.
+    pub const fn conflicting_warning_target(self, am_buyer: bool) -> Option<Self> {
+        match (self, am_buyer) {
+            (Self::BuyersWarning, true) => Some(Self::SellersWarning),
+            (Self::SellersWarning, false) => Some(Self::BuyersWarning),
+            _ => None,
+        }
+    }
+}
+
+/// A chain conflict that has no edge in the [`TradeState`] order, kept beside the state with its
+/// evidence (ADR-0004 D6). Only [`Self::ConflictingWarning`] moves the state, once, to
+/// [`TradeState::conflicting_warning_target`]; the others never move it.
+///
+/// Stored, reloaded and reported only, so far: no daemon code sets an error state yet, and none
+/// refuses an action because of one (INV-0004-10).
+// TODO(WP-06): The chain watcher sets these from its evidence and, in the same change, the model
+//  refuses our Warning Tx and a Custom Payout signature while one is set (INV-0004-10).
+#[expect(clippy::exhaustive_enums)]
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub enum TradeErrorState {
+    /// Our Warning Tx was posted, but the peer's confirmed instead.
+    ConflictingWarning {
+        own_txid: Txid,
+        confirmed_txid: Txid,
+        block: BlockHash,
+    },
+    /// A confirmed tx behind the current state was reorged out. The state does not move back.
+    Reorged { txid: Txid, block: BlockHash },
+    /// The store lacks facts that the client or the peer proved.
+    StaleStore { missing_facts: Vec<StoreFact> },
+}
+
+/// A fact that the trade store may lack after a restore (ADR-0004 D7).
+#[expect(clippy::exhaustive_enums)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum StoreFact {
+    BuyersSwapPartialReleased,
+    OwnShareReleased,
+    PeerShareReceived,
+    CustomPayoutSigned,
+}
+
+impl TradeErrorState {
+    /// The stable name of the variant in the trade store; the evidence is stored beside it.
+    pub const fn stored_name(&self) -> &'static str {
+        match self {
+            Self::ConflictingWarning { .. } => "ConflictingWarning",
+            Self::Reorged { .. } => "Reorged",
+            Self::StaleStore { .. } => "StaleStore",
+        }
+    }
+}
+
+impl StoreFact {
+    pub const VALUES: [Self; 4] = [
+        Self::BuyersSwapPartialReleased,
+        Self::OwnShareReleased,
+        Self::PeerShareReceived,
+        Self::CustomPayoutSigned,
+    ];
+
+    /// The stable name of this fact in the trade store.
+    pub const fn stored_name(self) -> &'static str {
+        match self {
+            Self::BuyersSwapPartialReleased => "BuyersSwapPartialReleased",
+            Self::OwnShareReleased => "OwnShareReleased",
+            Self::PeerShareReceived => "PeerShareReceived",
+            Self::CustomPayoutSigned => "CustomPayoutSigned",
+        }
+    }
+
+    pub fn from_stored_name(name: &str) -> Option<Self> {
+        Self::VALUES.into_iter().find(|f| f.stored_name() == name)
     }
 }
 
@@ -191,6 +316,7 @@ const TRADE_STATE_TRANSITION_GRAPH: &str = r#"digraph transitions {
     "BuyerReadyToRelease" -> "SellersWarning" [style=dashed]
     "BuyerReadyToRelease" -> "TradeClosed\n(Cooperative)" [color=green3]
     "BuyerReadyToRelease" -> "TradeClosed\n(Forced)" [style=dashed,color=green3]
+    "SellerReadyToRelease" -> "BuyersWarning" [color=red]
     "SellerReadyToRelease" -> "TradeClosed\n(Cooperative)" [color=red]
     "SellerReadyToRelease" -> "TradeClosed\n(Forced)" [color=red]
     "CustomPayoutSigned" -> "BuyersWarning"
@@ -203,8 +329,16 @@ const TRADE_STATE_TRANSITION_GRAPH: &str = r#"digraph transitions {
     "SellersWarning" -> "TradeClosed\n(SellersClaim)"
     "TradeClosed\n(Cooperative)" -> "TradeClosed\n(BuyersClaim)" [color=red]
     "TradeClosed\n(Cooperative)" -> "TradeClosed\n(SellersClaim)" [color=green3]
-    "TradeClosed\n(Cooperative)" -> "TradeClosed\n(BuyersPenaltyTx)" [color=green3]
-    "TradeClosed\n(Cooperative)" -> "TradeClosed\n(SellersPenaltyTx)" [color=red]
+    "TradeClosed\n(Cooperative)" -> "TradeClosed\n(Penalty)"
+    "TradeClosed\n(Forced)" -> "TradeClosed\n(SellersRedirect)" [color=red]
+    "TradeClosed\n(Forced)" -> "TradeClosed\n(BuyersClaim)" [color=red]
+    "TradeClosed\n(Forced)" -> "TradeClosed\n(SellersClaim)" [color=green3]
+    "TradeClosed\n(Forced)" -> "TradeClosed\n(Penalty)" [color=green3]
+    "TradeClosed\n(Custom)" -> "TradeClosed\n(BuyersRedirect)" [color=green3]
+    "TradeClosed\n(Custom)" -> "TradeClosed\n(SellersRedirect)" [color=red]
+    "TradeClosed\n(Custom)" -> "TradeClosed\n(BuyersClaim)" [color=red]
+    "TradeClosed\n(Custom)" -> "TradeClosed\n(SellersClaim)" [color=green3]
+    "TradeClosed\n(Custom)" -> "TradeClosed\n(Penalty)"
 }
 "#;
 
@@ -212,6 +346,7 @@ const TRADE_STATE_TRANSITION_GRAPH: &str = r#"digraph transitions {
 mod tests {
     use std::fmt::Write as _;
 
+    use bdk_wallet::bitcoin::hashes::Hash as _;
     use const_format::str_replace;
 
     use super::*;
@@ -276,6 +411,166 @@ mod tests {
         reached
     }
 
+    /// As [`reachable`], plus the [`TradeErrorState::ConflictingWarning`] jump: the peer's
+    /// Warning Tx confirmed instead of the own one, so a trader in its own Warning state is put
+    /// in the peer's.
+    fn reachable_with_jump(
+        from: TradeState,
+        precedes: fn(TradeState, TradeState) -> bool,
+        am_buyer: bool,
+    ) -> Vec<TradeState> {
+        let mut reached = reachable(from, precedes);
+        let jumps: Vec<_> = reached
+            .iter()
+            .filter_map(|s| s.conflicting_warning_target(am_buyer))
+            .collect();
+        for target in jumps {
+            for s in reachable(target, precedes) {
+                if !reached.contains(&s) {
+                    reached.push(s);
+                }
+            }
+        }
+        reached
+    }
+
+    #[test]
+    fn a_conflicting_warning_jumps_once_from_the_own_warning_to_the_peers() {
+        // INV-0004-09: the only move outside the order, one way and for one role each.
+        use TradeState::{BuyersWarning, SellersWarning};
+        for state in TradeState::VALUES {
+            for am_buyer in [true, false] {
+                let target = state.conflicting_warning_target(am_buyer);
+                let expected = match (state, am_buyer) {
+                    (BuyersWarning, true) => Some(SellersWarning),
+                    (SellersWarning, false) => Some(BuyersWarning),
+                    _ => None,
+                };
+                assert_eq!(target, expected, "{state} am_buyer={am_buyer}");
+                if let Some(target) = target {
+                    assert_eq!(
+                        state.partial_cmp(&target),
+                        None,
+                        "a jump is outside the order"
+                    );
+                    assert_eq!(target.conflicting_warning_target(am_buyer), None, "one way");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_state_and_error_state_survives_its_stored_name() {
+        // INV-0004-07.
+        use ClosureType::Penalty;
+        use TradeState::TradeClosed;
+        let mut names = vec![];
+        for state in TradeState::VALUES {
+            assert_eq!(
+                TradeState::from_stored_name(state.stored_name()),
+                Some(state)
+            );
+            names.push(state.stored_name());
+        }
+        for fact in StoreFact::VALUES {
+            assert_eq!(StoreFact::from_stored_name(fact.stored_name()), Some(fact));
+            names.push(fact.stored_name());
+        }
+        let error_names = [
+            TradeErrorState::ConflictingWarning {
+                own_txid: Txid::all_zeros(),
+                confirmed_txid: Txid::all_zeros(),
+                block: BlockHash::all_zeros(),
+            },
+            TradeErrorState::Reorged {
+                txid: Txid::all_zeros(),
+                block: BlockHash::all_zeros(),
+            },
+            TradeErrorState::StaleStore {
+                missing_facts: vec![],
+            },
+        ]
+        .map(|e| e.stored_name());
+        assert_eq!(error_names, ["ConflictingWarning", "Reorged", "StaleStore"]);
+        let mut sorted = TradeState::VALUES.map(TradeState::stored_name).to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            TradeState::VALUES.len(),
+            "stored names are distinct"
+        );
+
+        for old in [
+            "TradeClosed:BuyersPenaltyTx",
+            "TradeClosed:SellersPenaltyTx",
+        ] {
+            assert_eq!(
+                TradeState::from_stored_name(old),
+                Some(TradeClosed(Penalty))
+            );
+        }
+        for unknown in [
+            "",
+            "TradeClosed",
+            "TradeClosed:Unknown",
+            "init",
+            "TradeClosed(Forced)",
+        ] {
+            assert_eq!(TradeState::from_stored_name(unknown), None, "{unknown:?}");
+        }
+        assert_eq!(StoreFact::from_stored_name("Unknown"), None);
+    }
+
+    #[test]
+    fn every_adr_0004_edge_goes_up_for_its_role_only() {
+        // INV-0004-09: the edges and closure-type changes of ADR-0004 D6, each for one role or
+        // both, are transitions under `<`; none leaves a closed trade for an open state.
+        use ClosureType::{
+            BuyersClaim, BuyersRedirect, Cooperative, Custom, Forced, Penalty, SellersClaim,
+            SellersRedirect,
+        };
+        use TradeState::{BuyersWarning, SellerReadyToRelease, TradeClosed};
+        let (buyer, seller) = (true, false);
+        let edges = [
+            (SellerReadyToRelease, BuyersWarning, &[seller][..]),
+            (TradeClosed(Forced), TradeClosed(SellersRedirect), &[seller]),
+            (TradeClosed(Forced), TradeClosed(BuyersClaim), &[seller]),
+            (TradeClosed(Forced), TradeClosed(Penalty), &[buyer]),
+            (TradeClosed(Forced), TradeClosed(SellersClaim), &[buyer]),
+            (TradeClosed(Custom), TradeClosed(SellersRedirect), &[seller]),
+            (TradeClosed(Custom), TradeClosed(BuyersClaim), &[seller]),
+            (TradeClosed(Custom), TradeClosed(BuyersRedirect), &[buyer]),
+            (TradeClosed(Custom), TradeClosed(SellersClaim), &[buyer]),
+            (TradeClosed(Custom), TradeClosed(Penalty), &[buyer, seller]),
+            (
+                TradeClosed(Cooperative),
+                TradeClosed(Penalty),
+                &[buyer, seller],
+            ),
+        ];
+        for (from, to, roles) in edges {
+            assert_eq!(from.partial_cmp(&to), Some(Ordering::Less), "{from} < {to}");
+            assert_eq!(
+                from.precedes_for_buyer(to),
+                roles.contains(&buyer),
+                "buyer {from} -> {to}"
+            );
+            assert_eq!(
+                from.precedes_for_seller(to),
+                roles.contains(&seller),
+                "seller {from} -> {to}"
+            );
+        }
+        for from in TradeState::VALUES {
+            for to in TradeState::VALUES {
+                if matches!(from, TradeClosed(_)) && !matches!(to, TradeClosed(_)) {
+                    assert!(!from.precedes(to), "{from} -> {to} reopens the trade");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_trader_that_released_its_key_share_never_reaches_its_own_warning() {
         // INV-0001-21 (a): the seller releases its share in `SellerReadyToRelease`, the buyer
@@ -297,6 +592,7 @@ mod tests {
     /// The states of one role in which a confirmed peer Warning Tx needs an answer.
     struct ResponseCase {
         role: &'static str,
+        am_buyer: bool,
         precedes: fn(TradeState, TradeState) -> bool,
         /// The trader lacks the full key of the peer's escrow, and the deposit payouts may be
         /// unspent.
@@ -306,26 +602,21 @@ mod tests {
         penalty: TradeState,
     }
 
-    /// The cases of INV-0001-21 (b) and (d) that the state machine does not allow yet. Each is a
-    /// missing transition for ADR-0004 to add; remove its entry when it does.
-    // TODO(INV-0001-21): open, owned by ADR-0004. The chain watcher must not answer a peer's
-    //  Warning Tx while this list is not empty (`chain_watch::ANSWERS_PEER_WARNINGS`, pinned by
-    //  the test below); `trades_allowed_on` lists it.
-    const KNOWN_GAPS: [&str; 5] = [
+    /// The cases of INV-0001-21 (b) and (d) that the daemon cannot take yet, which keep the chain
+    /// watcher from answering a peer's Warning Tx (`chain_watch::ANSWERS_PEER_WARNINGS`, pinned by
+    /// the test below). ADR-0004 closed the others with edges of the order. These two need the
+    /// `ConflictingWarning` jump, which no daemon code takes until the chain watcher sets the
+    /// error state (WP-06); it removes them together with that code.
+    const KNOWN_GAPS: [&str; 2] = [
         "buyer from BuyersWarning to TradeClosed(BuyersRedirect)",
-        "buyer from TradeClosed(Forced) to TradeClosed(BuyersPenaltyTx)",
-        "seller from SellerReadyToRelease to TradeClosed(SellersRedirect)",
         "seller from SellersWarning to TradeClosed(SellersRedirect)",
-        "seller from TradeClosed(Forced) to TradeClosed(SellersRedirect)",
     ];
 
     #[test]
     fn a_confirmed_peer_warning_is_answered_from_every_state_but_the_known_gaps() {
         // INV-0001-21 (b, d): without the peer's key the trader reaches its Redirect closure,
         // with it its Penalty closure.
-        use ClosureType::{
-            BuyersPenaltyTx, BuyersRedirect, Cooperative, Forced, SellersPenaltyTx, SellersRedirect,
-        };
+        use ClosureType::{BuyersRedirect, Cooperative, Custom, Forced, Penalty, SellersRedirect};
         use TradeState::{
             BuyerReadyToRelease, BuyersWarning, CustomPayoutSigned, Deposit, SellerReadyToRelease,
             SellersWarning, TradeClosed,
@@ -333,6 +624,7 @@ mod tests {
         let cases = [
             ResponseCase {
                 role: "buyer",
+                am_buyer: true,
                 precedes: TradeState::precedes_for_buyer,
                 lacking_key: &[
                     Deposit,
@@ -340,13 +632,15 @@ mod tests {
                     CustomPayoutSigned,
                     BuyersWarning,
                     SellersWarning,
+                    TradeClosed(Custom),
                 ],
                 holding_key: &[TradeClosed(Cooperative), TradeClosed(Forced)],
                 redirect: TradeClosed(BuyersRedirect),
-                penalty: TradeClosed(BuyersPenaltyTx),
+                penalty: TradeClosed(Penalty),
             },
             ResponseCase {
                 role: "seller",
+                am_buyer: false,
                 precedes: TradeState::precedes_for_seller,
                 lacking_key: &[
                     Deposit,
@@ -356,33 +650,47 @@ mod tests {
                     BuyersWarning,
                     SellersWarning,
                     TradeClosed(Forced),
+                    TradeClosed(Custom),
                 ],
                 holding_key: &[TradeClosed(Cooperative)],
                 redirect: TradeClosed(SellersRedirect),
-                penalty: TradeClosed(SellersPenaltyTx),
+                penalty: TradeClosed(Penalty),
             },
         ];
-        let mut gaps = vec![];
-        for case in cases {
-            for (states, target) in [
-                (case.lacking_key, case.redirect),
-                (case.holding_key, case.penalty),
-            ] {
-                for &from in states {
-                    if !reachable(from, case.precedes).contains(&target) {
-                        gaps.push(format!("{} from {from} to {target}", case.role));
+        let gaps = |reach: &dyn Fn(TradeState, &ResponseCase) -> Vec<TradeState>| {
+            let mut gaps: Vec<String> = vec![];
+            for case in &cases {
+                for (states, target) in [
+                    (case.lacking_key, case.redirect),
+                    (case.holding_key, case.penalty),
+                ] {
+                    for &from in states {
+                        if !reach(from, case).contains(&target) {
+                            gaps.push(format!("{} from {from} to {target}", case.role));
+                        }
                     }
                 }
             }
-        }
+            gaps
+        };
         assert_eq!(
-            gaps, KNOWN_GAPS,
+            gaps(&|from, case| reachable(from, case.precedes)),
+            KNOWN_GAPS,
             "INV-0001-21 (b)(d): a gap closed or opened; update KNOWN_GAPS and ADR-0004"
+        );
+        assert_eq!(
+            gaps(&|from, case| reachable_with_jump(from, case.precedes, case.am_buyer)),
+            Vec::<String>::new(),
+            "the ConflictingWarning jump closes exactly the known gaps"
         );
     }
 
     #[test]
     fn peer_warnings_are_answered_only_once_no_gap_is_known() {
+        // Both ways: the gaps close when WP-06 takes the jump, and it sends the answer in the
+        // same change, as `rpc::chain_driver` pins the flag to false until then. So emptying the
+        // list and setting the flag must be one commit, with a daemon-level test that sets the
+        // error state and takes the jump; a commit with only one of them fails here.
         assert_eq!(
             crate::chain_watch::ANSWERS_PEER_WARNINGS,
             KNOWN_GAPS.is_empty(),

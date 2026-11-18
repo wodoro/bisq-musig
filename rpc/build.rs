@@ -73,7 +73,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serde_serialized_type("TxConfirmationStatus", &[
             hex("tx")
         ])
-        .serde_serialized_types(&["SubscribeTradeChainStatusRequest"])
+        .serde_serialized_types(&[
+            "SubscribeTradeChainStatusRequest", "GetTradeStatusRequest", "TradeStatus"
+        ])
         .serde_serialized_type("TradeChainStatus", &[
             rev_hex("depositTxId")
         ])
@@ -107,6 +109,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             &["src/main/proto"],
         )?;
+    compile_trade_store_protos()
+}
+
+/// The trade store records hold secret key shares: no Debug, no serde (ADR-0004 D10), and no
+/// service code, as they never go over the wire.
+fn compile_trade_store_protos() -> Result<(), Box<dyn std::error::Error>> {
+    tonic_prost_build::configure()
+        .build_client(false)
+        .build_server(false)
+        .skip_debug(["."])
+        .compile_protos(&["proto/trade_store.proto"], &["proto"])?;
     Ok(())
 }
 

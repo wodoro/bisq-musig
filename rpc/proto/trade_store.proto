@@ -1,0 +1,186 @@
+// The daemon's trade store records (ADR-0004 D3). Kept out of src/main/proto, as they never go
+// over the wire: the Java client has no use for them. The Rust types are generated without Debug
+// and without serde, as a record holds secret key shares (ADR-0004 D10).
+syntax = "proto3";
+
+package trade_store;
+
+// One trade. Field values use the stable names of `protocol::state` and the consensus or
+// library encodings of each type; nothing here is derived from `TradeState::bits()`.
+message TradeRecord {
+  uint32 record_version = 1;
+  string trade_id = 2;
+  string role = 3;
+  string network = 4;
+  string state = 5;
+  ErrorState error_state = 6;
+  // The wallet tip at InitTrade. No tx of the trade is in a block below it.
+  uint32 start_height = 7;
+  Keys keys = 8;
+  DepositTxParts deposit_tx = 9;
+  SwapTx swap_tx = 10;
+  PenaltyTx penalty_tx = 11;
+  CustomPayoutTxParts custom_payout_tx = 12;
+  ArbitrationTxs buyer_txs = 13;
+  ArbitrationTxs seller_txs = 14;
+}
+
+message ErrorState {
+  string name = 1;
+  optional bytes own_txid = 2;
+  optional bytes confirmed_txid = 3;
+  optional bytes txid = 4;
+  optional bytes block = 5;
+  repeated string missing_facts = 6;
+}
+
+message KeyPair {
+  bytes pub_key = 1;
+  optional bytes prv_key = 2;
+}
+
+message KeyCtx {
+  KeyPair my_key_share = 1;
+  KeyPair peers_key_share = 2;
+  KeyPair aggregated_key = 3;
+}
+
+message Keys {
+  KeyCtx buyer_payout_ctx = 1;
+  KeyCtx seller_payout_ctx = 2;
+  optional bytes my_multisig_script_key = 3;
+  optional bytes peers_multisig_script_key = 4;
+}
+
+// A MuSig2 signing context. There is no field for the secret nonce, which is never stored.
+message SigCtx {
+  optional bytes my_prv_key = 1;
+  optional bytes key_agg_ctx = 2;
+  optional bytes adaptor_point = 3;
+  optional bytes my_nonce_share = 4;
+  optional bytes peers_nonce_share = 5;
+  optional bytes aggregated_nonce = 6;
+  optional bytes message = 7;
+  optional bytes my_partial_sig = 8;
+  optional bytes peers_partial_sig = 9;
+  optional bytes aggregated_sig = 10;
+}
+
+message TxOutput {
+  bytes txid = 1;
+  uint32 vout = 2;
+  bytes prevout = 3;
+}
+
+message Receiver {
+  string address = 1;
+  uint64 amount = 2;
+}
+
+message ReceiverList {
+  repeated Receiver receivers = 1;
+}
+
+message DepositTxParts {
+  optional uint64 trade_amount = 1;
+  optional uint64 buyers_security_deposit = 2;
+  optional uint64 sellers_security_deposit = 3;
+  optional string buyer_payout_address = 4;
+  optional string seller_payout_address = 5;
+  ReceiverList trade_fee_receivers = 6;
+  optional uint64 fee_rate = 7;
+  optional bytes buyers_half_psbt = 8;
+  optional bytes sellers_half_psbt = 9;
+  optional bytes psbt = 10;
+  TxOutput buyer_payout = 11;
+  TxOutput seller_payout = 12;
+}
+
+message WarningTxParts {
+  TxOutput buyer_input = 1;
+  TxOutput seller_input = 2;
+  optional string escrow_address = 3;
+  optional string anchor_address = 4;
+  optional uint32 lock_time = 5;
+  optional uint64 fee_rate = 6;
+  optional bytes buyer_input_signature = 7;
+  optional bytes seller_input_signature = 8;
+  optional bytes unsigned_tx = 9;
+  optional bytes signed_tx = 10;
+  optional bytes txid = 11;
+}
+
+message RedirectTxParts {
+  TxOutput input = 1;
+  ReceiverList receivers = 2;
+  optional string anchor_address = 3;
+  optional uint32 lock_time = 4;
+  optional bytes input_signature = 5;
+  optional bytes unsigned_tx = 6;
+  optional bytes signed_tx = 7;
+  optional bytes txid = 8;
+}
+
+message ForwardingTxParts {
+  TxOutput input = 1;
+  optional string payout_address = 2;
+  optional uint32 lock_time = 3;
+  optional uint64 fee_rate = 4;
+  optional bytes input_signature = 5;
+  optional bytes unsigned_tx = 6;
+  optional bytes signed_tx = 7;
+}
+
+message CustomPayoutTxParts {
+  TxOutput buyer_input = 1;
+  TxOutput seller_input = 2;
+  optional string buyer_input_descriptor = 3;
+  optional string seller_input_descriptor = 4;
+  optional string buyer_payout_address = 5;
+  optional string seller_payout_address = 6;
+  optional uint64 seller_payout_amount_excluding_fee = 7;
+  optional uint64 fee_rate = 8;
+  optional bytes psbt = 9;
+}
+
+message SwapTx {
+  ForwardingTxParts builder = 1;
+  optional bytes input_sighash = 2;
+  SigCtx input_sig_ctx = 3;
+}
+
+message WarningTx {
+  WarningTxParts builder = 1;
+  SigCtx buyer_input_sig_ctx = 2;
+  SigCtx seller_input_sig_ctx = 3;
+}
+
+message RedirectTx {
+  RedirectTxParts builder = 1;
+  SigCtx input_sig_ctx = 2;
+}
+
+message ClaimTx {
+  ForwardingTxParts builder = 1;
+  SigCtx input_sig_ctx = 2;
+}
+
+message PenaltyTx {
+  ForwardingTxParts builder = 1;
+  SigCtx input_sig_ctx = 2;
+  optional bytes signed_tx = 3;
+}
+
+message ArbitrationTxs {
+  WarningTx warning = 1;
+  RedirectTx redirect = 2;
+  ClaimTx claim = 3;
+}
+
+// A tx the daemon has to get mined (ADR-0005 D8): a single tx, or a parent with its child.
+message OutboxEntry {
+  string trade_id = 1;
+  bytes tx = 2;
+  optional bytes child = 3;
+  optional uint64 parent_fee_rate = 4;
+}

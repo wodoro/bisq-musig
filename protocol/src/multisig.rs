@@ -237,6 +237,21 @@ impl SigCtx {
             .iter()
             .find(|&&p| p != my_pub_key)
             .ok_or(MultisigErrorKind::MissingKeyShare)?;
+        self.verify_partial_sig(partial_signature, peers_pub_key, self.peers_nonce_share()?)
+            .map_err(|e| match e {
+                MultisigErrorKind::Verify(_) => MultisigErrorKind::InvalidPeersPartialSig,
+                e => e,
+            })
+    }
+
+    /// Checks a partial signature of the signer of `pub_key` and `nonce_share` for our message.
+    fn verify_partial_sig(
+        &self,
+        partial_signature: PartialSignature,
+        pub_key: Point,
+        nonce_share: &PubNonce,
+    ) -> Result<()> {
+        let tweaked_key_ctx = self.tweaked_key_ctx()?;
         let aggregated_nonce = self
             .aggregated_nonce
             .as_ref()
@@ -251,11 +266,11 @@ impl SigCtx {
             partial_signature,
             aggregated_nonce,
             self.adaptor_point,
-            peers_pub_key,
-            self.peers_nonce_share()?,
+            pub_key,
+            nonce_share,
             message.as_byte_array(),
-        )
-        .map_err(|_| MultisigErrorKind::InvalidPeersPartialSig)
+        )?;
+        Ok(())
     }
 
     pub fn set_adaptor_point(&mut self, adaptor_point: Point) -> Result<&Point> {
@@ -363,6 +378,223 @@ impl SigCtx {
     }
 }
 
+/// The stored form of a [`KeyPair`]. It may hold a private key, so it has no `Debug`.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct KeyPairParts {
+    pub pub_key: Point,
+    pub prv_key: Option<Scalar>,
+}
+
+/// The stored form of a [`KeyCtx`] (ADR-0004 D3). The aggregation context is recomputed from the
+/// key shares on import, so it is not part of it.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub struct KeyCtxParts {
+    pub my_key_share: Option<KeyPairParts>,
+    pub peers_key_share: Option<KeyPairParts>,
+    pub aggregated_key: Option<KeyPairParts>,
+}
+
+/// The stored form of a [`TweakedKeyCtx`]: our private key share and the tweaked aggregation
+/// context, whose encoding keeps the tweak.
+#[derive(Clone, Eq, PartialEq)]
+pub struct TweakedKeyCtxParts {
+    pub my_prv_key: Scalar,
+    pub key_agg_ctx: KeyAggContext,
+}
+
+/// The stored form of a [`SigCtx`]. It never holds the secret nonce (ADR-0004 D3, INV-0004-03):
+/// a restored context keeps the public nonce only, so it gives the stored partial signature for
+/// the stored message and [`MultisigErrorKind::NonceReuse`] for any other.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct SigCtxParts {
+    pub tweaked_key_ctx: Option<TweakedKeyCtxParts>,
+    pub adaptor_point: MaybePoint,
+    pub my_nonce_share: Option<PubNonce>,
+    pub peers_nonce_share: Option<PubNonce>,
+    pub aggregated_nonce: Option<AggNonce>,
+    pub message: Option<TapSighash>,
+    pub my_partial_sig: Option<PartialSignature>,
+    pub peers_partial_sig: Option<PartialSignature>,
+    pub aggregated_sig: Option<AdaptorSignature>,
+}
+
+impl KeyPair {
+    const fn to_parts(&self) -> KeyPairParts {
+        KeyPairParts {
+            pub_key: self.pub_key,
+            prv_key: self.prv_key,
+        }
+    }
+
+    fn from_parts(parts: KeyPairParts) -> Result<Self> {
+        let mut key_pair = Self::from_public(parts.pub_key);
+        if let Some(prv_key) = parts.prv_key {
+            key_pair.set_prv_key(prv_key)?;
+        }
+        Ok(key_pair)
+    }
+}
+
+impl KeyCtx {
+    pub fn to_parts(&self) -> KeyCtxParts {
+        KeyCtxParts {
+            my_key_share: self.my_key_share.as_ref().map(KeyPair::to_parts),
+            peers_key_share: self.peers_key_share.as_ref().map(KeyPair::to_parts),
+            aggregated_key: self.aggregated_key.as_ref().map(KeyPair::to_parts),
+        }
+    }
+
+    /// Restores a context, checking every private key against its public key and the
+    /// aggregated key against the one recomputed from the shares.
+    pub fn from_parts(parts: KeyCtxParts) -> Result<Self> {
+        let mut ctx = Self {
+            my_key_share: parts.my_key_share.map(KeyPair::from_parts).transpose()?,
+            peers_key_share: parts.peers_key_share.map(KeyPair::from_parts).transpose()?,
+            aggregated_key: None,
+            key_agg_ctx: None,
+        };
+        if let Some(stored) = parts.aggregated_key {
+            ctx.aggregate_pub_key_shares()?;
+            if *ctx.aggregated_key()?.pub_key() != stored.pub_key {
+                return Err(MultisigErrorKind::MismatchedKeyPair);
+            }
+            if let Some(prv_key) = stored.prv_key
+                && *ctx.aggregate_prv_key_shares()? != prv_key
+            {
+                return Err(MultisigErrorKind::MismatchedKeyPair);
+            }
+        }
+        Ok(ctx)
+    }
+}
+
+impl SigCtx {
+    pub fn to_parts(&self) -> SigCtxParts {
+        SigCtxParts {
+            tweaked_key_ctx: self.tweaked_key_ctx.as_ref().map(|ctx| TweakedKeyCtxParts {
+                my_prv_key: ctx.my_prv_key,
+                key_agg_ctx: ctx.key_agg_ctx.clone(),
+            }),
+            adaptor_point: self.adaptor_point,
+            my_nonce_share: self
+                .my_nonce_pair_share
+                .as_ref()
+                .map(|n| n.pub_nonce.clone()),
+            peers_nonce_share: self.peers_nonce_share.clone(),
+            aggregated_nonce: self.aggregated_nonce.clone(),
+            message: self.message,
+            my_partial_sig: self.my_partial_sig,
+            peers_partial_sig: self.peers_partial_sig,
+            aggregated_sig: self.aggregated_sig,
+        }
+    }
+
+    /// Restores a context without a secret nonce. Values that one another determine are checked:
+    /// our key share against the aggregation context, the aggregated nonce against both shares,
+    /// both partial signatures against our message and the aggregated signature against them.
+    pub fn from_parts(parts: SigCtxParts) -> Result<Self> {
+        let tweaked_key_ctx = parts.tweaked_key_ctx.map(|p| TweakedKeyCtx {
+            my_prv_key: p.my_prv_key,
+            key_agg_ctx: p.key_agg_ctx,
+        });
+        if let Some(ctx) = &tweaked_key_ctx
+            && !ctx
+                .key_agg_ctx
+                .pubkeys()
+                .contains(&ctx.my_prv_key.base_point_mul())
+        {
+            return Err(MultisigErrorKind::MismatchedKeyPair);
+        }
+        let ctx = Self {
+            tweaked_key_ctx,
+            adaptor_point: parts.adaptor_point,
+            my_nonce_pair_share: parts.my_nonce_share.map(|pub_nonce| NoncePair {
+                pub_nonce,
+                sec_nonce: None,
+            }),
+            peers_nonce_share: parts.peers_nonce_share,
+            aggregated_nonce: parts.aggregated_nonce,
+            message: parts.message,
+            my_partial_sig: parts.my_partial_sig,
+            peers_partial_sig: parts.peers_partial_sig,
+            aggregated_sig: parts.aggregated_sig,
+        };
+        if let Some(aggregated_nonce) = &ctx.aggregated_nonce {
+            let sum = AggNonce::sum([ctx.my_nonce_share()?, ctx.peers_nonce_share()?]);
+            if sum != *aggregated_nonce {
+                return Err(MultisigErrorKind::ConflictingValue);
+            }
+        }
+        if let Some(partial_signature) = ctx.my_partial_sig {
+            let my_pub_key = ctx.tweaked_key_ctx()?.my_prv_key.base_point_mul();
+            ctx.verify_partial_sig(partial_signature, my_pub_key, ctx.my_nonce_share()?)?;
+        }
+        if let Some(partial_signature) = ctx.peers_partial_sig {
+            ctx.verify_peers_partial_sig(partial_signature)?;
+        }
+        if let (Some(stored), Some(mine), Some(peers)) = (
+            ctx.aggregated_sig,
+            ctx.my_partial_sig,
+            ctx.peers_partial_sig,
+        ) {
+            let aggregated_nonce = ctx
+                .aggregated_nonce
+                .as_ref()
+                .ok_or(MultisigErrorKind::MissingAggNonce)?;
+            let message = ctx
+                .message
+                .as_ref()
+                .ok_or(MultisigErrorKind::MissingPartialSig)?;
+            let sig: AdaptorSignature = musig2::adaptor::aggregate_partial_signatures(
+                &ctx.tweaked_key_ctx()?.key_agg_ctx,
+                aggregated_nonce,
+                ctx.adaptor_point,
+                [mine, peers],
+                message,
+            )?;
+            if sig != stored {
+                return Err(MultisigErrorKind::MismatchedSigs);
+            }
+        }
+        Ok(ctx)
+    }
+
+    /// Whether `bytes` hold either scalar of our secret nonce, or `None` if the context holds no
+    /// unused secret nonce. It lets the trade store test what it writes (INV-0004-03) without
+    /// the nonce leaving this type. It is public, and hidden from the docs, only because that test
+    /// is in the `rpc` crate, which does not see `cfg(test)` items of this one; a test-support
+    /// feature would need a `Cargo.toml` change. It returns a bool and copies nothing out.
+    #[doc(hidden)]
+    pub fn secret_nonce_occurs_in(&self, bytes: &[u8]) -> Option<bool> {
+        use musig2::BinaryEncoding as _;
+        let sec_nonce = self
+            .my_nonce_pair_share
+            .as_ref()?
+            .sec_nonce
+            .as_ref()?
+            .to_bytes();
+        // The encoding is k1, k2 and the signing public key; the scalars are the secret.
+        let found = [&sec_nonce[..32], &sec_nonce[32..64]]
+            .into_iter()
+            .any(|scalar| bytes.windows(scalar.len()).any(|w| w == scalar));
+        Some(found)
+    }
+
+    /// Fails while our nonce was made but gave no partial signature: its secret is unused, or a
+    /// sign took it and then failed. A trade must not leave `Init` in either case, since the
+    /// secret nonce is never stored, so the context could not sign after a restart
+    /// (INV-0004-03).
+    pub const fn ensure_secret_nonce_used(&self) -> Result<()> {
+        match &self.my_nonce_pair_share {
+            Some(NoncePair {
+                sec_nonce: Some(_), ..
+            }) => Err(MultisigErrorKind::UnusedSecretNonce),
+            Some(_) if self.my_partial_sig.is_none() => Err(MultisigErrorKind::UnusedSecretNonce),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub trait PointExt {
     fn to_public_key(&self) -> PublicKey;
 }
@@ -407,6 +639,8 @@ pub enum MultisigErrorKind {
     MissingAggNonce,
     #[error("nonce has already been used")]
     NonceReuse,
+    #[error("a secret nonce was made but not used")]
+    UnusedSecretNonce,
     #[error("nonce is zero")]
     ZeroNonce,
     #[error("public-private key mismatch")]
@@ -659,6 +893,208 @@ mod tests {
         assert!(
             ctx.sign_solo(random_message(), peers_prv_key).is_err(),
             "one message per context"
+        );
+        Ok(())
+    }
+
+    /// Every byte of `parts`, as a store would write them, for scanning.
+    fn stored_bytes(parts: &SigCtxParts) -> Vec<u8> {
+        use musig2::BinaryEncoding as _;
+        let mut bytes = vec![];
+        if let Some(ctx) = &parts.tweaked_key_ctx {
+            bytes.extend(ctx.my_prv_key.serialize());
+            bytes.extend(ctx.key_agg_ctx.to_bytes());
+        }
+        if let MaybePoint::Valid(point) = parts.adaptor_point {
+            bytes.extend(point.serialize());
+        }
+        for nonce in [&parts.my_nonce_share, &parts.peers_nonce_share]
+            .into_iter()
+            .flatten()
+        {
+            bytes.extend(nonce.serialize());
+        }
+        if let Some(nonce) = &parts.aggregated_nonce {
+            bytes.extend(nonce.serialize());
+        }
+        if let Some(message) = &parts.message {
+            bytes.extend(message.as_byte_array());
+        }
+        for sig in [parts.my_partial_sig, parts.peers_partial_sig]
+            .into_iter()
+            .flatten()
+        {
+            bytes.extend(sig.serialize());
+        }
+        if let Some(sig) = &parts.aggregated_sig {
+            bytes.extend(sig.to_bytes());
+        }
+        bytes
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_stored_signing_context_never_holds_the_secret_nonce() -> Result<()> {
+        // INV-0004-03: taken after the nonce is made and before it signs, when the secret
+        // exists; our key share is the positive control.
+        use musig2::BinaryEncoding as _;
+        let key_ctxs = key_ctxs()?;
+        let [ctx, _] = sig_ctxs(&key_ctxs, None, None)?;
+        let sec_nonce = ctx
+            .my_nonce_pair_share
+            .as_ref()
+            .and_then(|n| n.sec_nonce.as_ref());
+        let sec_nonce = sec_nonce
+            .ok_or(MultisigErrorKind::MissingNonceShare)?
+            .to_bytes();
+
+        let bytes = stored_bytes(&ctx.to_parts());
+        assert!(contains(
+            &bytes,
+            &key_ctxs[0].my_key_share()?.prv_key()?.serialize()
+        ));
+        // The encoding is k1, k2 and the signing public key; the scalars are the secret.
+        for secret in [&sec_nonce[..32], &sec_nonce[32..64]] {
+            assert!(!contains(&bytes, secret), "a secret nonce scalar is stored");
+        }
+        assert_eq!(ctx.secret_nonce_occurs_in(&bytes), Some(false));
+        assert_eq!(ctx.secret_nonce_occurs_in(&sec_nonce), Some(true));
+        assert_eq!(
+            ctx.secret_nonce_occurs_in(&sec_nonce[32..]),
+            Some(true),
+            "k2 alone"
+        );
+        assert!(matches!(
+            ctx.ensure_secret_nonce_used(),
+            Err(MultisigErrorKind::UnusedSecretNonce)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_nonce_that_a_failed_sign_took_counts_as_unused() -> Result<()> {
+        // INV-0004-03: `sign_partial` takes the secret nonce before the library call, so a call
+        // that fails leaves neither the nonce nor a partial signature.
+        let key_ctxs = key_ctxs()?;
+        let [mut ctx, _] = sig_ctxs(&key_ctxs, None, None)?;
+        if let Some(pair) = ctx.my_nonce_pair_share.as_mut() {
+            pair.sec_nonce = None;
+        }
+        assert!(ctx.my_partial_sig().is_err());
+        assert!(matches!(
+            ctx.ensure_secret_nonce_used(),
+            Err(MultisigErrorKind::UnusedSecretNonce)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_signing_context_signs_its_stored_message_only() -> Result<()> {
+        // INV-0004-03: the cached partial signature for the stored message, `NonceReuse` for a
+        // new one.
+        let key_ctxs = key_ctxs()?;
+        let mut ctxs = sig_ctxs(&key_ctxs, None, None)?;
+        let message = random_message();
+        sign(&mut ctxs, message)?;
+        ctxs[0].ensure_secret_nonce_used()?;
+
+        let mut restored = SigCtx::from_parts(ctxs[0].to_parts())?;
+        assert!(restored.to_parts() == ctxs[0].to_parts());
+        assert_eq!(restored.sign_partial(message)?, ctxs[0].my_partial_sig()?);
+        assert!(matches!(
+            restored.sign_partial(random_message()),
+            Err(MultisigErrorKind::NonceReuse)
+        ));
+        assert_eq!(restored.aggregated_sig()?, ctxs[0].aggregated_sig()?);
+        restored.ensure_secret_nonce_used()?;
+
+        // A restore before signing has no nonce left to sign with, which aborts the setup.
+        let [unsigned, _] = sig_ctxs(&key_ctxs, None, None)?;
+        let mut restored = SigCtx::from_parts(unsigned.to_parts())?;
+        assert!(matches!(
+            restored.sign_partial(message),
+            Err(MultisigErrorKind::NonceReuse)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_signing_context_refuses_inconsistent_parts() -> Result<()> {
+        let key_ctxs = key_ctxs()?;
+        let mut ctxs = sig_ctxs(&key_ctxs, None, None)?;
+        sign(&mut ctxs, random_message())?;
+        let other = sig_ctxs(&key_ctxs, None, None)?;
+
+        let mut parts = ctxs[0].to_parts();
+        parts.peers_nonce_share = Some(other[1].my_nonce_share()?.clone());
+        assert!(
+            SigCtx::from_parts(parts).is_err(),
+            "aggregated nonce of other shares"
+        );
+
+        let mut parts = ctxs[0].to_parts();
+        parts.message = Some(random_message());
+        assert!(
+            SigCtx::from_parts(parts).is_err(),
+            "signatures for another message"
+        );
+
+        // Before the peer's partial signature arrives, our own is checked against our message.
+        let mut ctxs = sig_ctxs(&key_ctxs, None, None)?;
+        ctxs[0].sign_partial(random_message())?;
+        SigCtx::from_parts(ctxs[0].to_parts())?;
+        let mut parts = ctxs[0].to_parts();
+        parts.message = Some(random_message());
+        assert!(
+            SigCtx::from_parts(parts).is_err(),
+            "our signature for another message"
+        );
+
+        let mut parts = ctxs[0].to_parts();
+        if let Some(ctx) = parts.tweaked_key_ctx.as_mut() {
+            ctx.my_prv_key = Scalar::random(&mut rand::rng());
+        }
+        assert!(
+            SigCtx::from_parts(parts).is_err(),
+            "key share not in the aggregate"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_key_context_equals_the_original() -> Result<()> {
+        let mut key_ctxs = key_ctxs()?;
+        let peers_prv_key = *key_ctxs[1].my_key_share()?.prv_key()?;
+        for parts in [key_ctxs[0].to_parts(), KeyCtx::default().to_parts()] {
+            assert!(KeyCtx::from_parts(parts)?.to_parts() == parts);
+        }
+        key_ctxs[0].set_peers_prv_key(peers_prv_key)?;
+        let full_key = *key_ctxs[0].aggregate_prv_key_shares()?;
+        let restored = KeyCtx::from_parts(key_ctxs[0].to_parts())?;
+        assert_eq!(*restored.aggregated_key()?.prv_key()?, full_key);
+        assert!(
+            restored.with_taproot_tweak(None)? == key_ctxs[0].with_taproot_tweak(None)?,
+            "the same tweaked context"
+        );
+
+        let mut parts = key_ctxs[0].to_parts();
+        if let Some(key) = parts.peers_key_share.as_mut() {
+            key.prv_key = Some(Scalar::random(&mut rand::rng()));
+        }
+        assert!(
+            KeyCtx::from_parts(parts).is_err(),
+            "private key of another public key"
+        );
+        let mut parts = key_ctxs[0].to_parts();
+        if let Some(key) = parts.aggregated_key.as_mut() {
+            key.pub_key = peers_prv_key.base_point_mul();
+        }
+        assert!(
+            KeyCtx::from_parts(parts).is_err(),
+            "aggregated key of other shares"
         );
         Ok(())
     }

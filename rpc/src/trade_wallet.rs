@@ -4,6 +4,7 @@ use bdk_wallet::bitcoin::{Network, Transaction, Txid};
 use futures_util::stream::BoxStream;
 use tokio::sync::MappedMutexGuard;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
+use zeroize::Zeroizing;
 
 use crate::wallet::TxConfidence;
 
@@ -23,8 +24,8 @@ pub trait TradeWallet: Send + Sync {
     /// Waits for exclusive access to the open wallet. Fails with
     /// [`WalletNotOpen`](crate::bmp_wallet_service::WalletNotOpen) until the wallet is opened.
     ///
-    /// The wait has no bound: a sync and a [`Self::publish`] hold the same lock, and the
-    /// broadcast and the wallet's database writes block the worker thread they run on (Q-18).
+    /// The wait has no bound: a sync holds the same lock, and the wallet's database writes
+    /// block the worker thread they run on (Q-18). A broadcast does not hold it (RW-13).
     async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>>;
 
     fn network(&self) -> Network;
@@ -34,9 +35,9 @@ pub trait TradeWallet: Send + Sync {
     fn tip_height(&self) -> Option<u32>;
 
     /// Broadcasts `tx`, then records it in the wallet as unconfirmed. The wallet's own inputs of
-    /// `tx` must be locked, as a trade's funding coins are. Takes the wallet lock itself, so the
-    /// caller must not hold [`Self::lock`]. Needs a multi-threaded tokio runtime, as the
-    /// broadcast blocks.
+    /// `tx` must be locked, as a trade's funding coins are. Takes the wallet lock itself to
+    /// record, not to broadcast, so the caller must not hold [`Self::lock`]. Needs a
+    /// multi-threaded tokio runtime, as the broadcast blocks.
     ///
     /// A tx the node rejects is not recorded
     /// ([`BroadcastRejected`](crate::bmp_wallet_service::BroadcastRejected)); one whose
@@ -49,4 +50,10 @@ pub trait TradeWallet: Send + Sync {
     /// The wallet's view of `txid`, updated on every sync. `None` while the wallet doesn't know
     /// the transaction.
     fn tx_confidence_stream(&self, txid: Txid) -> BoxStream<'static, Option<TxConfidence>>;
+
+    /// The key of the daemon's trade store, derived from the wallet's seed words (ADR-0004 D2).
+    /// Fails until the wallet is open; a wallet without seed words never gives one.
+    async fn trade_store_key(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+        anyhow::bail!("this trade wallet has no trade store key")
+    }
 }

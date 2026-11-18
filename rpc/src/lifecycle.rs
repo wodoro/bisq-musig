@@ -13,7 +13,8 @@ use thiserror::Error;
 pub mod exit_code {
     pub const OK: u8 = 0;
     pub const FAILURE: u8 = 1;
-    /// A data format this build refuses (ADR-0004 D9). Reserved: no store exists yet.
+    /// A data format this build refuses (ADR-0004 D9). Reserved: the trade store opens with the
+    /// wallet, after the start, so a refused schema fails the trade calls with `STORE_FAILURE`.
     pub const DATA_FORMAT_REFUSED: u8 = 65;
     /// Another daemon holds the data directory.
     pub const DATA_DIR_IN_USE: u8 = 75;

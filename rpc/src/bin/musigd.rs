@@ -16,10 +16,11 @@ use futures_util::never::Never;
 use rpc::auth::{self, AuthToken, BindPolicy, Cookie, InstanceId};
 use rpc::bmp_wallet_service::{BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl};
 use rpc::chain_backend::CoreRpcChain;
-use rpc::chain_engine::{ChainEngine, MemoryOutbox};
+use rpc::chain_engine::ChainEngine;
 use rpc::daemon::{self, DaemonImpl, DaemonWallet, Services};
 use rpc::lifecycle::{self, DataDir, DataDirError, OwnerWatch, exit_code};
 use rpc::server::{MusigImpl, WalletImpl, trades_allowed_on};
+use rpc::trade_store::{STORE_FILE, StoreOutbox};
 use rpc::wallet::WalletServiceImpl;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -37,10 +38,14 @@ struct Cli {
     #[arg(short, long, default_value_t = 50051)]
     port: u16,
 
-    /// Directory of the daemon's lock and cookie files, created owner-only. One daemon per
-    /// directory: a second one exits with code 75. After binding the port, musigd writes
-    /// musigd.cookie here with the port, its pid, a random instance id and the token that every
-    /// call must send as `authorization: Bearer <token>`.
+    /// Directory of the daemon's lock and cookie files and of its trade store, created
+    /// owner-only. One daemon per directory: a second one exits with code 75. After binding the
+    /// port, musigd writes musigd.cookie here with the port, its pid, a random instance id and the
+    /// token that every call must send as `authorization: Bearer <token>`. With --wallet-dir the
+    /// trades and the chain engine's outbox are kept here in musig_trades.db3, encrypted with a
+    /// key from the wallet's seed words, which opens once the wallet is open; until then every
+    /// MuSig call is UNAVAILABLE. Keep one data directory per wallet: a store belongs to the
+    /// wallet whose seed words opened it.
     #[arg(long)]
     data_dir: PathBuf,
 
@@ -66,7 +71,7 @@ struct Cli {
     /// Directory holding the BMP wallet database. When set, the bisq2-facing wallet.Wallet
     /// service is served from a BMPWallet in this directory. The wallet itself is opened (or
     /// created) by the client through the OpenOrCreateWallet RPC, which carries the wallet
-    /// password, so no password is taken on the command line.
+    /// password, so no password is taken on the command line. Trades are kept in --data-dir.
     #[arg(long)]
     wallet_dir: Option<PathBuf>,
 
@@ -109,6 +114,7 @@ const DEFAULT_CHAIN_WATCH_SECS: u64 = 10;
 async fn core_rpc_chain_engine(
     rpc_client: &Arc<BitcoinCoreClient>,
     network: Network,
+    outbox: Arc<StoreOutbox>,
 ) -> Result<Arc<ChainEngine>, Failure> {
     let core = Arc::new(CoreRpcChain::new(Arc::clone(rpc_client)));
     let node_network = core
@@ -125,14 +131,11 @@ async fn core_rpc_chain_engine(
         .await
         .map_err(|e| Failure::other(format!("--chain-watch: {e}")))?
         .height;
-    info!(
-        base_height,
-        "Chain engine on Bitcoin Core RPC; its outbox is not persisted."
-    );
+    info!(base_height, "Chain engine on Bitcoin Core RPC.");
     Ok(Arc::new(ChainEngine::new(
         Arc::clone(&core) as _,
         core,
-        Arc::new(MemoryOutbox::default()),
+        outbox,
         base_height,
     )))
 }
@@ -143,6 +146,7 @@ async fn with_chain_watch(
     musig: MusigImpl,
     cli: &Cli,
     rpc_client: &Arc<BitcoinCoreClient>,
+    outbox: Arc<StoreOutbox>,
 ) -> Result<(MusigImpl, Option<JoinHandle<()>>), Failure> {
     if !cli.chain_watch {
         if trades_allowed_on(cli.wallet_network) {
@@ -159,7 +163,7 @@ async fn with_chain_watch(
             "--chain-watch needs a --wallet-poll-secs of at least 1",
         ));
     }
-    let engine = core_rpc_chain_engine(rpc_client, cli.wallet_network).await?;
+    let engine = core_rpc_chain_engine(rpc_client, cli.wallet_network, outbox).await?;
     let (musig, driver) = musig.with_chain_engine(engine, Duration::from_secs(secs));
     Ok((musig, Some(driver)))
 }
@@ -413,11 +417,17 @@ async fn serve(
         if !trades_allowed_on(cli.wallet_network) {
             warn!(
                 network = %cli.wallet_network,
-                "MuSig trades are disabled on this network until open trades survive a restart."
+                "MuSig trades are disabled on this network: the daemon is not ready for real funds."
             );
         }
-        let musig = MusigImpl::with_trade_wallet(Arc::clone(service) as _);
-        with_chain_watch(musig, &cli, &rpc_client).await?
+        // In the locked data directory, so that one daemon per directory is also one writer of
+        // the store (ADR-0004 D2, INV-0004-15): the store opens only after `DataDir::lock`.
+        let outbox = Arc::new(StoreOutbox::default());
+        let dir = data_dir.path().to_owned();
+        info!(store = %dir.join(STORE_FILE).display(), "Trades are kept in the trade store.");
+        let musig = MusigImpl::with_trade_wallet(Arc::clone(service) as _)
+            .with_trade_store(dir, Arc::clone(&outbox));
+        with_chain_watch(musig, &cli, &rpc_client, outbox).await?
     } else {
         warn!("No --wallet-dir given: the MuSig trade service will refuse every trade.");
         if cli.chain_watch {

@@ -17,13 +17,14 @@ use anyhow::{Context as _, bail, ensure};
 use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
 use bdk_wallet::bitcoin::address::NetworkUnchecked;
 use bdk_wallet::bitcoin::hashes::Hash as _;
+use bdk_wallet::bitcoin::hex::DisplayHex as _;
 use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, OutPoint, Psbt, Script, Transaction, Txid, Weight, Witness,
     consensus,
 };
 use chain::CBFScanner;
 use protocol::receiver::Receiver;
-use rpc::auth::{AuthToken, BearerAuth, InstanceId};
+use rpc::auth::{AuthToken, BearerAuth, COOKIE_FILE, Cookie, InstanceId};
 use rpc::bmp_wallet_service::{BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl};
 use rpc::chain_backend::CoreRpcChain;
 use rpc::chain_engine::{ChainEngine, MemoryOutbox};
@@ -39,11 +40,11 @@ use rpc::pb::musigd::{GetInfoRequest, Readiness};
 use rpc::pb::musigrpc::musig_client::MusigClient;
 use rpc::pb::musigrpc::{
     CloseTradeRequest, CustomCloseTradeRequest, CustomPayoutPsbt, CustomPayoutPsbtRequest,
-    DepositPsbt, DepositTxSignatureRequest, NonceSharesMessage, NonceSharesRequest,
-    PartialSignaturesMessage, PartialSignaturesRequest, PubKeySharesRequest, PubKeySharesResponse,
-    PublishDepositTxRequest, ReceiverAddressAndAmount, Role, SubscribeTradeChainStatusRequest,
-    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, TradeChainStatus,
-    TradeOutputSpend, TxConfirmationStatus,
+    DepositPsbt, DepositTxSignatureRequest, GetTradeStatusRequest, NonceSharesMessage,
+    NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest, PubKeySharesRequest,
+    PubKeySharesResponse, PublishDepositTxRequest, ReceiverAddressAndAmount, Role,
+    SubscribeTradeChainStatusRequest, SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest,
+    TradeChainStatus, TradeOutputSpend, TradeStatus, TxConfirmationStatus,
 };
 use rpc::server::MusigImpl;
 use rpc::trade_wallet::TradeWallet as _;
@@ -57,6 +58,8 @@ use wallet::chain_data_source::ChainDataSource;
 
 const PASSWORD: &str = "Trade-Passw0rd";
 const TRADE_ID: &str = "e2e-trade-1";
+/// A trade whose setup a kill aborts.
+const SETUP_ID: &str = "e2e-setup-killed";
 
 const FUNDING: Amount = Amount::from_sat(10_000_000);
 const TRADE_AMOUNT: Amount = Amount::from_sat(1_000_000);
@@ -175,8 +178,29 @@ struct Daemon {
     musig: MusigClient<AuthChannel>,
     wallet: WalletClient<AuthChannel>,
     info: DaemonClient<AuthChannel>,
-    server: JoinHandle<Result<(), tonic::transport::Error>>,
-    sync: JoinHandle<rpc::wallet::Result<futures_util::never::Never>>,
+    runner: Runner,
+}
+
+/// What serves a daemon's services.
+enum Runner {
+    /// Tasks of this test's runtime.
+    Tasks {
+        server: JoinHandle<Result<(), tonic::transport::Error>>,
+        sync: JoinHandle<rpc::wallet::Result<futures_util::never::Never>>,
+    },
+    /// A musigd process, killed when dropped.
+    Musigd(#[expect(dead_code, reason = "held to be killed on drop")] Musigd),
+}
+
+/// A musigd process. Dropping it kills the process (SIGKILL), so that none outlives the test.
+struct Musigd(std::process::Child);
+
+impl Drop for Musigd {
+    fn drop(&mut self) {
+        // Both fail only for a process that is gone already.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 impl Daemon {
@@ -220,8 +244,72 @@ impl Daemon {
             musig: MusigClient::new(channel.clone()),
             info: DaemonClient::new(channel.clone()),
             wallet: WalletClient::new(channel),
-            server,
-            sync,
+            runner: Runner::Tasks { server, sync },
+        })
+    }
+
+    /// The musigd binary on `dir`, as bisq2 runs it: the data directory (lock, cookie, trade
+    /// store) in `dir/data`, the wallet in `dir/wallet`, the bitcoind credentials in a file, a
+    /// port the daemon picks and names in its cookie, and every call with the cookie's token.
+    /// Compact block filters from the node's P2P port and the chain engine on its RPC. Its output
+    /// goes to a `musigd-<n>.log` in `dir`.
+    async fn musigd(env: &TestEnv, dir: &Path) -> anyhow::Result<Self> {
+        static STARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let peer = env.p2p_socket_addr().context("bitcoind has no P2P port")?;
+        let data_dir = dir.join("data");
+        let credentials = dir.join("bitcoind.credentials");
+        std::fs::write(
+            &credentials,
+            format!("bitcoin:{}", env.bitcoin_rpc_password()),
+        )?;
+        let start = STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let log_path = dir.join(format!("musigd-{start}.log"));
+        let log = std::fs::File::create(&log_path)?;
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_musigd"))
+            .args(["--port", "0", "--data-dir"])
+            .arg(&data_dir)
+            .args([
+                "--bitcoin-rpc-url",
+                &format!("http://127.0.0.1:{}", env.bitcoin_rpc_port()),
+            ])
+            .arg("--bitcoin-rpc-credentials-file")
+            .arg(&credentials)
+            .arg("--wallet-dir")
+            .arg(dir.join("wallet"))
+            .args(["--wallet-network", "regtest"])
+            .args(["--wallet-peer", &peer.to_string()])
+            .args(["--wallet-poll-secs", "1", "--chain-watch"])
+            // Every request and response body, which is logged below `info`, so that the log
+            // scan of INV-0004-18 sees them, whatever the shell or CI sets.
+            .env("RUST_LOG", "info,rpc=trace,musigd=trace")
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()?;
+        let mut musigd = Musigd(child);
+        let pid = musigd.0.id();
+        // A killed daemon leaves its cookie behind: only the one this process wrote counts.
+        let cookie = wait_for("musigd to write its cookie", || {
+            let exited = musigd.0.try_wait();
+            let (cookie_path, log_path) = (data_dir.join(COOKIE_FILE), log_path.clone());
+            async move {
+                if let Some(status) = exited? {
+                    bail!("musigd exited with {status}; see {}", log_path.display());
+                }
+                Ok(Cookie::read(&cookie_path)
+                    .ok()
+                    .filter(|cookie| cookie.pid == pid))
+            }
+        })
+        .await?;
+        let channel = Channel::from_shared(format!("http://127.0.0.1:{}", cookie.port))?
+            .connect()
+            .await?;
+        let channel = InterceptedService::new(channel, BearerAuth::new(&cookie.token));
+        Ok(Self {
+            musig: MusigClient::new(channel.clone()),
+            info: DaemonClient::new(channel.clone()),
+            wallet: WalletClient::new(channel),
+            runner: Runner::Musigd(musigd),
         })
     }
 
@@ -314,8 +402,10 @@ impl Daemon {
     }
 
     fn stop(self) {
-        self.server.abort();
-        self.sync.abort();
+        if let Runner::Tasks { server, sync } = self.runner {
+            server.abort();
+            sync.abort();
+        }
     }
 }
 
@@ -1404,8 +1494,8 @@ async fn trade_rpcs_without_an_open_wallet_fail_precondition() -> anyhow::Result
     Ok(())
 }
 
-/// Trade state is memory-only, so a restart after the deposit is published would strand it:
-/// until that changes, no real coins may enter a trade.
+/// The daemon is not ready for real funds yet (see `trades_allowed_on`), so no real coins may
+/// enter a trade.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trades_are_refused_on_mainnet_even_with_an_open_wallet() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1690,5 +1780,584 @@ async fn a_cbf_wallet_follows_a_batch_of_101_blocks() -> anyhow::Result<()> {
         }
     })
     .await?;
+    Ok(())
+}
+
+/// A trade on two musigd processes, each killed (SIGKILL) and started again at every stored phase
+/// of the trade (ADR-0004, RP-03): a setup is aborted, a signed trade goes on from its store, and
+/// the chain engine watches it again, also for blocks mined while the daemon was down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trade_goes_on_across_kills_of_both_daemons() -> anyhow::Result<()> {
+    trade_across_kills(Ending::Cooperative).await
+}
+
+/// As above, but the seller force-closes while the buyer's daemon is down, and the Swap Tx is
+/// mined before either daemon is back: the buyer's restarted daemon closes on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_after_a_restart()
+-> anyhow::Result<()> {
+    trade_across_kills(Ending::SwapOnChain).await
+}
+
+/// The two traders' daemons, each with a temporary directory holding its data and wallet
+/// directories and its logs.
+struct Traders {
+    dirs: [tempfile::TempDir; 2],
+    seller: Option<Daemon>,
+    buyer: Option<Daemon>,
+}
+
+/// One of [`Traders`].
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    Seller,
+    Buyer,
+}
+
+impl Traders {
+    fn new() -> anyhow::Result<Self> {
+        let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+        for dir in &dirs {
+            std::fs::create_dir(dir.path().join("wallet"))?;
+        }
+        Ok(Self {
+            dirs,
+            seller: None,
+            buyer: None,
+        })
+    }
+
+    fn daemon(&mut self, side: Side) -> anyhow::Result<&mut Daemon> {
+        match side {
+            Side::Seller => self.seller.as_mut(),
+            Side::Buyer => self.buyer.as_mut(),
+        }
+        .with_context(|| format!("the {side:?} daemon is down"))
+    }
+
+    fn kill(&mut self, side: Side) {
+        let daemon = match side {
+            Side::Seller => self.seller.take(),
+            Side::Buyer => self.buyer.take(),
+        };
+        drop(daemon);
+    }
+
+    /// Starts the daemon of `side` and opens its wallet. Its trade calls are `UNAVAILABLE`
+    /// until then, as the trade store opens with the wallet (INV-0004-19).
+    async fn start(&mut self, env: &TestEnv, side: Side) -> anyhow::Result<&mut Daemon> {
+        let dir = self.dirs[side as usize].path().to_owned();
+        let mut daemon = Daemon::musigd(env, &dir).await?;
+        let locked = trade_status(&mut daemon, TRADE_ID)
+            .await
+            .expect_err("the trade store is locked until the wallet is open");
+        assert_reason(&locked, Reason::StoreLocked);
+        daemon.open_wallet().await?;
+        match side {
+            Side::Seller => self.seller = Some(daemon),
+            Side::Buyer => self.buyer = Some(daemon),
+        }
+        self.daemon(side)
+    }
+
+    /// Kills both daemons and starts them again: the status of `trade_id` on each is as before.
+    async fn kill_and_restart_both(&mut self, env: &TestEnv, trade_id: &str) -> anyhow::Result<()> {
+        for side in [Side::Seller, Side::Buyer] {
+            let before = trade_status(self.daemon(side)?, trade_id).await?;
+            self.kill(side);
+            let after = trade_status(self.start(env, side).await?, trade_id).await?;
+            assert_eq!(after, before, "{side:?}: {trade_id} as before the kill");
+        }
+        Ok(())
+    }
+}
+
+async fn trade_status(daemon: &mut Daemon, trade_id: &str) -> Result<TradeStatus, tonic::Status> {
+    Ok(daemon
+        .musig
+        .get_trade_status(GetTradeStatusRequest {
+            trade_id: trade_id.to_owned(),
+        })
+        .await?
+        .into_inner())
+}
+
+/// Waits for the wallet of `daemon` to hold `confirmed` and lock nothing.
+async fn wait_for_free_balance(daemon: &mut Daemon, confirmed: Amount) -> anyhow::Result<()> {
+    wait_for("the wallet's coins to be confirmed and free", || {
+        let mut wallet = daemon.wallet.clone();
+        async move {
+            let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+            Ok((b.confirmed == confirmed.to_sat() && b.locked == 0).then_some(()))
+        }
+    })
+    .await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario, best read top to bottom"
+)]
+async fn trade_across_kills(ending: Ending) -> anyhow::Result<()> {
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new()?;
+    for side in [Seller, Buyer] {
+        let address = t.start(&env, side).await?.new_address().await?;
+        env.fund_address(&address, FUNDING)?;
+    }
+    env.mine_block()?;
+    for side in [Seller, Buyer] {
+        wait_for_free_balance(t.daemon(side)?, FUNDING).await?;
+    }
+    let trade_fee_receiver = ReceiverAddressAndAmount {
+        address: env.new_address()?.to_string(),
+        amount: TRADE_FEE.to_sat(),
+    };
+    let init = |trade_id: &str, role: Role| PubKeySharesRequest {
+        trade_id: trade_id.to_owned(),
+        my_role: role.into(),
+    };
+
+    // --- A setup killed after GetNonceShares is aborted, and its coins are released ---
+    let seller_keys = t
+        .daemon(Seller)?
+        .musig
+        .init_trade(init(SETUP_ID, Role::SellerAsMaker));
+    let seller_keys = seller_keys.await?.into_inner();
+    let buyer_keys = t
+        .daemon(Buyer)?
+        .musig
+        .init_trade(init(SETUP_ID, Role::BuyerAsTaker));
+    let buyer_keys = buyer_keys.await?.into_inner();
+    for (side, peers_keys) in [(Seller, &buyer_keys), (Buyer, &seller_keys)] {
+        let request = NonceSharesRequest {
+            trade_id: SETUP_ID.to_owned(),
+            ..nonce_shares_request(peers_keys, &trade_fee_receiver)
+        };
+        let daemon = t.daemon(side)?;
+        daemon.musig.get_nonce_shares(request).await?;
+        assert_eq!(daemon.balance().await?.locked, FUNDING.to_sat(), "{side:?}");
+        assert_eq!(trade_status(daemon, SETUP_ID).await?.status, "setup");
+        t.kill(side);
+        let daemon = t.start(&env, side).await?;
+        let status = trade_status(daemon, SETUP_ID).await?;
+        assert_eq!((status.status.as_str(), status.state_seq), ("aborted", 0));
+        let err = daemon
+            .musig
+            .init_trade(init(SETUP_ID, Role::SellerAsMaker))
+            .await
+            .expect_err("an aborted trade id is not reused");
+        assert_reason(&err, Reason::SetupAborted);
+        let err = daemon
+            .musig
+            .get_nonce_shares(NonceSharesRequest {
+                trade_id: SETUP_ID.to_owned(),
+                ..nonce_shares_request(peers_keys, &trade_fee_receiver)
+            })
+            .await
+            .expect_err("an aborted trade goes no further");
+        assert_reason(&err, Reason::SetupAborted);
+        wait_for_free_balance(daemon, FUNDING).await?;
+    }
+
+    // --- The trade up to SignDepositTx, killed: it goes on from its store ---
+    let seller_keys = t
+        .daemon(Seller)?
+        .musig
+        .init_trade(init(TRADE_ID, Role::SellerAsMaker));
+    let seller_keys = seller_keys.await?.into_inner();
+    let buyer_keys = t
+        .daemon(Buyer)?
+        .musig
+        .init_trade(init(TRADE_ID, Role::BuyerAsTaker));
+    let buyer_keys = buyer_keys.await?.into_inner();
+    let seller_nonces = t
+        .daemon(Seller)?
+        .musig
+        .get_nonce_shares(nonce_shares_request(&buyer_keys, &trade_fee_receiver))
+        .await?
+        .into_inner();
+    let buyer_nonces = t
+        .daemon(Buyer)?
+        .musig
+        .get_nonce_shares(nonce_shares_request(&seller_keys, &trade_fee_receiver))
+        .await?
+        .into_inner();
+    let redirection_receivers: Vec<ReceiverAddressAndAmount> =
+        Receiver::compute_receivers_from_shares(
+            vec![(env.new_address()?, 1.0)],
+            seller_nonces.redirection_amount_msat,
+            PREPARED_TX_FEE_RATE,
+        )
+        .context("no redirection receivers")?
+        .iter()
+        .map(|r| ReceiverAddressAndAmount {
+            address: r.address.to_string(),
+            amount: r.amount.to_sat(),
+        })
+        .collect();
+    let partial_sigs_request = |peers_nonce_shares: &NonceSharesMessage| PartialSignaturesRequest {
+        trade_id: TRADE_ID.to_owned(),
+        peers_nonce_shares: Some(peers_nonce_shares.clone()),
+        redirection_receivers: redirection_receivers.clone(),
+        buyer_ready_to_release: false,
+    };
+    let seller_sigs = t
+        .daemon(Seller)?
+        .musig
+        .get_partial_signatures(partial_sigs_request(&buyer_nonces))
+        .await?
+        .into_inner();
+    let buyer_sigs = t
+        .daemon(Buyer)?
+        .musig
+        .get_partial_signatures(partial_sigs_request(&seller_nonces))
+        .await?
+        .into_inner();
+    let sign_request = |peers: &PartialSignaturesMessage| DepositTxSignatureRequest {
+        trade_id: TRADE_ID.to_owned(),
+        peers_partial_signatures: Some(peers.clone()),
+    };
+    let seller_deposit_psbt = t
+        .daemon(Seller)?
+        .musig
+        .sign_deposit_tx(sign_request(&buyer_sigs))
+        .await?
+        .into_inner();
+    let buyer_deposit_psbt = t
+        .daemon(Buyer)?
+        .musig
+        .sign_deposit_tx(sign_request(&seller_sigs))
+        .await?
+        .into_inner();
+    let seller_status = trade_status(t.daemon(Seller)?, TRADE_ID).await?;
+    assert_eq!(seller_status.status, "live");
+    assert_eq!(seller_status.state, "Deposit");
+    assert!(seller_status.state_seq >= 1);
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    // The funding coins are still reserved, and a retried SignDepositTx answers the same.
+    for (side, inputs, peers_sigs, psbt) in [
+        (
+            Seller,
+            half_psbt_inputs(&seller_nonces)?,
+            &buyer_sigs,
+            &seller_deposit_psbt,
+        ),
+        (
+            Buyer,
+            half_psbt_inputs(&buyer_nonces)?,
+            &seller_sigs,
+            &buyer_deposit_psbt,
+        ),
+    ] {
+        let daemon = t.daemon(side)?;
+        wait_for("the wallet to sync after the restart", || {
+            let mut wallet = daemon.wallet.clone();
+            async move {
+                let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+                Ok((b.locked > 0).then_some(()))
+            }
+        })
+        .await?;
+        assert_reserved(daemon, &inputs, &format!("{side:?}")).await?;
+        let again = daemon
+            .musig
+            .sign_deposit_tx(sign_request(peers_sigs))
+            .await?
+            .into_inner();
+        assert_eq!(
+            &again, psbt,
+            "{side:?}: a retried SignDepositTx after a kill"
+        );
+    }
+
+    // --- PublishDepositTx on the restarted taker; the deposit is mined while both are down ---
+    let deposit_txid: Txid = seller_sigs
+        .contractual_tx_ids
+        .as_ref()
+        .context("missing contractual txids")?
+        .deposit_tx_id
+        .parse()?;
+    t.daemon(Buyer)?
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(seller_deposit_psbt),
+        })
+        .await?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    wait_for("deposit tx in the mempool", || {
+        let found = rpc.get_mempool_entry(&deposit_txid).is_ok();
+        async move { Ok(found.then_some(())) }
+    })
+    .await?;
+    t.kill(Seller);
+    t.kill(Buyer);
+    // Two blocks, so that the deposit is below the tip a restarted engine starts from.
+    env.mine_blocks(2)?;
+    for side in [Seller, Buyer] {
+        // RP-03: the restarted engine watches the trade from below its own base height, so it
+        // finds the deposit in the block mined while the daemon was down.
+        let daemon = t.start(&env, side).await?;
+        let mut statuses = daemon
+            .musig
+            .subscribe_trade_chain_status(SubscribeTradeChainStatusRequest {
+                trade_id: TRADE_ID.to_owned(),
+            })
+            .await?
+            .into_inner();
+        let status = next_chain_status_with(&mut statuses, "the deposit, confirmed", |s| {
+            s.deposit_confirmations >= 1
+        })
+        .await?;
+        assert_eq!(status.deposit_tx_id, deposit_txid.to_byte_array());
+    }
+    let deposit_tx: Transaction =
+        consensus::deserialize(&rpc.get_raw_transaction_info(&deposit_txid, None)?.hex)?;
+    let payout = |value: Amount| {
+        let vout = deposit_tx.output.iter().position(|o| o.value == value)?;
+        Some(OutPoint::new(deposit_txid, u32::try_from(vout).ok()?))
+    };
+    let buyer_payout = payout(TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).context("no buyer payout")?;
+    let seller_payout = payout(SELLERS_SECURITY_DEPOSIT).context("no seller payout")?;
+
+    // --- Message E: the buyer releases its Swap Tx partial signature, then both are killed ---
+    let buyer_release = t
+        .daemon(Buyer)?
+        .musig
+        .get_partial_signatures(PartialSignaturesRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_nonce_shares: None,
+            redirection_receivers: vec![],
+            buyer_ready_to_release: true,
+        })
+        .await?
+        .into_inner();
+    t.daemon(Seller)?
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: buyer_release
+                .swap_tx_input_partial_signature
+                .clone()
+                .context("buyer must release swap sig")?,
+            seller_ready_to_release: false,
+        })
+        .await?;
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    for side in [Seller, Buyer] {
+        let status = trade_status(t.daemon(side)?, TRADE_ID).await?;
+        assert_eq!(status.state, "BuyerReadyToRelease", "{side:?}");
+    }
+    // The call that hands over the buyer's Swap Tx partial signature gives the same answer
+    // after a kill: the restored context signs its stored message only (INV-0004-03).
+    let again = t
+        .daemon(Buyer)?
+        .musig
+        .get_partial_signatures(PartialSignaturesRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_nonce_shares: None,
+            redirection_receivers: vec![],
+            buyer_ready_to_release: true,
+        })
+        .await?
+        .into_inner();
+    assert_eq!(
+        again, buyer_release,
+        "a retried release of message E after a kill"
+    );
+    let close_request = |peers_prv_key_share: Option<Vec<u8>>| CloseTradeRequest {
+        trade_id: TRADE_ID.to_owned(),
+        my_output_peers_prv_key_share: peers_prv_key_share,
+        swap_tx: None,
+        penalty_tx_fee_rate: None,
+    };
+
+    // --- Message F: the seller's key share, answered the same after a kill ---
+    let release_request = SwapTxSignatureRequest {
+        trade_id: TRADE_ID.to_owned(),
+        swap_tx_input_peers_partial_signature: vec![],
+        seller_ready_to_release: true,
+    };
+    let seller_release = t
+        .daemon(Seller)?
+        .musig
+        .sign_swap_tx(release_request.clone())
+        .await?
+        .into_inner();
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    assert_eq!(
+        trade_status(t.daemon(Seller)?, TRADE_ID).await?.state,
+        "SellerReadyToRelease"
+    );
+    let again = t
+        .daemon(Seller)?
+        .musig
+        .sign_swap_tx(release_request)
+        .await?
+        .into_inner();
+    assert_eq!(again, seller_release, "a retried release after a kill");
+
+    if ending == Ending::SwapOnChain {
+        t.kill(Buyer);
+        // The seller force-closes after message F, as when message G never comes.
+        let forced = t
+            .daemon(Seller)?
+            .musig
+            .close_trade(close_request(None))
+            .await?
+            .into_inner();
+        let swap_tx: Transaction = consensus::deserialize(
+            &forced
+                .swap_tx
+                .context("a forced close returns the Swap Tx")?,
+        )?;
+        let swap_txid = swap_tx.compute_txid();
+        wait_for("the Swap Tx in the mempool", || {
+            let found = rpc.get_mempool_entry(&swap_txid).is_ok();
+            async move { Ok(found.then_some(())) }
+        })
+        .await?;
+        t.kill(Seller);
+        env.mine_blocks(2)?;
+        let buyer = t.start(&env, Buyer).await?;
+        let utxo = wait_for_utxo(buyer, buyer_payout).await?;
+        assert_eq!(
+            utxo.amount,
+            (TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).to_sat(),
+            "the restarted buyer's daemon closed on the Swap Tx and imported its payout key"
+        );
+        let status = wait_for("the buyer's trade closed", || {
+            let mut buyer = buyer.musig.clone();
+            async move {
+                let status = buyer
+                    .get_trade_status(GetTradeStatusRequest {
+                        trade_id: TRADE_ID.to_owned(),
+                    })
+                    .await?
+                    .into_inner();
+                Ok((status.state == "TradeClosed:Forced").then_some(status))
+            }
+        })
+        .await?;
+        t.kill(Buyer);
+        let after = trade_status(t.start(&env, Buyer).await?, TRADE_ID).await?;
+        assert_eq!(after, status, "the close survives a kill");
+        let seller = trade_status(t.start(&env, Seller).await?, TRADE_ID).await?;
+        assert_eq!(seller.state, "TradeClosed:Forced");
+        return Ok(());
+    }
+
+    // --- Message G and both closes, then both are killed ---
+    let buyer_close = t
+        .daemon(Buyer)?
+        .musig
+        .close_trade(close_request(
+            seller_release.peer_output_prv_key_share.clone(),
+        ))
+        .await?
+        .into_inner();
+    let seller_close = t
+        .daemon(Seller)?
+        .musig
+        .close_trade(close_request(buyer_close.peer_output_prv_key_share.clone()))
+        .await?
+        .into_inner();
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    for (side, payout, value) in [
+        (Seller, seller_payout, SELLERS_SECURITY_DEPOSIT),
+        (Buyer, buyer_payout, TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT),
+    ] {
+        let daemon = t.daemon(side)?;
+        let status = trade_status(daemon, TRADE_ID).await?;
+        assert_eq!(status.state, "TradeClosed:Cooperative", "{side:?}");
+        let utxo = wait_for_utxo(daemon, payout).await?;
+        assert_eq!(utxo.amount, value.to_sat(), "{side:?} payout after a kill");
+    }
+    // Both closes, retried with the same input after the kill, answer as before.
+    let buyer_again = t
+        .daemon(Buyer)?
+        .musig
+        .close_trade(close_request(
+            seller_release.peer_output_prv_key_share.clone(),
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(
+        buyer_again, buyer_close,
+        "a retried buyer close after a kill"
+    );
+    let seller_again = t
+        .daemon(Seller)?
+        .musig
+        .close_trade(close_request(buyer_close.peer_output_prv_key_share.clone()))
+        .await?
+        .into_inner();
+    assert_eq!(
+        seller_again, seller_close,
+        "a retried seller close after a kill"
+    );
+
+    // INV-0004-18: no daemon log of the whole run holds the wallet password or a key share, in
+    // hex or as the JSON array of numbers that an unredacted bytes field is logged as. Messages
+    // are logged as pretty JSON, so the scan runs on the log without its whitespace.
+    let shares: Vec<Vec<u8>> = [
+        &seller_release.peer_output_prv_key_share,
+        &buyer_close.peer_output_prv_key_share,
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect();
+    assert_eq!(shares.len(), 2, "both shares were released");
+    let needles: Vec<String> = shares
+        .iter()
+        .flat_map(|share| {
+            let numbers: Vec<String> = share.iter().map(u8::to_string).collect();
+            [
+                share.to_lower_hex_string(),
+                format!("[{}]", numbers.join(",")),
+            ]
+        })
+        .chain([PASSWORD.to_owned()])
+        .collect();
+    let mut logs = 0;
+    let mut all_logs = String::new();
+    for dir in &t.dirs {
+        for file in std::fs::read_dir(dir.path())? {
+            let path = file?.path();
+            if !path.to_string_lossy().ends_with(".log") {
+                continue;
+            }
+            logs += 1;
+            let log: String = std::fs::read_to_string(&path)?
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            assert!(
+                log.contains("Sendingresponse"),
+                "{} has no response line",
+                path.display()
+            );
+            for needle in &needles {
+                assert!(
+                    !log.contains(needle.as_str()),
+                    "{} holds the password or a key share",
+                    path.display()
+                );
+            }
+            all_logs.push_str(&log);
+        }
+    }
+    // The positive control: the shares went through the logged requests and responses, as
+    // redacted fields.
+    for field in ["myOutputPeersPrvKeyShare", "peerOutputPrvKeyShare"] {
+        assert!(
+            all_logs.contains(&format!("\"{field}\":\"<redacted>\"")),
+            "no logged message carries {field}"
+        );
+    }
+    assert!(logs >= 2, "the logs of both daemons were read");
     Ok(())
 }

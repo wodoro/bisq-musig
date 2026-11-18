@@ -295,6 +295,8 @@ struct Registry {
     dropped_txs: BTreeMap<String, BTreeMap<Txid, String>>,
     /// The queued txs whose resubmissions did not reach the network, block after block.
     refusals: BTreeMap<Txid, Refusal>,
+    /// Restored entries to submit at the next sync, without waiting for a new block.
+    resubmit_due: bool,
 }
 
 /// A queued tx that the node refused at the last `blocks` resubmissions in a row.
@@ -491,8 +493,28 @@ impl ChainEngine {
     /// one of its inputs, is final, and is resubmitted once per block before. Never waits for a
     /// sync.
     pub fn enqueue(&self, entry: &OutboxEntry) -> Result<(), ChainApiError> {
-        let tx = entry.submission.main_tx();
+        // The put waits for the disk, so it runs before the registry is locked, which every
+        // sync and status read needs. A resubmission in between sends the tx before its watch
+        // is armed, which is what the caller is about to do anyway.
+        self.outbox.put(entry.clone())?;
+        self.arm(&mut self.registry(), entry);
+        Ok(())
+    }
+
+    /// Has the entries an earlier run left in the outbox watched as [`Self::enqueue`] does, and
+    /// submitted at the next sync. Call it once their trades are tracked, so that each competing
+    /// spend is matched on the script of the output it spends.
+    pub fn restore(&self, entries: &[OutboxEntry]) {
         let mut registry = self.registry();
+        for entry in entries {
+            self.arm(&mut registry, entry);
+        }
+        registry.resubmit_due |= !entries.is_empty();
+    }
+
+    /// Watches the tx of `entry` and each of its inputs from the next sync.
+    fn arm(&self, registry: &mut Registry, entry: &OutboxEntry) {
+        let tx = entry.submission.main_tx();
         // Never below the engine's base: a watch at 0 would make the next sync scan from
         // genesis.
         let start_height = registry
@@ -508,7 +530,6 @@ impl ChainEngine {
             .first()
             .map(|o| o.script_pubkey.clone())
             .unwrap_or_default();
-        self.outbox.put(entry.clone())?;
         registry.pending.push((
             WatchKey::Txid(entry.txid()),
             Watch {
@@ -533,7 +554,6 @@ impl ChainEngine {
                 true,
             ));
         }
-        Ok(())
     }
 
     pub fn is_queued(&self, txid: Txid) -> bool {
@@ -636,7 +656,8 @@ impl ChainEngine {
         // Published before the resubmission, whose calls may take long: observing the chain
         // never waits for a broadcast.
         let events = self.publish_statuses(scan, &report, oracle);
-        if tip != scan.resubmitted_at {
+        let due = std::mem::take(&mut self.registry().resubmit_due);
+        if tip != scan.resubmitted_at || due {
             self.resubmit(&scan.watcher).await;
             scan.resubmitted_at = tip;
             // What the resubmission dropped, or saw refused again, shows at once.

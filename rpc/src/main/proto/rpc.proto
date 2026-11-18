@@ -26,6 +26,10 @@ service Musig {
   // re-derived from the blocks at every sync, so a reorg shows as fewer confirmations or a spend
   // gone. The latest snapshot comes at once. FAILED_PRECONDITION without a chain engine.
   rpc SubscribeTradeChainStatus (SubscribeTradeChainStatusRequest) returns (stream TradeChainStatus);
+
+  // The trade as the daemon holds it (ADR-0004 D7), with no secret, for a client to compare with
+  // its own view after either side restarted. NOT_FOUND for a trade the daemon never stored.
+  rpc GetTradeStatus (GetTradeStatusRequest) returns (TradeStatus);
 }
 
 // TODO: Same as 'trade.TradeRole' from Bisq2 protos (minus 'UNSPECIFIED' variant, which should probably be added):
@@ -139,6 +143,32 @@ message SubscribeTradeChainStatusRequest {
   string tradeId = 1;
 }
 
+message GetTradeStatusRequest {
+  string tradeId = 1;
+}
+
+message TradeStatus {
+  string tradeId = 1;
+  // "setup" until SignDepositTx is committed, "live" from then on (closed trades included),
+  // "degraded" for a live trade that a restart left unwatched or with a stored tx that does not
+  // load and is not sent (see the daemon log), "aborted" for a setup that a restart ended, or
+  // "unloadable" for a stored trade whose record does not load.
+  // An aborted or unloadable trade has no state, and every other call on it is
+  // FAILED_PRECONDITION. New values may be added.
+  string status = 2;
+  // The trade state's stable name, as the store keeps it: Init, Deposit, BuyerReadyToRelease,
+  // SellerReadyToRelease, CustomPayoutSigned, BuyersWarning, SellersWarning,
+  // TradeClosed:Cooperative, TradeClosed:Forced, TradeClosed:Custom, TradeClosed:BuyersRedirect,
+  // TradeClosed:SellersRedirect, TradeClosed:BuyersClaim, TradeClosed:SellersClaim or
+  // TradeClosed:Penalty.
+  string state = 3;
+  // Empty, or ConflictingWarning, Reorged or StaleStore (ADR-0004 D6).
+  string errorState = 4;
+  // The number of times the trade was committed to the store: it goes up with every stored
+  // change and survives restarts. 0 while nothing is committed, and always without a store.
+  uint64 stateSeq = 5;
+}
+
 // Every message is a complete snapshot (ADR-0005 D5). It carries no raw tx and no key material.
 // Txids are 32 bytes in the byte order of the tx encoding (rust-bitcoin's `Txid::to_byte_array`),
 // the reverse of the hex that block explorers show.
@@ -154,8 +184,9 @@ message TradeChainStatus {
   repeated string alerts = 5;
   // Goes up by one with every changed snapshot of the trade, within one run of the daemon.
   uint64 revision = 6;
-  // Reserved for ADR-0005 D5: 7 for `daemonRunId` (the `instance_id` of ADR-0009 `GetInfo`) and
-  // 8 for the trade's `stateSeq` (ADR-0004 store, WP-03), so a client can tell a new daemon run.
+  // Reserved for ADR-0005 D5: 7 for `daemonRunId` (the `instance_id` of ADR-0009 `GetInfo`), so
+  // a client can tell a new daemon run, and 8 for the trade's `stateSeq`, which `GetTradeStatus`
+  // gives for now: a snapshot is sent on chain changes only, so a `stateSeq` in it would lag.
 }
 
 // A confirmed spend of one of the trade's watched outputs.
