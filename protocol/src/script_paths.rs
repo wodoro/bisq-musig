@@ -80,7 +80,9 @@ fn multisig_script(buyer_pub_key: &XOnlyPublicKey, seller_pub_key: &XOnlyPublicK
         .into_script()
 }
 
-fn claim_script(pub_key: &XOnlyPublicKey, lock_time: relative::LockTime) -> ScriptBuf {
+/// The claim leaf of an escrow, `<leaf key> OP_CHECKSIGVERIFY <claim lock> OP_CSV`, which the
+/// script-path claim spends (ADR-0001 D5).
+pub fn claim_script(pub_key: &XOnlyPublicKey, lock_time: relative::LockTime) -> ScriptBuf {
     // Comes from miniscript policy: format!("and(pk({pub_key}),older({lock_time}))")
     // which compiles to miniscript: format!("and_v(v:pk({pub_key}),older({lock_time}))")
     script::Builder::new()

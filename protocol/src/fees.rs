@@ -349,7 +349,6 @@ pub fn bump_target(policy: BumpPolicy, input: &BumpInput) -> FeeRate {
 /// target or the backend refused it for its fee, and at most once per interval (D4 (d)).
 /// `blocks_since_bump` is `None` for a tx never bumped, which is bumped at once: a tx refused at
 /// its first broadcast does not wait for an interval that has not started.
-// TODO(WP-06): no caller yet; the per-block bump driver calls it.
 pub fn should_bump(
     policy: BumpPolicy,
     paid: FeeRate,

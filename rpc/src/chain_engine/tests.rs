@@ -141,6 +141,7 @@ async fn the_deposit_status_counts_confirmations_and_falls_back_on_a_reorg() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     assert_eq!(
         f.engine.broadcast(entry).await.unwrap(),
@@ -242,6 +243,7 @@ async fn a_tx_is_in_the_outbox_before_it_is_submitted() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     let outcome = f.engine.broadcast(entry.clone()).await.unwrap();
     assert_eq!(outcome, BroadcastOutcome::Unknown("timeout".to_owned()));
@@ -267,6 +269,7 @@ async fn an_invalid_tx_leaves_the_outbox() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.engine.broadcast(entry).await.unwrap();
     assert_eq!(f.outbox.entries(), vec![]);
@@ -340,12 +343,14 @@ async fn an_invalid_package_keeps_its_parent_queued_alone_until_it_is_invalid_to
             child: child.clone(),
         },
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.chain
         .script_outcome(Some(BroadcastOutcome::Invalid("bad child".to_owned())));
     f.engine.broadcast(entry.clone()).await.unwrap();
     let alone = OutboxEntry {
         submission: Submission::Single(parent.clone()),
+        package_fee: None,
         ..entry
     };
     assert_eq!(f.outbox.entries(), vec![alone]);
@@ -439,6 +444,7 @@ async fn an_outbox_entry_whose_input_another_tx_spent_for_good_is_dropped() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.engine.enqueue(&entry).unwrap();
     assert_eq!(f.chain.submissions(), vec![], "enqueued, not submitted");
@@ -465,6 +471,7 @@ async fn a_dropped_tx_is_alerted_once_and_no_more_once_a_block_holds_it() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.chain
         .script_outcome(Some(BroadcastOutcome::Invalid("bad sig".to_owned())));
@@ -495,6 +502,7 @@ async fn a_queued_tx_the_peer_got_mined_before_leaves_the_outbox_unsubmitted() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(custom_payout),
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.engine.enqueue(&entry).unwrap();
     f.chain.mine();
@@ -514,6 +522,7 @@ async fn a_tx_queued_at_a_tip_that_a_reorg_replaced_is_seen_in_the_block_below_i
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.engine.enqueue(&entry).unwrap();
     f.chain.disconnect(2);
@@ -598,6 +607,7 @@ async fn a_tx_queued_before_the_first_sync_is_not_scanned_for_below_the_base_hei
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     engine.enqueue(&entry).unwrap();
     engine.sync(&NO_KEYS).await.unwrap();
@@ -654,6 +664,7 @@ async fn every_submission_finds_its_tx_in_the_outbox_and_each_block_gets_one() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     engine.broadcast(entry).await.unwrap();
     let submissions = || *broadcaster.submissions.lock().unwrap();
@@ -702,6 +713,7 @@ async fn a_broadcaster_that_never_answers_ends_as_unknown_and_the_next_block_is_
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     assert_eq!(
         engine.broadcast(entry.clone()).await.unwrap(),
@@ -774,6 +786,7 @@ async fn queued_txs_are_resubmitted_together_not_one_wait_after_another() {
                 trade_id: TRADE.to_owned(),
                 submission: Submission::Single(tx(&[spent], 200 + u64::from(marker), false)),
                 parent_fee_rate: None,
+                package_fee: None,
             };
             engine.enqueue(&entry).unwrap();
         }
@@ -827,6 +840,7 @@ async fn the_status_is_published_before_a_slow_resubmission() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     engine.enqueue(&entry).unwrap();
     let mut statuses = engine.subscribe(TRADE);
@@ -902,6 +916,8 @@ async fn a_chain_source_that_never_answers_fails_the_sync_and_the_status_says_it
         trade_models: Arc::default(),
         trade_wallet: None,
         durable: Arc::default(),
+        fee_estimator: Arc::default(),
+        memory: crate::chain_driver::DriverMemory::default(),
     };
     let status = || engine.subscribe(TRADE).borrow().clone().unwrap();
     let stale = |s: &TradeChainStatus| s.alerts.iter().any(|a| a == STALE_ALERT);
@@ -936,6 +952,7 @@ async fn a_resubmission_the_network_calls_invalid_is_dropped_with_a_lasting_aler
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.engine.enqueue(&entry).unwrap();
     f.chain
@@ -961,6 +978,7 @@ async fn a_tx_refused_block_after_block_is_alerted_until_the_node_takes_it() {
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.engine.enqueue(&entry).unwrap();
     let refused = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains("was refused"));
@@ -1000,6 +1018,7 @@ async fn a_tx_only_handed_to_peers_and_in_no_block_is_alerted_after_the_final_de
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     f.engine.enqueue(&entry).unwrap();
     let alerted = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains("handed to peers"));
@@ -1020,10 +1039,11 @@ async fn a_tx_only_handed_to_peers_and_in_no_block_is_alerted_after_the_final_de
 }
 
 #[tokio::test]
-async fn a_timelocked_tx_on_a_p2p_backend_is_alerted_until_wp06_decides() {
+async fn a_timelocked_tx_on_a_p2p_backend_is_alerted_like_a_refused_one() {
     // A P2P backend gives no `NotYetValid`: a tx whose lock has not ended is fetched or not like
-    // any other, so it is alerted on after FINAL_DEPTH blocks although nothing is wrong. No
-    // timelocked tx is queued yet; the Claim Tx (WP-06) must exempt itself or flip this test.
+    // any other, so it is alerted on after FINAL_DEPTH blocks. The chain driver queues its
+    // timelocked txs, the Claim and the Redirect Tx, only from their first valid tip, so the
+    // alert means a tx queued too early.
     let mut timelocked = tx(
         &[OutPoint::new(Txid::from_byte_array([60; 32]), 0)],
         300,
@@ -1043,6 +1063,7 @@ async fn a_timelocked_tx_on_a_p2p_backend_is_alerted_until_wp06_decides() {
             trade_id: TRADE.to_owned(),
             submission: Submission::Single(timelocked.clone()),
             parent_fee_rate: None,
+            package_fee: None,
         };
         f.engine.enqueue(&entry).unwrap();
         f.chain.script_outcome(Some(outcome));
@@ -1127,7 +1148,7 @@ async fn a_peer_warning_is_alerted_as_unanswered_while_its_escrow_is_unspent() {
     f.engine.track(TRADE, f.trade.clone());
     f.chain.mine_with(vec![f.deposit.clone()]);
     f.chain.mine_with(vec![warning.clone()]);
-    let unanswered = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains("does not answer"));
+    let unanswered = |s: &TradeChainStatus| s.alerts.iter().any(|a| a.contains("not answered yet"));
     assert!(unanswered(&status(&f).await));
     // The peer's Claim (or an answer) spends the escrow: nothing is due any more.
     let claim = tx(&[OutPoint::new(warning.compute_txid(), 0)], 90, false);
@@ -1168,7 +1189,7 @@ async fn an_escrow_the_peer_takes_is_an_alert_and_the_answer_is_none() {
     let claimed = format!("Claim Tx {}", claim.compute_txid());
     assert!(alerts.iter().any(|a| a.contains(&claimed)), "{alerts:?}");
     assert!(
-        !alerts.iter().any(|a| a.contains("does not answer")),
+        !alerts.iter().any(|a| a.contains("not answered yet")),
         "no answer is due any more: {alerts:?}"
     );
 
@@ -1223,6 +1244,7 @@ async fn only_an_invalid_outcome_takes_an_entry_out_of_the_outbox() {
             trade_id: TRADE.to_owned(),
             submission: Submission::Single(f.deposit.clone()),
             parent_fee_rate: None,
+            package_fee: None,
         };
         f.engine.broadcast(entry.clone()).await.unwrap();
         f.chain.mine();
@@ -1245,6 +1267,7 @@ async fn a_subscriber_that_never_reads_holds_nothing_up_and_a_new_one_gets_the_l
         trade_id: TRADE.to_owned(),
         submission: Submission::Single(f.deposit.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     assert!(f.engine.broadcast(entry).await.unwrap().reached_network());
     let late = f.engine.subscribe(TRADE);

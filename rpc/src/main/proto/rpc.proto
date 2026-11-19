@@ -16,10 +16,17 @@ service Musig {
 
   rpc SignSwapTx (SwapTxSignatureRequest) returns (SwapTxSignatureResponse);
 
+  // Closes the trade and sends its closing tx, if it has one (RW-24). With a chain engine the tx
+  // is queued in the same step and resubmitted at every block until it is final. Without one
+  // (neither --chain-watch nor, on regtest, compact block filters with --wallet-peer) it is sent
+  // once per call: after an error whose outcome is unknown, the client must call again with the
+  // same request, or nothing sends the tx.
   rpc CloseTrade (CloseTradeRequest) returns (CloseTradeResponse);
 
   rpc SignCustomPayoutTx (CustomPayoutPsbtRequest) returns (CustomPayoutPsbt);
 
+  // Closes the trade with the Custom Payout Tx and sends it, by the retry contract of CloseTrade
+  // (RW-24): queued and resubmitted with a chain engine, sent once per call without one.
   rpc CustomCloseTrade (CustomCloseTradeRequest) returns (CustomCloseTradeResponse);
 
   // Posts the trader's own Warning Tx (RW-31, ADR-0003 D4 (b)): the trade moves to its own
@@ -35,8 +42,9 @@ service Musig {
   // Custom Payout Tx), CHAIN_BACKEND_UNAVAILABLE while the node gives no relay floor,
   // INSUFFICIENT_FUNDS when the wallet cannot fund a child that is needed, FEES_TOO_HIGH
   // (retryable) when the child would pass the spend cap and the Warning Tx alone pays less than
-  // the relay floor (the fee market may allow it later), and FAILED_PRECONDITION without a chain
-  // engine (--chain-watch). After the change, a backend that does not take the tx gives
+  // the relay floor (the fee market may allow it later), TRADE_DEGRADED for a degraded trade, and
+  // FAILED_PRECONDITION without a chain engine (--chain-watch, or compact block filters with
+  // --wallet-peer on regtest). After the change, a backend that does not take the tx gives
   // BROADCAST_FAILED (maybe applied) with its txid: the trade is in its own Warning state and the
   // tx stays queued. A retry whose queued entry is gone because the Warning Tx is in a block
   // answers with it alone.
@@ -54,15 +62,16 @@ service Musig {
   // outside [250, 250000] sat/kwu, and for one whose package would pass the spend cap, a quarter
   // of what the tx spends (ADR-0003 D4 (d); field targetFeeRate: the same request fails again, a
   // lower target is needed), FEE_TOO_LOW for a target below the node's relay floor,
-  // ILLEGAL_STATE for a tx not posted (this daemon posts no Redirect Tx yet) or not queued,
-  // TX_ALREADY_CONFIRMED for one in a block, INPUTS_SPENT once another tx spent its inputs,
-  // INSUFFICIENT_FUNDS when the wallet cannot fund the child, FAILED_PRECONDITION without a chain
-  // engine (--chain-watch). After the change, BROADCAST_FAILED (maybe applied) when the backend
-  // does not take the new package, which stays queued: with the child's txid when the node took
-  // the parent alone, as it does when it refuses the replacement. ILLEGAL_STATE with the child's
-  // txid when the node called the child invalid and the daemon dropped it, the tx staying queued
-  // alone; a replay is ILLEGAL_STATE too then, and once the tx left the queue other than by
-  // confirming.
+  // ILLEGAL_STATE for a tx not posted or not queued, and for a Redirect Tx (the chain driver sends
+  // it, BumpFee bumps none yet), TX_ALREADY_CONFIRMED for one in a block, INPUTS_SPENT once
+  // another tx spent its inputs, INSUFFICIENT_FUNDS when the wallet cannot fund the child,
+  // TRADE_DEGRADED for a degraded trade, FAILED_PRECONDITION without a chain engine
+  // (--chain-watch, or compact block filters with --wallet-peer on regtest). After the change,
+  // BROADCAST_FAILED (maybe applied) when the backend does not take the new package, which stays
+  // queued: with the child's txid when the node took the parent alone, as it does when it refuses
+  // the replacement. ILLEGAL_STATE with the child's txid when the node called the child invalid
+  // and the daemon dropped it, the tx staying queued alone; a replay is ILLEGAL_STATE too then,
+  // and once the tx left the queue other than by confirming.
   rpc BumpFee (BumpFeeRequest) returns (BumpFeeResponse);
 
   // The chain status of a trade as the daemon's chain engine sees it (ADR-0005 D5): a snapshot,
@@ -74,8 +83,9 @@ service Musig {
   // its own view after either side restarted. NOT_FOUND for a trade the daemon never stored.
   rpc GetTradeStatus (GetTradeStatusRequest) returns (TradeStatus);
 
-  // The client's fee estimate (ADR-0003 D1), the source of the daemon's fee rate ranges and a
-  // lower bound of the PublishWarningTx target (a BumpFee target is the client's own). Not a
+  // The client's fee estimate (ADR-0003 D1), the source of the daemon's fee rate ranges, a lower
+  // bound of the PublishWarningTx target (a BumpFee target is the client's own), and the market
+  // input of the targets of the txs the chain driver sends on a forced close. Not a
   // trade step: the latest observation wins (while the held value is fresh, a push observed
   // before it or one already stale is ignored, the later arrival wins a tie), and a retry is a
   // new push. The estimate is fresh for 30 minutes from
@@ -247,8 +257,10 @@ message GetTradeStatusRequest {
 message TradeStatus {
   string tradeId = 1;
   // "setup" until SignDepositTx is committed, "live" from then on (closed trades included),
-  // "degraded" for a live trade that a restart left unwatched or with a stored tx that does not
-  // load and is not sent (see the daemon log), "aborted" for a setup that a restart ended, or
+  // "degraded" for a live trade that a restart left unwatched, with a stored tx that does not
+  // load and is not sent, or with locks that miss this binary's margins (see the daemon log): it
+  // is answered with its stored txs, and every step that signs or releases a key share is
+  // TRADE_DEGRADED; "aborted" for a setup that a restart ended, or
   // "unloadable" for a stored trade whose record does not load.
   // An aborted or unloadable trade has no state, and every other call on it is
   // FAILED_PRECONDITION. New values may be added.

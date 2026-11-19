@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bdk_wallet::bitcoin::OutPoint;
+use chain::observe::Submission;
 use protocol::chain_watch::FINAL_DEPTH;
 use protocol::state::{TradeErrorState, TradeState};
 use tonic::Status;
@@ -26,7 +27,7 @@ use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::bmp_wallet_service::WalletNotOpen;
-use crate::chain_engine::ChainEngine;
+use crate::chain_engine::{ChainEngine, OutboxEntry};
 use crate::error::{self, DaemonError, Reason};
 use crate::protocol::{TradeModel, TradeModelMemoryStore, TradeModelStore as _};
 use crate::trade_store::{RowStatus, StoreError, StoreOutbox, TradeRow, TradeStore, blocking};
@@ -152,6 +153,8 @@ impl DurableTrades {
         let store = Arc::new(blocking(|| TradeStore::open(dir, &key)).map_err(fail)?);
         drop(key);
         let all_loaded = blocking(|| self.reload(&store, models, wallet)).map_err(fail)?;
+        let mut queued = vec![];
+        let mut all_entries_loaded = true;
         if let Some(outbox) = &self.outbox {
             let restored = blocking(|| outbox.attach(Arc::clone(&store))).map_err(fail)?;
             if let Some(engine) = self.engine.get() {
@@ -162,11 +165,13 @@ impl DurableTrades {
                 damaged = restored.damaged.len(),
                 "Outbox entries restored."
             );
-            let mut degraded = lock(&self.degraded);
-            degraded.extend(restored.damaged);
+            all_entries_loaded = restored.damaged.is_empty();
+            lock(&self.degraded).extend(restored.damaged);
+            queued = restored.entries;
         }
-        if all_loaded {
-            release_stray_coin_locks(models, wallet).await;
+        lock_queued_child_coins(&queued, wallet).await;
+        if all_loaded && all_entries_loaded {
+            release_stray_coin_locks(models, &queued, wallet).await;
         }
         *lock(&self.store) = Some(store);
         *lock(&self.open_failure) = None;
@@ -210,6 +215,13 @@ impl DurableTrades {
                         if !self.track(&model) {
                             lock(&self.degraded).insert(trade_id.clone());
                             all_loaded = false;
+                        }
+                        if !model.fits_network_margins() {
+                            warn!(
+                                trade_id,
+                                "The trade's locks miss this binary's margins: degraded."
+                            );
+                            lock(&self.degraded).insert(trade_id.clone());
                         }
                         lock(&self.committed).insert(
                             trade_id.clone(),
@@ -271,6 +283,11 @@ impl DurableTrades {
                 false
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_degraded_for_test(&self, trade_id: &str) {
+        lock(&self.degraded).insert(trade_id.to_owned());
     }
 
     /// Whether a served trade lacks a part of its defence since the reload; `GetTradeStatus`
@@ -519,15 +536,61 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Releases every wallet coin lock that no reloaded trade's deposit spends. Only a trade's half
-/// deposit locks coins (`psbt::reserve_inputs`), so a lock without a trade is left by a setup that
-/// a restart aborted (INV-0004-04); a lock of any other kind, such as a reserved fee-bump coin,
-/// must not be added without changing this sweep. It fails closed: if the inputs of one trade
-/// cannot be read, its coins cannot be told from stray ones, so nothing is released. A wallet
-/// that is busy or fails is left as it is.
-async fn release_stray_coin_locks(models: &TradeModelMemoryStore, wallet: &dyn TradeWallet) {
+/// Locks again the wallet coins that the child of a queued package spends besides its parent, as
+/// a stop between the enqueue and the lock, or a lock that failed, leaves such a coin selectable
+/// by a later trade or send, which would keep the child from being mined. Locking a coin again
+/// changes nothing. A wallet that is busy or fails is left as it is; the coin is then tried at
+/// the next open.
+async fn lock_queued_child_coins(queued: &[OutboxEntry], wallet: &dyn TradeWallet) {
+    let coins: BTreeSet<OutPoint> = queued
+        .iter()
+        .filter_map(|entry| match &entry.submission {
+            Submission::Package { parent, child } => Some((parent.compute_txid(), child)),
+            _ => None,
+        })
+        .flat_map(|(parent, child)| {
+            child
+                .input
+                .iter()
+                .map(|input| input.previous_output)
+                .filter(move |coin| coin.txid != parent)
+        })
+        .collect();
+    if coins.is_empty() {
+        return;
+    }
+    let Ok(mut wallet) = wallet.lock().await else {
+        return;
+    };
+    for coin in coins {
+        if wallet.is_utxo_locked(coin) {
+            continue;
+        }
+        match wallet.lock_utxo(coin) {
+            Ok(()) => info!(%coin, "Coin of a queued CPFP child locked again."),
+            Err(e) => warn!(%coin, error = %e, "A coin of a queued CPFP child is not locked."),
+        }
+    }
+}
+
+/// Releases every wallet coin lock that neither a reloaded trade's deposit nor a queued outbox
+/// entry spends. A trade's half deposit locks coins (`psbt::reserve_inputs`), and so does the
+/// CPFP child of a Warning Tx, which stays queued until it is final; a lock without either is
+/// left by a setup that a restart aborted (INV-0004-04), or by a child that left the outbox. A
+/// lock of any other kind must not be added without changing this sweep. It fails closed: if the
+/// inputs of one trade cannot be read, or an outbox entry did not load, its coins cannot be told
+/// from stray ones, so nothing is released. A wallet that is busy or fails is left as it is.
+async fn release_stray_coin_locks(
+    models: &TradeModelMemoryStore,
+    queued: &[OutboxEntry],
+    wallet: &dyn TradeWallet,
+) {
     let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
-    let mut owned = BTreeSet::<OutPoint>::new();
+    let mut owned: BTreeSet<OutPoint> = queued
+        .iter()
+        .flat_map(|entry| entry.submission.txs())
+        .flat_map(|tx| tx.input.iter().map(|input| input.previous_output))
+        .collect();
     for model in &models {
         let inputs = match model.lock() {
             Ok(model) => model
@@ -564,8 +627,7 @@ async fn release_stray_coin_locks(models: &TradeModelMemoryStore, wallet: &dyn T
 pub(crate) mod tests {
     use std::path::Path;
 
-    use bdk_wallet::bitcoin::{Network, Transaction, Txid};
-    use chain::observe::Submission;
+    use bdk_wallet::bitcoin::{Amount, Network, Transaction, Txid};
     use futures_util::StreamExt as _;
     use futures_util::stream::BoxStream;
     use protocol::state::ClosureType;
@@ -573,7 +635,7 @@ pub(crate) mod tests {
     use wallet::protocol_wallet_api::ProtocolWalletApi;
 
     use super::*;
-    use crate::chain_engine::{ChainEngine, OutboxEntry};
+    use crate::chain_engine::ChainEngine;
     use crate::protocol::Role;
     use crate::protocol::trade_tests::{TestWallet, Trade};
     use crate::trade_wallet::TradeWalletGuard;
@@ -766,6 +828,7 @@ pub(crate) mod tests {
             trade_id: seller_id.clone(),
             submission: Submission::Single(deposit.clone()),
             parent_fee_rate: None,
+            package_fee: None,
         })?;
         let store = run.durable.store().expect("open");
         drop(run);
@@ -1298,6 +1361,7 @@ pub(crate) mod tests {
             trade_id: trade.seller.model.trade_id().to_owned(),
             submission: Submission::Single(deposit.clone()),
             parent_fee_rate: None,
+            package_fee: None,
         };
         let run = Run::new(dir.path(), &chain);
         run.durable.open(&run.models, &wallet).await?;
@@ -1325,6 +1389,123 @@ pub(crate) mod tests {
         let outbox = StoreOutbox::default();
         let restored = outbox.attach(Arc::new(TradeStore::open(dir.path(), &[7; 32])?))?;
         assert_eq!(restored.entries, vec![]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_open_keeps_the_coins_of_queued_cpfp_children_locked_and_fails_closed() -> Result<()>
+    {
+        // A CPFP child stays queued until it is final, so its wallet coin is not a stray lock;
+        // with an entry that does not load, no lock can be told apart, so none is released.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up(true)?;
+        let mut test_wallet = TestWallet::funded(0);
+        let child_coin = test_wallet.add_confirmed_coin(Amount::from_sat(40_000))?;
+        let stray_coin = test_wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+        let wallet = StoreWallet::new(test_wallet);
+        let parent = trade.seller.model.my_warning_tx()?.tx;
+        let child = Transaction {
+            version: bdk_wallet::bitcoin::transaction::Version(3),
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: [OutPoint::new(parent.compute_txid(), 1), child_coin]
+                .into_iter()
+                .map(|previous_output| bdk_wallet::bitcoin::TxIn {
+                    previous_output,
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![],
+        };
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(&trade.seller.model)?;
+        run.engine.enqueue(&OutboxEntry {
+            trade_id: trade.seller.model.trade_id().to_owned(),
+            submission: Submission::Package { parent, child },
+            parent_fee_rate: None,
+            package_fee: None,
+        })?;
+        drop(run);
+        let lock_both = |w: &mut TradeWalletGuard<'_>| -> Result<()> {
+            w.lock_utxo(child_coin)?;
+            w.lock_utxo(stray_coin)?;
+            Ok(())
+        };
+        lock_both(&mut wallet.lock().await?)?;
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        let locked = wallet.lock().await?.list_locked_utxos();
+        assert!(locked.contains(&child_coin), "the queued child's coin");
+        assert!(!locked.contains(&stray_coin), "a stray lock is released");
+        // A lock lost between the enqueue and the lock is set again at the next open.
+        drop(run);
+        wallet.lock().await?.unlock_utxo(child_coin)?;
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        assert!(
+            wallet.lock().await?.is_utxo_locked(child_coin),
+            "the queued child's coin is locked again"
+        );
+        run.durable
+            .store()
+            .expect("open")
+            .execute_for_test(&format!(
+                "INSERT INTO outbox (txid, trade_id, entry) VALUES (x'{}', 'other', x'ff')",
+                "09".repeat(32)
+            ))?;
+        drop(run);
+        lock_both(&mut wallet.lock().await?)?;
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        let locked = wallet.lock().await?.list_locked_utxos();
+        assert!(
+            locked.contains(&stray_coin),
+            "nothing released with a damaged entry"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_trade_whose_locks_miss_the_margins_of_this_binary_is_served_degraded() -> Result<()>
+    {
+        // Carry-over (a), ADR-0004 D3: the record keeps its own lock bounds but not the margins
+        // of the running binary's policy (a claim lock of 3 blocks on regtest, which needs 4),
+        // so it loads, is watched, and is degraded; a trade within the margins is not.
+        use protocol::timelocks::{NetworkProfile, TimelockParams, TimingPolicy};
+        let short = NetworkProfile {
+            timelocks: TimelockParams {
+                warning: 5,
+                redirect: 1,
+                claim: 3,
+            },
+            timing: TimingPolicy {
+                swap_margin: 2,
+                g_wait: 1,
+                response_margin: 1,
+                message_grace: 1,
+            },
+        };
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up_with_profile(true, short)?;
+        let healthy = Trade::set_up(false)?;
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(&trade.seller.model)?;
+        run.durable.commit(&healthy.seller.model)?;
+        drop(run);
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        let id = trade.seller.model.trade_id();
+        assert!(run.models.get_trade_model(id).is_some(), "loaded");
+        assert!(run.engine.is_tracking(id), "watched");
+        assert!(run.durable.is_degraded(id));
+        assert!(!run.durable.is_degraded(healthy.seller.model.trade_id()));
         Ok(())
     }
 }

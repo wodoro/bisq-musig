@@ -210,4 +210,6 @@ message OutboxEntry {
   bytes tx = 2;
   optional bytes child = 3;
   optional uint64 parent_fee_rate = 4;
+  // Sats that parent and child pay in fees together, for a package.
+  optional uint64 package_fee = 5;
 }

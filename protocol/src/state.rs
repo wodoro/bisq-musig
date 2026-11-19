@@ -76,12 +76,13 @@ impl TradeState {
     ];
 
     pub fn precedes_for_buyer(self, new_state: Self) -> bool {
-        use ClosureType::{BuyersClaim, Cooperative, Custom, Forced, SellersRedirect};
-        use TradeState::{SellerReadyToRelease, TradeClosed};
+        use ClosureType::{BuyersClaim, Cooperative, Custom, Forced, Penalty, SellersRedirect};
+        use TradeState::{BuyersWarning, SellerReadyToRelease, TradeClosed};
 
         match (self, new_state) {
             (_, SellerReadyToRelease)
             | (SellerReadyToRelease, _)
+            | (BuyersWarning, TradeClosed(Penalty))
             | (TradeClosed(Cooperative), TradeClosed(BuyersClaim))
             | (TradeClosed(Forced | Custom), TradeClosed(SellersRedirect | BuyersClaim)) => false,
             _ => self.precedes(new_state),
@@ -90,10 +91,11 @@ impl TradeState {
 
     pub fn precedes_for_seller(self, new_state: Self) -> bool {
         use ClosureType::{BuyersRedirect, Cooperative, Custom, Forced, Penalty, SellersClaim};
-        use TradeState::{BuyerReadyToRelease, CustomPayoutSigned, TradeClosed};
+        use TradeState::{BuyerReadyToRelease, CustomPayoutSigned, SellersWarning, TradeClosed};
 
         match (self, new_state) {
             (BuyerReadyToRelease, TradeClosed(_))
+            | (SellersWarning, TradeClosed(Penalty))
             | (CustomPayoutSigned, TradeClosed(Forced))
             | (TradeClosed(Cooperative), TradeClosed(SellersClaim))
             | (TradeClosed(Forced), TradeClosed(Penalty | SellersClaim))
@@ -129,7 +131,9 @@ impl TradeState {
             TradeClosed(ClosureType::SellersRedirect) => &[BuyersWarning, FORCED, CUSTOM],
             TradeClosed(ClosureType::BuyersClaim) => &[BuyersWarning, COOP, FORCED, CUSTOM],
             TradeClosed(ClosureType::SellersClaim) => &[SellersWarning, COOP, FORCED, CUSTOM],
-            TradeClosed(ClosureType::Penalty) => &[COOP, FORCED, CUSTOM],
+            // A trader in the peer's Warning state that received the peer's key share late
+            // closes when its Penalty Tx confirms (ADR-0004 D6).
+            TradeClosed(ClosureType::Penalty) => &[BuyersWarning, SellersWarning, COOP, FORCED, CUSTOM],
         }
     }
 
@@ -152,7 +156,7 @@ impl TradeState {
             Self::TradeClosed(ClosureType::SellersRedirect) /* -*/ => 0x059f, // .. .1.1 1..1 1111
             Self::TradeClosed(ClosureType::BuyersClaim) /*     -*/ => 0x09df, // .. 1..1 11.1 1111
             Self::TradeClosed(ClosureType::SellersClaim) /*    -*/ => 0x11ef, // .1 ...1 111. 1111
-            Self::TradeClosed(ClosureType::Penalty) /*         -*/ => 0x21cf, // 1. ...1 11.. 1111
+            Self::TradeClosed(ClosureType::Penalty) /*         -*/ => 0x21ff, // 1. ...1 1111 1111
         }
     }
 }
@@ -222,10 +226,8 @@ impl TradeState {
 /// evidence (ADR-0004 D6). Only [`Self::ConflictingWarning`] moves the state, once, to
 /// [`TradeState::conflicting_warning_target`]; the others never move it.
 ///
-/// Stored, reloaded and reported only, so far: no daemon code sets an error state yet, and none
-/// refuses an action because of one (INV-0004-10).
-// TODO(WP-06): The chain watcher sets these from its evidence and, in the same change, the model
-//  refuses our Warning Tx and a Custom Payout signature while one is set (INV-0004-10).
+/// The daemon's chain driver sets them from its evidence, and while one is set the model refuses
+/// our Warning Tx and a Custom Payout signature (INV-0004-10).
 #[expect(clippy::exhaustive_enums)]
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum TradeErrorState {
@@ -325,8 +327,10 @@ const TRADE_STATE_TRANSITION_GRAPH: &str = r#"digraph transitions {
     "CustomPayoutSigned" -> "TradeClosed\n(Custom)"
     "BuyersWarning" -> "TradeClosed\n(SellersRedirect)"
     "BuyersWarning" -> "TradeClosed\n(BuyersClaim)"
+    "BuyersWarning" -> "TradeClosed\n(Penalty)" [color=red]
     "SellersWarning" -> "TradeClosed\n(BuyersRedirect)"
     "SellersWarning" -> "TradeClosed\n(SellersClaim)"
+    "SellersWarning" -> "TradeClosed\n(Penalty)" [color=green3]
     "TradeClosed\n(Cooperative)" -> "TradeClosed\n(BuyersClaim)" [color=red]
     "TradeClosed\n(Cooperative)" -> "TradeClosed\n(SellersClaim)" [color=green3]
     "TradeClosed\n(Cooperative)" -> "TradeClosed\n(Penalty)"
@@ -530,10 +534,13 @@ mod tests {
             BuyersClaim, BuyersRedirect, Cooperative, Custom, Forced, Penalty, SellersClaim,
             SellersRedirect,
         };
-        use TradeState::{BuyersWarning, SellerReadyToRelease, TradeClosed};
+        use TradeState::{BuyersWarning, SellerReadyToRelease, SellersWarning, TradeClosed};
         let (buyer, seller) = (true, false);
         let edges = [
             (SellerReadyToRelease, BuyersWarning, &[seller][..]),
+            // The peer's key share came late, in the peer's Warning state.
+            (BuyersWarning, TradeClosed(Penalty), &[seller]),
+            (SellersWarning, TradeClosed(Penalty), &[buyer]),
             (TradeClosed(Forced), TradeClosed(SellersRedirect), &[seller]),
             (TradeClosed(Forced), TradeClosed(BuyersClaim), &[seller]),
             (TradeClosed(Forced), TradeClosed(Penalty), &[buyer]),
@@ -635,12 +642,14 @@ mod tests {
         penalty: TradeState,
     }
 
-    /// The cases of INV-0001-21 (b) and (d) that the daemon cannot take yet, which keep the chain
-    /// watcher from answering a peer's Warning Tx (`chain_watch::ANSWERS_PEER_WARNINGS`, pinned by
-    /// the test below). ADR-0004 closed the others with edges of the order. These two need the
-    /// `ConflictingWarning` jump, which no daemon code takes until the chain watcher sets the
-    /// error state (WP-06); it removes them together with that code.
-    const KNOWN_GAPS: [&str; 2] = [
+    /// The cases of INV-0001-21 (b) and (d) that the daemon cannot take, which would keep the
+    /// chain watcher from answering a peer's Warning Tx (`chain_watch::ANSWERS_PEER_WARNINGS`,
+    /// pinned by the test below). ADR-0004 closed most with edges of the order and the last two
+    /// with the `ConflictingWarning` jump, which the chain driver takes (WP-06).
+    const KNOWN_GAPS: [&str; 0] = [];
+
+    /// The cases that only the `ConflictingWarning` jump closes: the order alone has no edge.
+    const CLOSED_BY_THE_JUMP: [&str; 2] = [
         "buyer from BuyersWarning to TradeClosed(BuyersRedirect)",
         "seller from SellersWarning to TradeClosed(SellersRedirect)",
     ];
@@ -667,7 +676,11 @@ mod tests {
                     SellersWarning,
                     TradeClosed(Custom),
                 ],
-                holding_key: &[TradeClosed(Cooperative), TradeClosed(Forced)],
+                holding_key: &[
+                    SellersWarning,
+                    TradeClosed(Cooperative),
+                    TradeClosed(Forced),
+                ],
                 redirect: TradeClosed(BuyersRedirect),
                 penalty: TradeClosed(Penalty),
             },
@@ -685,7 +698,7 @@ mod tests {
                     TradeClosed(Forced),
                     TradeClosed(Custom),
                 ],
-                holding_key: &[TradeClosed(Cooperative)],
+                holding_key: &[BuyersWarning, TradeClosed(Cooperative)],
                 redirect: TradeClosed(SellersRedirect),
                 penalty: TradeClosed(Penalty),
             },
@@ -708,22 +721,20 @@ mod tests {
         };
         assert_eq!(
             gaps(&|from, case| reachable(from, case.precedes)),
-            KNOWN_GAPS,
-            "INV-0001-21 (b)(d): a gap closed or opened; update KNOWN_GAPS and ADR-0004"
+            CLOSED_BY_THE_JUMP,
+            "INV-0001-21 (b)(d): the order alone gained or lost an edge; update ADR-0004"
         );
         assert_eq!(
             gaps(&|from, case| reachable_with_jump(from, case.precedes, case.am_buyer)),
-            Vec::<String>::new(),
-            "the ConflictingWarning jump closes exactly the known gaps"
+            KNOWN_GAPS,
+            "the ConflictingWarning jump, which the daemon takes, closes every other gap"
         );
     }
 
     #[test]
     fn peer_warnings_are_answered_only_once_no_gap_is_known() {
-        // Both ways: the gaps close when WP-06 takes the jump, and it sends the answer in the
-        // same change, as `rpc::chain_driver` pins the flag to false until then. So emptying the
-        // list and setting the flag must be one commit, with a daemon-level test that sets the
-        // error state and takes the jump; a commit with only one of them fails here.
+        // Both ways: a gap that opens again (an edge removed, or the jump no longer taken) must
+        // stop the daemon from answering in the same commit.
         assert_eq!(
             crate::chain_watch::ANSWERS_PEER_WARNINGS,
             KNOWN_GAPS.is_empty(),

@@ -124,6 +124,10 @@ enum Reason {
   REASON_ILLEGAL_STATE = 11;
   REASON_CONFLICTING_REPLAY = 12;
   REASON_SETUP_ABORTED = 13;
+  // The trade loaded degraded (GetTradeStatus) and is watch-only: a call that signs, releases a
+  // key share or decides to post the Warning Tx is refused; the seller's keyless forced close,
+  // which queues the stored Swap Tx, is served. A retried call is answered from the step store
+  // only within the run that completed it, which a trade degraded at load never has.
   REASON_TRADE_DEGRADED = 14;
   // A fault (a panic) left the trade in an unknown state: every later call on the trade gets this
   // until a restart, which loses the in-memory trade (ADR-0004). Other trades go on.

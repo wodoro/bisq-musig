@@ -971,6 +971,8 @@ pub enum TransactionErrorKind {
     NonstandardOutputScript(usize),
     #[error("the signature of input {0} does not verify under the key of the output it spends")]
     InvalidSignature(usize),
+    #[error("the claim leaf and the internal key do not give the escrow's output key")]
+    ClaimLeafMismatch,
     AddressParse(#[from] bdk_wallet::bitcoin::address::ParseError),
     Taproot(#[from] bdk_wallet::bitcoin::sighash::TaprootError),
     InputsIndex(#[from] bdk_wallet::bitcoin::transaction::InputsIndexError),

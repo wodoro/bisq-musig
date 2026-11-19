@@ -197,12 +197,15 @@ fn test_swap() -> anyhow::Result<()> {
 
     // create all transaction and Broadcast DepositTx already
     let (mut alice, mut bob) = initial_tx_creation(&mut env)?;
-    dbg!(alice.swap_tx.unsigned_tx()?);
-    dbg!(bob.swap_tx.unsigned_tx()?);
+    assert_eq!(
+        alice.swap_tx.unsigned_tx()?,
+        bob.swap_tx.unsigned_tx()?,
+        "both build the same Swap Tx"
+    );
 
     // alice broadcasts SwapTx
     let alice_swap = alice.swap_tx.sign(&alice.p_tik)?;
-    dbg!(alice.swap_tx.broadcast(&alice.ctx)?);
+    alice.swap_tx.broadcast(&alice.ctx)?;
     env.mine_block()?;
     // bob must find the transaction and retrieve P_a from it and then spend DepositTx-Output0 to his wallet.
     // TODO need to read the transaction from blockchain looking for bob.swap_tx.txid
@@ -227,9 +230,9 @@ fn test_warning() -> anyhow::Result<()> {
 
     // create all transaction and Broadcast DepositTx already
     let (alice, _bob) = initial_tx_creation(&mut env)?;
-    dbg!(alice.warning_tx_me.signed_tx()?);
+    alice.warning_tx_me.signed_tx()?;
     // alice broadcasts WarningTx
-    dbg!(alice.warning_tx_me.broadcast(&alice.ctx)?);
+    alice.warning_tx_me.broadcast(&alice.ctx)?;
     env.mine_block()?;
     Ok(())
 }
@@ -261,7 +264,7 @@ fn test_claim() -> anyhow::Result<()> {
     alice.warning_tx_me.broadcast(&alice.ctx)?;
     env.mine_block()?;
     env.mine_block()?; // we have set time-delay t2 to 2 Blocks
-    dbg!(alice.claim_tx_me.signed_tx()?);
+    alice.claim_tx_me.signed_tx()?;
 
     // according to BIP-68 min time to wait is 512sec
     // let mut remaining_time = 532;
@@ -313,7 +316,7 @@ fn test_redirect() -> anyhow::Result<()> {
     // create all transaction and Broadcast DepositTx already
     let (alice, bob) = initial_tx_creation(&mut env)?;
     // alice broadcasts WarningTx
-    let bob_warn_id = bob.warning_tx_me.broadcast(&bob.ctx)?;
+    bob.warning_tx_me.broadcast(&bob.ctx)?;
     // INV-0001-08: the RedirectTx has nSequence 1, so it cannot join its unconfirmed parent.
     let error = alice
         .redirect_tx_me
@@ -324,10 +327,8 @@ fn test_redirect() -> anyhow::Result<()> {
         "{error:#}"
     );
     env.mine_block()?;
-    dbg!(bob_warn_id);
 
-    let tx = alice.redirect_tx_me.broadcast(&alice.ctx)?;
-    dbg!(tx);
+    alice.redirect_tx_me.broadcast(&alice.ctx)?;
     env.mine_block()?;
     Ok(())
 }
@@ -351,7 +352,7 @@ fn test_custom_payout() -> anyhow::Result<()> {
         .sign_partial(&mut *bob.ctx.funds)?;
     let tx = builder.signed_tx()?;
 
-    dbg!(alice.ctx.chain.transaction_broadcast(&tx)?);
+    alice.ctx.chain.transaction_broadcast(&tx)?;
     env.mine_block()?;
     Ok(())
 }
@@ -384,7 +385,6 @@ fn test_q_tik() -> anyhow::Result<()> {
     let sighash_type = TapSighashType::Default;
     let signature_secp = bitcoin::taproot::Signature { signature: sig1, sighash_type };
     let path1_pub_point = Point::from_slice(&keypair.public_key().serialize())?;
-    let path1_tweak_point = Point::from_slice(&tweaked.to_keypair().public_key().serialize())?;
 
     // KeyAgg with merkle root copied from `alice.deposit_tx` -------
     let d: TweakedPublicKey = q_tik.with_taproot_tweak(merkle_root.as_ref())?.tweaked_public_key();
@@ -392,20 +392,21 @@ fn test_q_tik() -> anyhow::Result<()> {
 
     // AggKey ----------------------------------------------
     let agg_key = *q_tik.aggregated_key()?.pub_key();
+    assert_eq!(
+        agg_key, path1_pub_point,
+        "the aggregated secret signs for the aggregated key"
+    );
 
     // recalculate ---------------------------
     let ac = [q_tik.my_key_share()?, q_tik.peers_key_share()?].map(|p| *p.pub_key());
     let pks = if ac[0] < ac[1] { [ac[0], ac[1]] } else { [ac[1], ac[0]] };
     let new_ctx = KeyAggContext::new(pks)?;
-    dbg!(&new_ctx, &ac, &pks);
     let new_agg_key: Point = new_ctx.aggregated_pubkey();
     let new_ctx2 = new_ctx.with_unspendable_taproot_tweak()?;
-    let new_tweaked: Point = new_ctx2.aggregated_pubkey();
 
     assert_eq!(new_agg_key, new_ctx2.aggregated_pubkey_untweaked(), "new_agg_key not equal");
 
     // verify ------------------------------------------
-    dbg!(&path1_pub_point, &path1_tweak_point, &d, &agg_key, &new_tweaked, &new_agg_key);
 
     assert_eq!(d.serialize(), tweaked.to_keypair().x_only_public_key().0.serialize(), "pubkey not equal");
 
@@ -415,8 +416,7 @@ fn test_q_tik() -> anyhow::Result<()> {
     let tx = bob.swap_tx.unsigned_tx()?.clone()
         .with_key_spend_witness(0, &signature_secp);
 
-    let txid = alice.ctx.chain.transaction_broadcast(&tx)?;
-    dbg!(txid);
+    alice.ctx.chain.transaction_broadcast(&tx)?;
     env.mine_block()?;
     Ok(())
 }

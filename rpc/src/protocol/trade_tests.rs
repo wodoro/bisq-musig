@@ -12,7 +12,7 @@ use bdk_wallet::bitcoin::hashes::{Hash as _, sha256};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     Address, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, ScriptBuf, TapSighash,
-    Transaction, TxIn, TxOut, Witness, XOnlyPublicKey, absolute, relative,
+    Transaction, TxIn, TxOut, Txid, Witness, XOnlyPublicKey, absolute, relative,
 };
 use bdk_wallet::chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
 use bdk_wallet::miniscript::descriptor::TapTree;
@@ -20,7 +20,7 @@ use bdk_wallet::{KeychainKind, Update, Wallet, serde_json};
 use musig2::secp::{Point, Scalar};
 use protocol::multisig::{MultisigErrorKind, PointExt as _};
 use protocol::receiver::Receiver;
-use protocol::state::{ClosureType, TradeState};
+use protocol::state::{ClosureType, TradeErrorState, TradeState};
 use protocol::transaction::{
     ClaimTxBuilder, RedirectTxBuilder, TransactionErrorKind, TransactionExt as _, WarningTxBuilder,
     swap_tx_key_spend_sighash,
@@ -408,7 +408,20 @@ impl Trade {
 
     /// Runs the setup up to and including `SignDepositTx` for both traders.
     pub(crate) fn set_up(buyer_is_maker: bool) -> Result<Self> {
-        let mut trade = Self::new(buyer_is_maker)?;
+        Self::set_up_with_profile(
+            buyer_is_maker,
+            protocol::timelocks::profile(Network::Regtest),
+        )
+    }
+
+    /// [`Self::set_up`] with the locks of `profile`.
+    pub(crate) fn set_up_with_profile(
+        buyer_is_maker: bool,
+        profile: protocol::timelocks::NetworkProfile,
+    ) -> Result<Self> {
+        let mut trade = Self::with_profile(buyer_is_maker, profile, |role| {
+            Ok(TestWallet::funded(Trader::keychain(role)))
+        })?;
         let nonce_shares = trade.exchange_nonce_shares()?;
         let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
         trade.sign_deposit_txs(partial_signatures)?;
@@ -2500,8 +2513,8 @@ fn our_warning_is_decided_only_from_a_state_with_an_edge_to_it_and_no_error_stat
     );
 
     let seller = &mut trade.seller.model;
-    seller.error_state = Some(protocol::state::TradeErrorState::Reorged {
-        txid: bdk_wallet::bitcoin::Txid::all_zeros(),
+    seller.error_state = Some(TradeErrorState::Reorged {
+        txid: Txid::all_zeros(),
         block: BlockHash::all_zeros(),
     });
     assert!(matches!(
@@ -2922,6 +2935,125 @@ fn the_redirect_and_the_claim_race_exactly_at_the_boundary_heights() -> Result<(
 }
 
 #[test]
+fn a_node_takes_the_script_path_claim_of_either_poster_exactly_from_the_claim_tip() -> Result<()> {
+    // INV-0001-17 through Bitcoin Core's interpreter: the claim leaf's CSV and checksig, the
+    // control block and the three-item witness. For each poster, the script-path claim is
+    // refused as non-BIP68-final one tip before the first claim tip and taken at it; one at a
+    // higher rate replaces it in the mempool and is mined, paying the Claim Tx's payout script.
+    let mut env = TestEnv::new()?;
+    for buyer_posts in [true, false] {
+        let (trade, _) = trade_with_a_confirmed_deposit_at(&mut env, FEE_RATE)?;
+        let poster = if buyer_posts {
+            &trade.buyer.model
+        } else {
+            &trade.seller.model
+        };
+        let case = format!("buyer posts: {buyer_posts}");
+        let warning_tx = poster.my_warning_tx()?.tx;
+        blocks_until_accepted(&mut env, &warning_tx)?;
+        env.broadcast(&warning_tx)?;
+        let h_w = mine_exactly(&env, &[&warning_tx])?;
+        let claim_tip = poster.timelocks().first_claim_tip(h_w);
+        let first = poster.sign_script_path_claim(FEE_RATE)?;
+        while tip_of(&env)? + 1 < claim_tip {
+            env.mine_block()?;
+        }
+        assert_eq!(
+            mempool_accepts(&env, &first)?,
+            Err("non-BIP68-final".to_owned()),
+            "{case}"
+        );
+        env.mine_block()?;
+        assert_eq!(tip_of(&env)?, claim_tip, "{case}");
+        mempool_accepts(&env, &first)?.map_err(anyhow::Error::msg)?;
+        env.broadcast(&first)?;
+        let higher_rate = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 2);
+        let higher = poster.sign_script_path_claim(higher_rate)?;
+        env.broadcast(&higher)?;
+        let height = mine_exactly(&env, &[&higher])?;
+        assert_eq!(height, h_w + u32::from(poster.timelocks().claim), "{case}");
+        let escrow = poster.my_escrow()?;
+        assert_eq!(
+            rate_paid(&higher, escrow.prevout.value),
+            higher_rate,
+            "{case}"
+        );
+        let (presigned, _) = poster.my_claim_tx()?;
+        assert_eq!(
+            higher.output[0].script_pubkey, presigned.output[0].script_pubkey,
+            "{case}: the Claim Tx's payout"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_node_takes_a_claim_leaf_with_a_two_byte_csv_operand_exactly_at_its_lock() -> Result<()> {
+    // The mainnet claim lock C = 1440 is a two-byte CSV operand, and the regtest profile's lock
+    // a one-opcode push. A claim leaf of 200 blocks, which `ScriptPathClaim` signs as it does
+    // for any lock, is refused as non-BIP68-final one tip before its lock ends and taken at it.
+    use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    use bdk_wallet::bitcoin::key::{Keypair, Secp256k1};
+    use bdk_wallet::bitcoin::taproot::TaprootBuilder;
+    use protocol::claim::ScriptPathClaim;
+    use protocol::script_paths::claim_script;
+    use protocol::transaction::TxOutput;
+
+    let lock = relative::LockTime::from_height(200);
+    let mut env = TestEnv::new()?;
+    let secp = Secp256k1::new();
+    let leaf = Scalar::from_slice(&[0x21; 32])?;
+    let internal = Scalar::from_slice(&[0x42; 32])?;
+    let x_only = |secret: &Scalar| -> Result<XOnlyPublicKey> {
+        Ok(Keypair::from_seckey_slice(&secp, &secret.serialize())?
+            .x_only_public_key()
+            .0)
+    };
+    let internal_key = x_only(&internal)?;
+    let leaf_script = claim_script(&x_only(&leaf)?, lock);
+    // `<32-byte key> OP_CHECKSIGVERIFY <200, two bytes> OP_CSV`.
+    assert_eq!(&leaf_script.as_bytes()[33..37], &[0xad, 0x02, 0xc8, 0x00]);
+    let spend_info = TaprootBuilder::new()
+        .add_leaf(0, leaf_script)?
+        .finalize(&secp, internal_key)
+        .map_err(|_| anyhow::anyhow!("a one-leaf tree"))?;
+    let escrow_address = Address::p2tr_tweaked(spend_info.output_key(), Network::Regtest);
+    let funding_txid = env.fund_address(&escrow_address, Amount::from_sat(100_000))?;
+    let client = env.bitcoin_core_rpc_client()?;
+    let funding = client.get_raw_transaction(&funding_txid, None)?;
+    let vout = funding
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == escrow_address.script_pubkey())
+        .ok_or_else(|| anyhow::anyhow!("the escrow output"))?;
+    let funded_at = mine_exactly(&env, &[&funding])?;
+    let escrow = TxOutput::new(
+        OutPoint::new(funding_txid, u32::try_from(vout)?),
+        funding.output[vout].clone(),
+    );
+    let payout = client.get_new_address(None, None)?.assume_checked();
+    let claim = ScriptPathClaim {
+        escrow: &escrow,
+        internal_key,
+        claim_lock_time: lock,
+        payout_address: &payout,
+    }
+    .sign(&leaf, FEE_RATE)?;
+    while tip_of(&env)? < funded_at + 198 {
+        env.mine_block()?;
+    }
+    assert_eq!(
+        mempool_accepts(&env, &claim)?,
+        Err("non-BIP68-final".to_owned())
+    );
+    env.mine_block()?;
+    mempool_accepts(&env, &claim)?.map_err(anyhow::Error::msg)?;
+    env.broadcast(&claim)?;
+    assert_eq!(mine_exactly(&env, &[&claim])?, funded_at + 200);
+    Ok(())
+}
+
+#[test]
 fn an_unconfirmed_redirect_at_the_first_claim_tip_is_not_displaced_by_the_claim() -> Result<()> {
     // SR-17 with both txs valid at tip h_W + C - 1 and the Redirect Tx already in the mempool:
     // the Claim Tx, presigned at the same rate but the smaller tx, pays less and cannot replace
@@ -3139,7 +3271,7 @@ fn the_chain_engine_on_a_bitcoin_node_alerts_on_a_peer_warning_until_it_is_answe
         assert_eq!(*spend.tx, warning_tx, "the tx the protocol reads");
     }
     assert!(
-        s.alerts.iter().any(|a| a.contains("does not answer")),
+        s.alerts.iter().any(|a| a.contains("not answered yet")),
         "{:?}",
         s.alerts
     );
@@ -3193,7 +3325,7 @@ impl crate::trade_wallet::TradeWallet for DriverWallet {
         None
     }
 
-    async fn publish(&self, tx: &Transaction) -> Result<bdk_wallet::bitcoin::Txid> {
+    async fn publish(&self, tx: &Transaction) -> Result<Txid> {
         self.published
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(tx.compute_txid())
@@ -3201,7 +3333,7 @@ impl crate::trade_wallet::TradeWallet for DriverWallet {
 
     fn tx_confidence_stream(
         &self,
-        _: bdk_wallet::bitcoin::Txid,
+        _: Txid,
     ) -> futures_util::stream::BoxStream<'static, Option<crate::wallet::TxConfidence>> {
         use futures_util::StreamExt as _;
         futures_util::stream::empty().boxed()
@@ -3246,6 +3378,8 @@ fn driven(trader: Trader, deposit: &Transaction, lock_failures: u32) -> Result<D
         trade_models,
         trade_wallet: Some(Arc::clone(&wallet) as _),
         durable: Arc::default(),
+        fee_estimator: Arc::default(),
+        memory: crate::chain_driver::DriverMemory::default(),
     };
     Ok(Driven {
         driver,
@@ -3291,6 +3425,27 @@ async fn the_chain_driver_closes_the_buyers_trade_on_the_swap_tx_once_and_retrie
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_swap_tx_on_chain_closes_a_degraded_buyers_trade() -> Result<()> {
+    // ADR-0004 D3: chain-driven closes run for a degraded trade. The Swap Tx reveals the seller's
+    // share, so the closure-time Penalty Tx is signed by the full key alone and the payout key is
+    // imported, as for a trade that is not degraded.
+    let trade = trade_with_signed_swap_tx()?;
+    let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.driver.durable.mark_degraded_for_test(&d.trade_id);
+    d.chain.mine_with(vec![swap_tx]);
+    d.driver.tick(&mut 0).await;
+    assert!(is_closed(&d.model));
+    assert_eq!(
+        d.wallet.wallet.lock().await.imported_keys.len(),
+        1,
+        "the payout key"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_chain_driver_leaves_the_sellers_trade_alone_on_its_own_swap_tx() -> Result<()> {
     let trade = trade_with_signed_swap_tx()?;
     let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
@@ -3315,10 +3470,540 @@ async fn the_chain_driver_leaves_the_sellers_trade_alone_on_its_own_swap_tx() ->
     Ok(())
 }
 
+/// The main txids the mock chain was sent, in order, each once.
+fn sent_txids(chain: &chain::mock::MockChain) -> Vec<Txid> {
+    let mut sent = vec![];
+    for submission in chain.submissions() {
+        let txid = submission.main_tx().compute_txid();
+        if !sent.contains(&txid) {
+            sent.push(txid);
+        }
+    }
+    sent
+}
+
+/// The last tx the mock chain was sent whose main tx spends `outpoint`.
+fn last_sent_spend_of(chain: &chain::mock::MockChain, outpoint: OutPoint) -> Option<Transaction> {
+    chain
+        .submissions()
+        .iter()
+        .rev()
+        .map(|s| s.main_tx().clone())
+        .find(|tx| tx.input.iter().any(|i| i.previous_output == outpoint))
+}
+
+fn state_of(model: &std::sync::Mutex<TradeModel>) -> TradeState {
+    model.lock().expect("not poisoned").state()
+}
+
+fn rate_paid(tx: &Transaction, spent: Amount) -> FeeRate {
+    let paid: Amount = tx.output.iter().map(|o| o.value).sum();
+    (spent - paid) / tx.weight()
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn the_chain_driver_computes_the_answer_to_a_peer_warning_and_sends_nothing() -> Result<()> {
-    // INV-0001-21: while the known gaps are open, the answer is logged, never broadcast.
-    let log = CapturedLog::global();
+async fn a_redirect_below_the_relay_floor_goes_out_with_a_child_from_wallet_coins() -> Result<()> {
+    // ADR-0003 D4 (f), with no Redirect reserve built: the relay floor is above the Redirect
+    // Tx's presigned rate, so the buyer's driver sends it in a package with a v3 child that
+    // spends its anchor and a wallet coin, at the floor's rate, and locks that coin.
+    let mut trade = Trade::set_up(true)?;
+    let coin = trade
+        .buyer
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(50_000))?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let redirect_tx = trade
+        .buyer
+        .model
+        .buyer_txs
+        .redirect
+        .builder
+        .signed_tx()?
+        .clone();
+    let escrow_value = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .escrow()?
+        .prevout
+        .value;
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    let floor = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 3);
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let Some(chain::observe::Submission::Package { parent, child }) =
+        d.chain.submissions().last().cloned()
+    else {
+        anyhow::bail!("a package: {:?}", d.chain.submissions());
+    };
+    assert_eq!(parent, redirect_tx);
+    assert_eq!(child.version, Version(3), "a TRUC child");
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs.contains(&coin), "a wallet coin");
+    let anchor = inputs
+        .iter()
+        .find(|o| o.txid == redirect_tx.compute_txid())
+        .ok_or_else(|| anyhow::anyhow!("the anchor"))?;
+    assert!(d.wallet.wallet.lock().await.is_utxo_locked(coin));
+    let anchor_value = redirect_tx.output[usize::try_from(anchor.vout)?].value;
+    let parent_fee = escrow_value - redirect_tx.output.iter().map(|o| o.value).sum();
+    let child_fee =
+        anchor_value + Amount::from_sat(50_000) - child.output.iter().map(|o| o.value).sum();
+    // The package at the floor on the vbytes a node counts, the child's at its planned weight,
+    // and the wallet coin's change is all that is left.
+    let package_vsize = redirect_tx.vsize() as u64 + wallet::cpfp::child_weight(2).to_vbytes_ceil();
+    assert_eq!(
+        parent_fee + child_fee,
+        floor
+            .fee_vb(package_vsize)
+            .ok_or_else(|| anyhow::anyhow!("no overflow"))?,
+        "the package pays exactly the floor"
+    );
+    let entry = d
+        .driver
+        .engine
+        .queued(redirect_tx.compute_txid())
+        .ok_or_else(|| anyhow::anyhow!("queued"))?;
+    assert_eq!(entry.package_fee, Some(parent_fee + child_fee));
+    d.driver.tick(&mut 0).await;
+    assert_eq!(d.chain.submissions().len(), 1, "once");
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersRedirect)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_driver_redirects_a_peer_warning_after_the_grace_and_closes_on_it() -> Result<()>
+{
+    // INV-0001-21, INV-0002-10 through the driver on a mock chain (TC-01): without the key the
+    // buyer answers the seller's Warning Tx with its Redirect Tx once the grace for pending
+    // messages has passed, sends it once, and closes when it confirms.
+    let trade = Trade::set_up(true)?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let redirect_tx = trade
+        .buyer
+        .model
+        .buyer_txs
+        .redirect
+        .builder
+        .signed_tx()?
+        .clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx.clone()]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(state_of(&d.model), TradeState::SellersWarning);
+    assert_eq!(sent_txids(&d.chain), vec![], "the grace of one block runs");
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![redirect_tx.compute_txid()]);
+    assert_eq!(
+        d.chain.submissions()[0],
+        chain::observe::Submission::Single(redirect_tx.clone()),
+        "the presigned Redirect Tx, alone"
+    );
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersRedirect)
+    );
+    assert!(
+        d.chain
+            .confirmation_height(redirect_tx.compute_txid())
+            .is_some(),
+        "mined"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_penalty_pays_at_least_the_daemons_fee_estimate() -> Result<()> {
+    // ADR-0003 D1: the fee estimate of the daemon is one lower bound of the Penalty Tx's target,
+    // as it is of the Warning Tx's in `PublishWarningTx`.
+    let mut trade = Trade::set_up(true)?;
+    trade.release_swap_partial_signature()?;
+    trade.close_cooperatively()?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let escrow = trade.seller.model.seller_txs.warning.builder.escrow()?;
+    let deposit = deposit_of(&trade)?;
+    let mut d = driven(trade.buyer, &deposit, 0)?;
+    let estimate = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 4);
+    d.driver.fee_estimator = Arc::new(crate::fee_estimate::FeeEstimator::new(Arc::new(
+        crate::fee_estimate::FixedFeeSource(estimate),
+    )));
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    let penalty = last_sent_spend_of(&d.chain, escrow.outpoint)
+        .ok_or_else(|| anyhow::anyhow!("a Penalty Tx at once"))?;
+    assert_eq!(rate_paid(&penalty, escrow.prevout.value), estimate);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_driver_penalises_a_stale_warning_and_bumps_the_penalty_in_the_urgent_window()
+-> Result<()> {
+    // INV-0001-20 and INV-0003-09 through the driver (TC-01): the buyer closed cooperatively and
+    // holds the seller's escrow key, so a Warning Tx of the seller is answered at once with the
+    // Penalty Tx; a block later, within the urgent window, it is signed anew at 1.5 times the
+    // rate and replaces the first, and the trade closes on it.
+    let mut trade = Trade::set_up(true)?;
+    trade.release_swap_partial_signature()?;
+    trade.close_cooperatively()?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let escrow = trade.seller.model.seller_txs.warning.builder.escrow()?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    let first = last_sent_spend_of(&d.chain, escrow.outpoint)
+        .ok_or_else(|| anyhow::anyhow!("a Penalty Tx at once"))?;
+    assert_eq!(
+        rate_paid(&first, escrow.prevout.value),
+        FEE_RATE,
+        "not urgent yet"
+    );
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain).len(), 1, "one Penalty Tx per block");
+
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let bumped =
+        last_sent_spend_of(&d.chain, escrow.outpoint).ok_or_else(|| anyhow::anyhow!("sent"))?;
+    assert_ne!(bumped.compute_txid(), first.compute_txid());
+    let expected = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 3 / 2);
+    assert_eq!(rate_paid(&bumped, escrow.prevout.value), expected);
+    assert!(!d.driver.engine.is_queued(first.compute_txid()), "replaced");
+    assert!(d.driver.engine.is_queued(bumped.compute_txid()));
+    // The mock chain has no replacement by fee (a node's RBF is the regtest test's), so a miner
+    // takes the bumped one.
+    d.chain.evict(first.compute_txid());
+    d.chain.mine_with(vec![bumped]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::Penalty)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_penalty_replaces_a_queued_redirect_only_at_a_fee_a_node_takes() -> Result<()> {
+    // INV-0001-20, BIP 125 rules 3, 4 and 6: the buyer's Redirect Tx is out when the seller's key
+    // share arrives. The Penalty Tx that replaces it pays the Redirect Tx's fee plus the
+    // increment on its own size, at a higher rate; the Redirect Tx stays queued until the
+    // backend takes the Penalty Tx (the mock chain has no replacement by fee, so it refuses it
+    // while the Redirect Tx is in its mempool), and the Penalty Tx is tried once per block.
+    let mut trade = trade_with_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let sellers_share = *trade.seller.model.my_private_key_share_for_peer_output()?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let escrow = trade.seller.model.seller_txs.warning.builder.escrow()?;
+    let redirect_tx = trade
+        .buyer
+        .model
+        .buyer_txs
+        .redirect
+        .builder
+        .signed_tx()?
+        .clone();
+    let redirect_txid = redirect_tx.compute_txid();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        sent_txids(&d.chain),
+        vec![redirect_txid],
+        "the grace passed"
+    );
+    assert_eq!(state_of(&d.model), TradeState::SellersWarning);
+    {
+        // Message F arrives late: `CloseTrade` commits the seller's key share and its
+        // aggregation, then fails, as the seller's Warning state has no edge to a cooperative
+        // close, and the trade is reloaded as committed: the share, and no stored Penalty Tx.
+        let mut buyer = d.model.lock().expect("not poisoned");
+        buyer.set_peer_private_key_share_for_my_output(sellers_share)?;
+        buyer.aggregate_private_keys_for_my_output()?;
+        assert!(buyer.holds_peers_escrow_key());
+        assert!(buyer.signed_penalty_tx().is_err());
+    }
+
+    d.driver.tick(&mut 0).await;
+    let penalty = last_sent_spend_of(&d.chain, escrow.outpoint)
+        .filter(|tx| tx.compute_txid() != redirect_txid)
+        .ok_or_else(|| anyhow::anyhow!("a Penalty Tx"))?;
+    let fee = |tx: &Transaction| escrow.prevout.value - tx.output.iter().map(|o| o.value).sum();
+    let increment = FeeRate::from_sat_per_kwu(250) * penalty.weight();
+    assert!(
+        fee(&penalty) >= fee(&redirect_tx) + increment,
+        "{} < {} + {increment}",
+        fee(&penalty),
+        fee(&redirect_tx)
+    );
+    assert!(
+        rate_paid(&penalty, escrow.prevout.value) > rate_paid(&redirect_tx, escrow.prevout.value)
+    );
+    assert!(
+        d.driver.engine.is_queued(redirect_txid),
+        "kept while refused"
+    );
+    assert!(!d.driver.engine.is_queued(penalty.compute_txid()));
+    let sent = d.chain.submissions().len();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(d.chain.submissions().len(), sent, "once per block");
+
+    // The Redirect Tx leaves the mempool and is refused from now on: the next block's Penalty Tx
+    // is taken and replaces its entry.
+    d.chain.set_below_floor(redirect_txid);
+    assert!(d.chain.evict(redirect_txid));
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let penalty = last_sent_spend_of(&d.chain, escrow.outpoint)
+        .ok_or_else(|| anyhow::anyhow!("a Penalty Tx"))?;
+    assert_ne!(penalty.compute_txid(), redirect_txid);
+    assert!(d.driver.engine.is_queued(penalty.compute_txid()));
+    assert!(!d.driver.engine.is_queued(redirect_txid), "replaced");
+    let mined = d.chain.mine();
+    assert_eq!(
+        d.chain.confirmation_height(penalty.compute_txid()),
+        Some(mined.height)
+    );
+    // ADR-0004 D6: the confirmed Penalty Tx closes the trade from the peer's Warning state.
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::Penalty)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_penalty_replaces_a_queued_redirect_package_at_its_fee_not_at_the_cap() -> Result<()> {
+    // INV-0001-20, BIP 125 rule 3 for a package: the buyer's Redirect Tx went out with a CPFP
+    // child, as the relay floor was above its presigned rate, when the seller's key share
+    // arrives. The Penalty Tx outbids parent and child together by the increment on its own
+    // size, and no more: before, it paid the spend cap of the escrow.
+    let mut trade = trade_with_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    trade
+        .buyer
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(50_000))?;
+    let sellers_share = *trade.seller.model.my_private_key_share_for_peer_output()?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let escrow = trade.seller.model.seller_txs.warning.builder.escrow()?;
+    let redirect_txid = trade
+        .buyer
+        .model
+        .buyer_txs
+        .redirect
+        .builder
+        .signed_tx()?
+        .compute_txid();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.set_relay_floor(Some(FeeRate::from_sat_per_kwu(
+        FEE_RATE.to_sat_per_kwu() * 3,
+    )));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let package_fee = d
+        .driver
+        .engine
+        .queued(redirect_txid)
+        .and_then(|entry| entry.package_fee)
+        .ok_or_else(|| anyhow::anyhow!("the Redirect Tx went out with a child"))?;
+    {
+        let mut buyer = d.model.lock().expect("not poisoned");
+        buyer.set_peer_private_key_share_for_my_output(sellers_share)?;
+        buyer.aggregate_private_keys_for_my_output()?;
+    }
+
+    d.driver.tick(&mut 0).await;
+    let penalty = last_sent_spend_of(&d.chain, escrow.outpoint)
+        .filter(|tx| tx.compute_txid() != redirect_txid)
+        .ok_or_else(|| anyhow::anyhow!("a Penalty Tx"))?;
+    let fee = escrow.prevout.value - penalty.output.iter().map(|o| o.value).sum();
+    let needed = package_fee + FeeRate::from_sat_per_kwu(250) * penalty.weight();
+    assert!(fee >= needed, "{fee} < {needed}");
+    // Rounded up to a whole rate on the Penalty Tx's weight, a sat at most.
+    assert!(
+        fee <= needed + Amount::from_sat(1),
+        "{fee} > {needed} + 1 sat"
+    );
+    assert!(fee < protocol::fees::bump_spend_cap(escrow.prevout.value));
+    Ok(())
+}
+
+/// A buyer that closed cooperatively, driven on a mock chain on which the seller's stale
+/// Warning Tx is confirmed: the buyer's driver answers with Penalty Txs.
+fn penalised_stale_warning() -> Result<(Driven, OutPoint, Amount)> {
+    let mut trade = Trade::set_up(true)?;
+    trade.release_swap_partial_signature()?;
+    trade.close_cooperatively()?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let escrow = trade.seller.model.seller_txs.warning.builder.escrow()?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.mine_with(vec![warning_tx]);
+    Ok((d, escrow.outpoint, escrow.prevout.value))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_penalty_is_bumped_every_urgent_block_up_to_its_cap_and_then_no_more() -> Result<()> {
+    // INV-0003-09, ADR-0003 D4 (d): while the Penalty Tx does not confirm, the driver signs it
+    // anew once per block of the urgent window (on regtest the window is one block before the
+    // deadline and every block after it) at 1.5 times the last rate, its fee never above the
+    // spend cap of the escrow, and once the target stops growing it sends nothing new.
+    let (d, escrow, spent) = penalised_stale_warning()?;
+    let cap = protocol::fees::bump_spend_cap(spent);
+    let mut fees = vec![];
+    let mut weight = bdk_wallet::bitcoin::Weight::ZERO;
+    for _ in 0..40 {
+        d.driver.tick(&mut 0).await;
+        let penalty =
+            last_sent_spend_of(&d.chain, escrow).ok_or_else(|| anyhow::anyhow!("a Penalty Tx"))?;
+        let fee = spent - penalty.output.iter().map(|o| o.value).sum();
+        assert!(fee <= cap, "{fee} > {cap}");
+        if fees.last() != Some(&fee) {
+            fees.push(fee);
+        }
+        weight = penalty.weight();
+        d.chain.mine_with(vec![]);
+    }
+    assert!(fees.len() > 3, "bumped in several blocks: {fees:?}");
+    assert!(fees.windows(2).all(|w| w[0] < w[1]), "rising: {fees:?}");
+    let top = d
+        .model
+        .lock()
+        .expect("not poisoned")
+        .max_penalty_fee_rate()?
+        .min(protocol::fees::FEE_RATE_CAP);
+    let last = *fees.last().ok_or_else(|| anyhow::anyhow!("a fee"))?;
+    // A last step smaller than a node's incremental relay fee is not taken, so the bumps may stop
+    // that much short of the top.
+    let short = FeeRate::from_sat_per_kwu(250) * weight;
+    assert!(
+        last + short >= top * weight,
+        "it stops at the top rate: {fees:?}"
+    );
+    let sends = sent_txids(&d.chain).len();
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain).len(), sends, "nothing new at the top");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_starts_the_penalty_bump_interval_again() -> Result<()> {
+    // A known limit, pinned (impl-notes, ADR-0003 D4 (d)): the bump clock lives in the driver's
+    // memory, so after a restart the interval of the queued Penalty Tx starts at the first sync
+    // and its urgent bump comes one interval later than without the restart.
+    let (d, escrow, _) = penalised_stale_warning()?;
+    d.driver.tick(&mut 0).await;
+    let first = last_sent_spend_of(&d.chain, escrow).ok_or_else(|| anyhow::anyhow!("sent"))?;
+    // Without the restart this block's sync bumps the Penalty Tx (the test above).
+    d.chain.mine_with(vec![]);
+    let restarted = crate::chain_driver::ChainDriver {
+        engine: Arc::clone(&d.driver.engine),
+        trade_models: Arc::clone(&d.driver.trade_models),
+        trade_wallet: d.driver.trade_wallet.clone(),
+        durable: Arc::clone(&d.driver.durable),
+        fee_estimator: Arc::default(),
+        memory: crate::chain_driver::DriverMemory::default(),
+    };
+    restarted.tick(&mut 0).await;
+    assert_eq!(
+        last_sent_spend_of(&d.chain, escrow).map(|tx| tx.compute_txid()),
+        Some(first.compute_txid()),
+        "not bumped in the block after the restart"
+    );
+    d.chain.mine_with(vec![]);
+    restarted.tick(&mut 0).await;
+    let bumped = last_sent_spend_of(&d.chain, escrow).ok_or_else(|| anyhow::anyhow!("sent"))?;
+    assert_ne!(
+        bumped.compute_txid(),
+        first.compute_txid(),
+        "bumped one block later"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_below_the_relay_floor_without_a_spare_coin_stays_queued_alone() -> Result<()> {
+    // ADR-0003 D4 (f) without the reserve of D4 (e): the buyer's wallet has no coin besides its
+    // locked deposit inputs, so no child is built. The Redirect Tx goes out alone, is refused
+    // below the floor, stays queued with the engine's alert, and no coin gets locked.
     let trade = Trade::set_up(true)?;
     let warning_tx = trade
         .seller
@@ -3338,31 +4023,643 @@ async fn the_chain_driver_computes_the_answer_to_a_peer_warning_and_sends_nothin
         .compute_txid();
     let deposit = deposit_of(&trade)?;
     let d = driven(trade.buyer, &deposit, 0)?;
+    let locked_before = d.wallet.wallet.lock().await.list_locked_utxos();
+    d.chain.set_relay_floor(Some(FeeRate::from_sat_per_kwu(
+        FEE_RATE.to_sat_per_kwu() * 3,
+    )));
+    d.driver.tick(&mut 0).await;
     d.chain.mine_with(vec![warning_tx]);
     d.driver.tick(&mut 0).await;
-    let status = d
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    // A later sync tries the child again and finds no coin again.
+    d.driver.tick(&mut 0).await;
+    assert!(!d.chain.submissions().is_empty(), "sent");
+    assert!(
+        d.chain.submissions().iter().all(|s| matches!(
+            s,
+            chain::observe::Submission::Single(tx) if tx.compute_txid() == redirect_txid
+        )),
+        "the Redirect Tx alone: {:?}",
+        d.chain.submissions()
+    );
+    let entry = d
         .driver
         .engine
-        .subscribe(&d.trade_id)
-        .borrow()
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("a status after the sync"))?;
-    assert!(
-        status.alerts.iter().any(|a| a.contains("does not answer")),
-        "{:?}",
-        status.alerts
-    );
-    assert!(
-        log.contents()
-            .contains(&format!("Redirect Tx {redirect_txid}")),
-        "the answer is computed"
-    );
-    assert_eq!(d.chain.submissions(), vec![], "nothing sent to the chain");
+        .queued(redirect_txid)
+        .ok_or_else(|| anyhow::anyhow!("kept queued"))?;
+    assert_eq!(entry.package_fee, None);
     assert_eq!(
-        d.wallet.published.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "nor through the wallet"
+        d.wallet.wallet.lock().await.list_locked_utxos(),
+        locked_before,
+        "no coin locked"
+    );
+    let status = d.driver.engine.subscribe(&d.trade_id).borrow().clone();
+    assert!(
+        status.is_some_and(|s| !s.alerts.is_empty()),
+        "the engine alerts on the refused Redirect Tx"
     );
     assert!(!is_closed(&d.model));
+    Ok(())
+}
+
+#[test]
+fn the_penalty_at_the_drivers_highest_rate_pays_at_most_the_spend_cap() -> Result<()> {
+    // ADR-0003 D4 (d), open point 11: the driver's bumps of the Penalty Tx stop at the cap of
+    // the escrow's value.
+    let mut trade = Trade::set_up(true)?;
+    trade.release_swap_partial_signature()?;
+    trade.close_cooperatively()?;
+    let buyer = &trade.buyer.model;
+    let spent = buyer.peers_escrow()?.prevout.value;
+    let cap = protocol::fees::bump_spend_cap(spent);
+    let rate = buyer.max_penalty_fee_rate()?;
+    let tx = buyer.sign_penalty_tx(rate)?;
+    let fee = spent - tx.output[0].value;
+    assert!(fee <= cap, "{fee} > {cap}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conflicting_peer_warning_sets_the_error_state_and_takes_the_one_jump() -> Result<()> {
+    // INV-0001-21 (b), ADR-0004 D6, at the daemon level: the buyer posted its Warning Tx, but
+    // the seller's confirmed instead. The driver sets ConflictingWarning with the evidence,
+    // jumps to SellersWarning, refuses a Custom Payout signature, then redirects and closes.
+    let mut trade = Trade::set_up(true)?;
+    trade.buyer.model.decide_to_post_my_warning_tx()?;
+    let own_txid = trade.buyer.model.my_warning_tx()?.tx.compute_txid();
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    let block = d.chain.mine_with(vec![warning_tx.clone()]);
+    d.driver.tick(&mut 0).await;
+    {
+        // Wallet before model, as in the daemon.
+        let mut wallet = d.wallet.wallet.lock().await;
+        let mut model = d.model.lock().expect("not poisoned");
+        assert_eq!(model.state(), TradeState::SellersWarning);
+        assert_eq!(
+            model.error_state(),
+            Some(&TradeErrorState::ConflictingWarning {
+                own_txid,
+                confirmed_txid: warning_tx.compute_txid(),
+                block: block.hash,
+            })
+        );
+        assert!(matches!(
+            model.decide_to_post_my_warning_tx(),
+            Err(ProtocolErrorKind::InErrorState)
+        ));
+        assert!(matches!(
+            model.sign_custom_payout_psbt(&mut *wallet),
+            Err(ProtocolErrorKind::InErrorState)
+        ));
+    }
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersRedirect)
+    );
+    Ok(())
+}
+
+/// The buyer's trade after it posted its Warning Tx, which is in the mock chain's last block.
+fn buyer_with_confirmed_warning() -> Result<(Driven, Transaction, u32)> {
+    let mut trade = Trade::set_up(true)?;
+    trade.buyer.model.decide_to_post_my_warning_tx()?;
+    let warning_tx = trade.buyer.model.my_warning_tx()?.tx;
+    let claim_tx = trade
+        .buyer
+        .model
+        .buyer_txs
+        .claim
+        .builder
+        .signed_tx()?
+        .clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    let h_w = d.chain.mine_with(vec![warning_tx]).height;
+    Ok((d, claim_tx, h_w))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_driver_claims_its_escrow_by_the_key_path_once_the_claim_lock_passed()
+-> Result<()> {
+    // ADR-0001 D6 (d), INV-0005-02: the presigned Claim Tx goes out at the first tip from which
+    // it is valid in the next block, never before, and the trade closes on it.
+    let (d, claim_tx, h_w) = buyer_with_confirmed_warning()?;
+    let claim_from = d
+        .model
+        .lock()
+        .expect("not poisoned")
+        .timelocks()
+        .first_claim_tip(h_w);
+    while d.chain.tip().height < claim_from {
+        d.driver.tick(&mut 0).await;
+        assert_eq!(
+            sent_txids(&d.chain),
+            vec![],
+            "at tip {}",
+            d.chain.tip().height
+        );
+        d.chain.mine_with(vec![]);
+    }
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![claim_tx.compute_txid()]);
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersClaim)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_driver_claims_by_the_script_path_when_the_presigned_claim_pays_too_little()
+-> Result<()> {
+    // ADR-0001 D1, INV-0001-17: a relay floor above the presigned rate makes the driver sign the
+    // claim leaf at the floor instead, to the same payout.
+    let (d, claim_tx, h_w) = buyer_with_confirmed_warning()?;
+    let floor = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 2);
+    d.chain.set_relay_floor(Some(floor));
+    let claim_from = d
+        .model
+        .lock()
+        .expect("not poisoned")
+        .timelocks()
+        .first_claim_tip(h_w);
+    while d.chain.tip().height < claim_from {
+        d.chain.mine_with(vec![]);
+    }
+    d.driver.tick(&mut 0).await;
+    let escrow = claim_tx.input[0].previous_output;
+    let sent = last_sent_spend_of(&d.chain, escrow).ok_or_else(|| anyhow::anyhow!("a claim"))?;
+    assert_ne!(sent.compute_txid(), claim_tx.compute_txid());
+    assert_eq!(sent.input[0].witness.len(), 3, "a script-path spend");
+    assert_eq!(sent.input[0].sequence, claim_tx.input[0].sequence);
+    assert_eq!(
+        sent.output[0].script_pubkey,
+        claim_tx.output[0].script_pubkey
+    );
+    let escrow_value = d
+        .model
+        .lock()
+        .expect("not poisoned")
+        .my_escrow()?
+        .prevout
+        .value;
+    assert_eq!(rate_paid(&sent, escrow_value), floor);
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersClaim)
+    );
+    Ok(())
+}
+
+/// Mines the mock chain of `d` up to the first tip from which our Claim Tx of a Warning Tx in
+/// block `h_w` is valid.
+fn mine_to_claim_tip(d: &Driven, h_w: u32) {
+    let claim_from = d
+        .model
+        .lock()
+        .expect("not poisoned")
+        .timelocks()
+        .first_claim_tip(h_w);
+    while d.chain.tip().height < claim_from {
+        d.chain.mine_with(vec![]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_script_path_claim_pays_at_most_the_spend_cap_whatever_the_relay_floor() -> Result<()> {
+    // ADR-0003 D4 (d): the relay floor of a compact block filter node is the highest fee filter
+    // of a peer, so one peer can raise it to the cap rate; the claim's fee stays within the spend
+    // cap of the escrow, and is still above the presigned one.
+    let (d, claim_tx, h_w) = buyer_with_confirmed_warning()?;
+    d.chain.set_relay_floor(Some(protocol::fees::FEE_RATE_CAP));
+    mine_to_claim_tip(&d, h_w);
+    d.driver.tick(&mut 0).await;
+    let escrow = claim_tx.input[0].previous_output;
+    let claim = last_sent_spend_of(&d.chain, escrow).ok_or_else(|| anyhow::anyhow!("a claim"))?;
+    assert_eq!(claim.input[0].witness.len(), 3, "a script-path spend");
+    let escrow_value = d
+        .model
+        .lock()
+        .expect("not poisoned")
+        .my_escrow()?
+        .prevout
+        .value;
+    let fee = escrow_value - claim.output[0].value;
+    let cap = protocol::fees::bump_spend_cap(escrow_value);
+    assert!(fee <= cap, "{fee} > {cap}");
+    assert!(
+        fee > escrow_value - claim_tx.output[0].value,
+        "more than the presigned fee"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_claim_below_a_risen_relay_floor_is_replaced_by_a_script_path_claim() -> Result<()>
+{
+    // The relay floor rises after the presigned Claim Tx was queued, and the backend refuses it:
+    // at the next bump interval a script-path claim at the floor replaces it, and the presigned
+    // one stays queued until the backend took the new one.
+    let (d, claim_tx, h_w) = buyer_with_confirmed_warning()?;
+    let claim_txid = claim_tx.compute_txid();
+    d.chain.set_below_floor(claim_txid);
+    mine_to_claim_tip(&d, h_w);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![claim_txid]);
+    assert!(d.driver.engine.is_queued(claim_txid));
+    let floor = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 2);
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        sent_txids(&d.chain),
+        vec![claim_txid],
+        "at most once per bump interval"
+    );
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let escrow = claim_tx.input[0].previous_output;
+    let claim = last_sent_spend_of(&d.chain, escrow).ok_or_else(|| anyhow::anyhow!("a claim"))?;
+    assert_ne!(claim.compute_txid(), claim_txid);
+    assert_eq!(claim.input[0].witness.len(), 3, "a script-path spend");
+    let escrow_value = d
+        .model
+        .lock()
+        .expect("not poisoned")
+        .my_escrow()?
+        .prevout
+        .value;
+    assert!(rate_paid(&claim, escrow_value) >= floor);
+    assert!(d.driver.engine.is_queued(claim.compute_txid()));
+    assert!(!d.driver.engine.is_queued(claim_txid), "replaced");
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersClaim)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_degraded_trade_without_a_stored_penalty_answers_with_its_redirect_tx() -> Result<()> {
+    // ADR-0004 D3: a degraded trade signs nothing new. One that holds the escrow key but stored
+    // no Penalty Tx (the close paths compute it) answers with its presigned Redirect Tx when it
+    // is due, instead of retrying a Penalty Tx it may not sign.
+    let mut trade = trade_with_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let sellers_share = *trade.seller.model.my_private_key_share_for_peer_output()?;
+    trade
+        .buyer
+        .model
+        .set_peer_private_key_share_for_my_output(sellers_share)?;
+    assert!(trade.buyer.model.holds_peers_escrow_key());
+    assert!(trade.buyer.model.signed_penalty_tx().is_err());
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let redirect_txid = trade
+        .buyer
+        .model
+        .buyer_txs
+        .redirect
+        .builder
+        .signed_tx()?
+        .compute_txid();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.driver.durable.mark_degraded_for_test(&d.trade_id);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    assert!(
+        sent_txids(&d.chain).is_empty(),
+        "the Redirect Tx's grace and lock"
+    );
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![redirect_txid]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reorged_peer_warning_sets_the_reorged_error_state() -> Result<()> {
+    // ADR-0004 D6 (RP-04): the state does not move back, the evidence is kept, and the error
+    // state ends once the tx is final in the best chain again.
+    let trade = Trade::set_up(true)?;
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    let block = d.chain.mine_with(vec![warning_tx.clone()]);
+    d.driver.tick(&mut 0).await;
+    d.chain.disconnect(1);
+    d.chain.evict(warning_tx.compute_txid());
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::SellersWarning,
+        "no move back"
+    );
+    assert_eq!(
+        d.model.lock().expect("not poisoned").error_state(),
+        Some(&TradeErrorState::Reorged {
+            txid: warning_tx.compute_txid(),
+            block: block.hash,
+        })
+    );
+    // Mined again and final: the error state ends.
+    d.chain.mine_with(vec![warning_tx]);
+    d.chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(d.model.lock().expect("not poisoned").error_state(), None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_coins_of_a_dropped_cpfp_child_are_released_after_a_busy_wallet() -> Result<()> {
+    // A wallet that is busy when the child's entry left the outbox keeps the coins due, and the
+    // next sync releases them.
+    let mut trade = Trade::set_up(true)?;
+    let coin = trade
+        .buyer
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(50_000))?;
+    trade.buyer.wallet.lock_utxo(coin)?;
+    let parent = trade.buyer.model.my_warning_tx()?.tx;
+    let child = Transaction {
+        version: Version(3),
+        lock_time: absolute::LockTime::ZERO,
+        input: [OutPoint::new(parent.compute_txid(), 1), coin]
+            .into_iter()
+            .map(|previous_output| TxIn {
+                previous_output,
+                ..TxIn::default()
+            })
+            .collect(),
+        output: vec![],
+    };
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    let entry = crate::chain_engine::OutboxEntry {
+        trade_id: d.trade_id.clone(),
+        submission: chain::observe::Submission::Package {
+            parent: parent.clone(),
+            child,
+        },
+        parent_fee_rate: None,
+        package_fee: None,
+    };
+    d.driver.engine.enqueue(&entry)?;
+    d.driver.tick(&mut 0).await;
+    d.driver.engine.forget(parent.compute_txid());
+    d.wallet
+        .lock_failures
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    d.driver.tick(&mut 0).await;
+    assert!(
+        d.wallet.wallet.lock().await.is_utxo_locked(coin),
+        "the wallet was busy"
+    );
+    d.driver.tick(&mut 0).await;
+    assert!(
+        !d.wallet.wallet.lock().await.is_utxo_locked(coin),
+        "released at the next sync"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_coins_of_a_cpfp_child_are_unlocked_once_its_entry_left_the_outbox() -> Result<()> {
+    // Carry-over (b): a child that never confirms, whose entry the engine dropped, gives its
+    // wallet coins back; the coins of a queued child stay locked.
+    let mut trade = Trade::set_up(true)?;
+    let coin = trade
+        .buyer
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(50_000))?;
+    trade.buyer.wallet.lock_utxo(coin)?;
+    let parent = trade.buyer.model.my_warning_tx()?.tx;
+    let child = Transaction {
+        version: Version(3),
+        lock_time: absolute::LockTime::ZERO,
+        input: [OutPoint::new(parent.compute_txid(), 1), coin]
+            .into_iter()
+            .map(|previous_output| TxIn {
+                previous_output,
+                ..TxIn::default()
+            })
+            .collect(),
+        output: vec![],
+    };
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    let entry = crate::chain_engine::OutboxEntry {
+        trade_id: d.trade_id.clone(),
+        submission: chain::observe::Submission::Package {
+            parent: parent.clone(),
+            child,
+        },
+        parent_fee_rate: None,
+        package_fee: None,
+    };
+    d.driver.engine.enqueue(&entry)?;
+    d.driver.tick(&mut 0).await;
+    assert!(d.wallet.wallet.lock().await.is_utxo_locked(coin), "queued");
+    d.driver.engine.forget(parent.compute_txid());
+    d.driver.tick(&mut 0).await;
+    assert!(
+        !d.wallet.wallet.lock().await.is_utxo_locked(coin),
+        "released"
+    );
+    Ok(())
+}
+
+#[test]
+fn every_escrow_spend_in_every_state_closes_by_the_order_or_changes_nothing() -> Result<()> {
+    // ADR-0004 D6: a confirmed spend of an escrow never fails the driver's step, which would be
+    // retried at every block; it closes the trade where the order has the edge, else no change.
+    use protocol::chain_watch::{Party, SpendClass};
+    let mut trade = Trade::set_up(true)?;
+    let classes = [Party::Buyer, Party::Seller].into_iter().flat_map(|p| {
+        [
+            SpendClass::Redirect(p),
+            SpendClass::Claim(p),
+            SpendClass::Penalty(p),
+            SpendClass::UnknownSpend,
+        ]
+    });
+    let classes: Vec<_> = classes.collect();
+    for model in [&mut trade.buyer.model, &mut trade.seller.model] {
+        for state in TradeState::VALUES {
+            for &class in &classes {
+                model.state = state;
+                let changed = model.close_on_escrow_spend(class)?;
+                let precedes = if model.am_buyer() {
+                    TradeState::precedes_for_buyer
+                } else {
+                    TradeState::precedes_for_seller
+                };
+                if changed {
+                    assert!(precedes(state, model.state), "{state} -> {}", model.state);
+                    assert!(model.is_closed());
+                } else {
+                    assert_eq!(model.state, state);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_degraded_trade_answers_with_its_stored_penalty_and_signs_nothing_new() -> Result<()> {
+    // INV-0004-16, ADR-0004 D3: a degraded trade stays watched and sends its stored Penalty Tx
+    // as the answer, but the driver signs no bumped one in the urgent window.
+    let mut trade = Trade::set_up(true)?;
+    trade.release_swap_partial_signature()?;
+    trade.close_cooperatively()?;
+    let stored = trade.buyer.model.signed_penalty_tx()?.clone();
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.driver.durable.mark_degraded_for_test(&d.trade_id);
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![stored.compute_txid()]);
+    d.chain.evict(stored.compute_txid());
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        sent_txids(&d.chain),
+        vec![stored.compute_txid()],
+        "no new signature, only the stored tx again"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_warning_state_without_a_queued_entry_is_resumed_once_the_warning_is_valid()
+-> Result<()> {
+    // Carry-over (c): the step committed the own Warning state but stopped before the outbox
+    // entry (a crash), and the client does not call again. The driver queues the Warning Tx
+    // alone at its first valid tip, when its presigned rate meets the relay floor, and not
+    // before; with no floor known it waits.
+    let mut trade = Trade::set_up(true)?;
+    trade.buyer.model.decide_to_post_my_warning_tx()?;
+    let warning_tx = trade.buyer.model.my_warning_tx()?.tx;
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    let deposit_height = d.chain.tip().height;
+    let valid_from = d
+        .model
+        .lock()
+        .expect("not poisoned")
+        .timelocks()
+        .first_warning_tip(deposit_height);
+    d.chain.mine_blocks(valid_from - deposit_height);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![], "no relay floor known");
+    d.chain
+        .set_relay_floor(Some(FeeRate::from_sat_per_kwu(250)));
+    d.chain.disconnect(1);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![], "one block early");
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![warning_tx.compute_txid()]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(d.chain.submissions().len(), 1, "queued once");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seller_that_released_late_answers_the_buyers_warning_with_its_redirect_tx() -> Result<()>
+{
+    // The late release of `set_seller_ready_to_release`: the seller released its key share, or
+    // also force-closed on the Swap Tx, and the buyer's Warning Tx confirmed first. The seller
+    // never got the buyer's escrow key, so the driver answers with the presigned Redirect Tx
+    // (INV-0001-21 (b)) after the grace, and the trade closes on it.
+    for force_closed in [false, true] {
+        let mut trade = trade_with_signed_swap_tx()?;
+        trade.seller.model.set_seller_ready_to_release()?;
+        if force_closed {
+            let Trader { model, wallet, .. } = &mut trade.seller;
+            model.close_trade(ClosureType::Forced, wallet)?;
+        }
+        assert!(!trade.seller.model.holds_peers_escrow_key());
+        let warning_tx = trade
+            .buyer
+            .model
+            .buyer_txs
+            .warning
+            .builder
+            .signed_tx()?
+            .clone();
+        let redirect_tx = trade
+            .seller
+            .model
+            .seller_txs
+            .redirect
+            .builder
+            .signed_tx()?
+            .clone();
+        let deposit = deposit_of(&trade)?;
+        let d = driven(trade.seller, &deposit, 0)?;
+        d.driver.tick(&mut 0).await;
+        d.chain.mine_with(vec![warning_tx]);
+        d.driver.tick(&mut 0).await;
+        d.chain.mine_with(vec![]);
+        d.driver.tick(&mut 0).await;
+        assert_eq!(
+            sent_txids(&d.chain),
+            vec![redirect_tx.compute_txid()],
+            "force_closed={force_closed}"
+        );
+        d.chain.mine();
+        d.driver.tick(&mut 0).await;
+        assert_eq!(
+            state_of(&d.model),
+            TradeState::TradeClosed(ClosureType::SellersRedirect),
+            "force_closed={force_closed}"
+        );
+    }
     Ok(())
 }

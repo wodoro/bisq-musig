@@ -134,7 +134,7 @@ impl TradeModel {
             .ok_or(RecordError::Field("penalty_tx"))?;
         let buyer_txs = arbitration_of(record.buyer_txs.as_ref(), network)?;
         let seller_txs = arbitration_of(record.seller_txs.as_ref(), network)?;
-        let timelocks = timelocks_of(&buyer_txs, &seller_txs, network)?;
+        let timelocks = timelocks_of(&buyer_txs, &seller_txs)?;
         let timing = timing_of(record.timing_policy.as_ref(), network, timelocks)?;
         Ok(Self {
             trade_id: record.trade_id.clone(),
@@ -251,11 +251,7 @@ fn fee_agreement_of(record: &pb::FeeAgreement) -> Result<FeeAgreement> {
 /// The lock values of a stored trade, read from its own builders, which hold the same three for
 /// the txs of both traders (ADR-0002 D3 (e)). They are checked, as they did not come from the
 /// profile.
-fn timelocks_of(
-    buyer_txs: &ArbitrationTxs,
-    seller_txs: &ArbitrationTxs,
-    network: Network,
-) -> Result<TimelockParams> {
+fn timelocks_of(buyer_txs: &ArbitrationTxs, seller_txs: &ArbitrationTxs) -> Result<TimelockParams> {
     let height = |lock: Option<&relative::LockTime>| match lock {
         Some(relative::LockTime::Blocks(height)) => Ok(height.value()),
         _ => Err(RecordError::Field("lock time")),
@@ -274,13 +270,8 @@ fn timelocks_of(
     timelocks
         .check()
         .map_err(|_| RecordError::Field("lock times"))?;
-    // The margins of the network's own policy must fit too: a damaged record must not shorten a
-    // lock below them, as a claim lock of a few blocks on mainnet would be a theft window. A
-    // trade stored under an older profile (C = 720) still fits.
-    protocol::timelocks::profile(network)
-        .timing
-        .check(&timelocks)
-        .map_err(|_| RecordError::Field("lock times"))?;
+    // Locks that keep their own bounds but not the margins of the running binary's policy load,
+    // and the trade is served degraded (ADR-0004 D3, `TradeModel::fits_network_margins`).
     Ok(timelocks)
 }
 
@@ -1014,8 +1005,7 @@ mod tests {
 
     #[test]
     fn every_error_state_survives_a_record_round_trip() -> Result<()> {
-        // INV-0004-07: no daemon code sets an error state before WP-06, so only a record that
-        // holds one shows that the codec keeps its evidence.
+        // INV-0004-07: every error state, with its evidence, survives the codec.
         let trade = Trade::set_up(true)?;
         let mut model = restored(&trade.seller.model)?;
         let txid = |byte| Txid::from_byte_array([byte; 32]);
@@ -1408,8 +1398,9 @@ mod tests {
             Err(RecordError::Field("timing policy"))
         ));
 
-        // A mainnet claim lock of 100 blocks, with a stored policy that fits it, is still below
-        // the margins of the mainnet policy (response margin 144 plus message grace 6).
+        // A mainnet claim lock of 100 blocks, with a stored policy that fits it, is below the
+        // margins of the mainnet policy (response margin 144 plus message grace 6): it loads,
+        // to be served degraded (ADR-0004 D3), as its trade must still be watched and answered.
         let model = TradeModel::new("short".into(), Role::BuyerAsTaker, Network::Bitcoin);
         let mut record = model.to_record();
         set_claim(record.buyer_txs.as_mut(), 100);
@@ -1417,15 +1408,14 @@ mod tests {
         if let Some(timing) = record.timing_policy.as_mut() {
             timing.response_margin = 50;
         }
-        assert!(matches!(
-            TradeModel::from_record(&record),
-            Err(RecordError::Field("lock times"))
-        ));
-        // The shortest claim lock the mainnet policy takes, 151 blocks, restores.
+        let restored = TradeModel::from_record(&record).expect("loads");
+        assert!(!restored.fits_network_margins());
+        // The shortest claim lock the mainnet policy takes, 151 blocks, fits.
         set_claim(record.buyer_txs.as_mut(), 151);
         set_claim(record.seller_txs.as_mut(), 151);
         let restored = TradeModel::from_record(&record).expect("in the margins");
         assert_eq!(restored.timelocks.claim, 151);
+        assert!(restored.fits_network_margins());
     }
 
     #[test]

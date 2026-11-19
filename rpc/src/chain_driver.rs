@@ -2,31 +2,39 @@
 //! status of every tracked trade. Actions follow the status, not the one-off events, so one that
 //! fails (the wallet busy, say) is tried again at the next sync; each is idempotent.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use bdk_wallet::bitcoin::Transaction;
+use bdk_wallet::bitcoin::{Amount, FeeRate, OutPoint, Transaction, Txid, Weight};
 use chain::ChainApiError;
+use chain::observe::{BlockRef, BroadcastOutcome, Submission};
 use protocol::chain_watch::{
-    ANSWERS_PEER_WARNINGS, Party, SpendClass, TRIGGER_DEPTH, WatchedOutput,
+    ANSWERS_PEER_WARNINGS, FINAL_DEPTH, Party, SpendClass, TRIGGER_DEPTH, WatchedOutput,
 };
+use protocol::fees::{self, BumpInput};
+use protocol::state::TradeErrorState;
+use protocol::timelocks::{self, Response, ResponseInput};
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
 use tonic::Status;
 use tracing::{debug, info, warn};
+use wallet::cpfp::{self, CpfpFunding, CpfpRequest};
 
-use crate::chain_engine::{ChainEngine, SpendStatus, TradeChainStatus, TradeOracle};
+use crate::chain_engine::{ChainEngine, OutboxEntry, SpendStatus, TradeChainStatus, TradeOracle};
 use crate::durable_trades::DurableTrades;
-use crate::protocol::{PeerWarningTxResponse, TradeModelMemoryStore, TradeModelStore as _};
+use crate::fee_estimate::FeeEstimator;
+use crate::protocol::{
+    PeerWarningTxResponse, ProtocolErrorKind, TradeModel, TradeModelMemoryStore,
+    TradeModelStore as _,
+};
 use crate::trade_wallet::TradeWallet;
 
-// The answer to a peer's Warning Tx is computed and logged below, never sent. The constant may
-// only become true once the known gaps of INV-0001-21 are closed (a test in `protocol::state`
-// pins that), and then this assertion fails the build until `on_warning` sends the answer
-// (WP-06), so the switch cannot silently make the daemon do nothing.
+// The driver answers a peer's Warning Tx; `protocol::state` keeps the flag false while a gap of
+// INV-0001-21 is known, so a gap that opens again fails the build here.
 const _: () = assert!(
-    !ANSWERS_PEER_WARNINGS,
-    "the chain driver does not send the answer to a peer's Warning Tx yet (WP-06)"
+    ANSWERS_PEER_WARNINGS,
+    "a gap of INV-0001-21 is known: the chain driver must not answer peer Warning Txs"
 );
 
 /// The shortest time between two syncs; a zero period would make the tick panic.
@@ -40,6 +48,39 @@ pub struct ChainDriver {
     pub(crate) trade_models: Arc<TradeModelMemoryStore>,
     pub(crate) trade_wallet: Option<Arc<dyn TradeWallet>>,
     pub(crate) durable: Arc<DurableTrades>,
+    /// The market input of the Penalty and claim targets (ADR-0003 D1): the daemon's estimator,
+    /// which holds the client's pushed estimate (`SetFeeRateEstimate`) too.
+    pub(crate) fee_estimator: Arc<FeeEstimator>,
+    pub(crate) memory: DriverMemory,
+}
+
+/// What the driver keeps between syncs within one run. None of it is needed after a restart:
+/// the obligations are in the chain, the trade store and the outbox.
+#[derive(Default)]
+pub(crate) struct DriverMemory(Mutex<Memory>);
+
+#[derive(Default)]
+struct Memory {
+    /// The tip of the first sync, `t_start` of ADR-0002 D5.
+    start_tip: Option<u32>,
+    /// The confirmed spends of each trade not yet final, by txid: the evidence of a reorg.
+    confirmed: BTreeMap<String, BTreeMap<Txid, BlockRef>>,
+    /// The tip at which a trade's Penalty Tx was last signed anew.
+    penalty_signed_at: BTreeMap<String, u32>,
+    /// The tip at which a trade's script-path claim was last signed.
+    claim_signed_at: BTreeMap<String, u32>,
+    /// The tip at which a trade's Redirect Tx, queued alone, was last looked at for a child.
+    redirect_child_at: BTreeMap<String, u32>,
+    /// The wallet coins of each queued CPFP child, by the txid of its entry.
+    child_coins: BTreeMap<Txid, BTreeSet<OutPoint>>,
+    /// The coins of dropped children still to unlock, kept until their unlock succeeds.
+    unlock_due: BTreeSet<OutPoint>,
+}
+
+impl DriverMemory {
+    fn lock(&self) -> MutexGuard<'_, Memory> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Reads the keys of the trades for the engine. It locks a trade model only briefly, under the
@@ -51,7 +92,7 @@ struct ModelOracle<'a>(&'a TradeModelMemoryStore);
 impl ModelOracle<'_> {
     /// `ask` of the trade's model; false, with a warning, if its state is unusable, so a spend
     /// it would have recognised shows as unknown and is alerted on, never silently.
-    fn ask(&self, trade_id: &str, ask: impl FnOnce(&crate::protocol::TradeModel) -> bool) -> bool {
+    fn ask(&self, trade_id: &str, ask: impl FnOnce(&TradeModel) -> bool) -> bool {
         let Some(model) = self.0.get_trade_model(trade_id) else {
             return false;
         };
@@ -68,10 +109,7 @@ impl ModelOracle<'_> {
 
 impl TradeOracle for ModelOracle<'_> {
     fn holds_seller_payout_key(&self, trade_id: &str) -> bool {
-        self.ask(
-            trade_id,
-            crate::protocol::TradeModel::has_sellers_share_for_my_output,
-        )
+        self.ask(trade_id, TradeModel::has_sellers_share_for_my_output)
     }
 
     fn reveals_sellers_share(&self, trade_id: &str, tx: &Transaction) -> bool {
@@ -124,24 +162,658 @@ impl ChainDriver {
                 confirmations = event.spend.confirmations,
                 "Trade output spent."
             );
-            // Reported once per tx and block: nothing is sent yet that a retry would need.
-            if let SpendClass::Warning(poster) = event.spend.class {
-                self.on_warning(&event.trade_id, poster, event.spend.confirmations);
-            }
         }
+        self.release_dropped_child_coins().await;
+        let mut market = None;
         for trade_id in self.engine.tracked_ids() {
             let status = self.engine.subscribe(&trade_id).borrow().clone();
             if let Some(status) = status {
-                self.act(&trade_id, &status).await;
+                if market.is_none() && needs_relay_floor(&status) {
+                    market = Some(self.market().await);
+                }
+                self.act(&trade_id, &status, market.unwrap_or_default())
+                    .await;
             }
         }
         Ok(())
     }
 
-    async fn act(&self, trade_id: &str, status: &TradeChainStatus) {
+    /// The relay floor and the fee estimate, read once per sync and with no trade locked.
+    async fn market(&self) -> Market {
+        let estimate = self.fee_estimator.estimate(Instant::now()).await.rate();
+        Market {
+            relay_floor: self.engine.relay_floor().await,
+            estimate,
+        }
+    }
+
+    /// The closures and answers that `status` calls for (ADR-0005 D7). Each is derived from the
+    /// chain and the model as they are now, so one that fails is taken again at the next sync,
+    /// also after a restart.
+    async fn act(&self, trade_id: &str, status: &TradeChainStatus, mut market: Market) {
         if let Some(swap) = swap_to_close_on(status) {
             self.close_on_swap(trade_id, &swap.tx).await;
         }
+        let Some(model) = self.trade_models.get_trade_model(trade_id) else {
+            return;
+        };
+        // The floor of a resumed own Warning Tx, read with no trade locked.
+        if market.relay_floor.is_none()
+            && model
+                .lock()
+                .is_ok_and(|m| m.posted_my_warning_tx() && !payout_spent(status))
+        {
+            market.relay_floor = self.engine.relay_floor().await;
+        }
+        let start_tip = *self
+            .memory
+            .lock()
+            .start_tip
+            .get_or_insert(status.tip_height);
+        let degraded = self.durable.is_degraded(trade_id);
+        let entry = {
+            let Ok(mut model) = model.lock() else {
+                warn!(
+                    trade_id,
+                    "The trade state is unusable: its chain facts are not acted on."
+                );
+                return;
+            };
+            if let Err(e) = self.record_facts(&mut model, status) {
+                warn!(trade_id, error = %e, "The chain facts of the trade are not stored; retrying.");
+                return;
+            }
+            let queued = self.engine.queued_for(trade_id);
+            let facts = Facts {
+                status,
+                start_tip,
+                relay_floor: market.relay_floor,
+                estimate: market.estimate,
+                degraded,
+                queued: &queued,
+            };
+            match self.next_tx(&model, &facts) {
+                Ok(next) => next,
+                Err(e) => {
+                    warn!(trade_id, error = %e, "The trade's next tx cannot be built; retrying.");
+                    None
+                }
+            }
+        };
+        let Some(mut next) = entry else {
+            return;
+        };
+        trade_id.clone_into(&mut next.entry.trade_id);
+        if let Some(child_for) = next.child.take() {
+            self.attach_child(trade_id, &mut next, &child_for).await;
+        }
+        let txid = next.entry.txid();
+        if let Some(replaced) = next.replaces {
+            // Queued before the old one is forgotten, so a crash in between keeps one of them.
+            if let Err(e) = self.engine.enqueue(&next.entry) {
+                warn!(trade_id, error = %e, "The bumped tx is not queued; retrying.");
+                return;
+            }
+            if !next.keep_replaced_until_taken {
+                self.engine.forget(replaced);
+            }
+        }
+        match self.engine.broadcast(next.entry).await {
+            Ok(outcome) => {
+                info!(trade_id, %txid, what = next.what, ?outcome, "Trade tx sent.");
+                if let (Some(replaced), true) = (next.replaces, next.keep_replaced_until_taken) {
+                    // One entry per escrow: the replaced tx goes once a node took the new one,
+                    // else the new one goes and is tried again at the next block. A tx relayed
+                    // over P2P is not known to be taken (a peer may drop a replacement), so both
+                    // stay queued and the chain decides.
+                    if outcome.reached_network() && outcome != BroadcastOutcome::Relayed {
+                        self.engine.forget(replaced);
+                        debug!(trade_id, %replaced, "The replaced tx left the outbox.");
+                    } else if outcome != BroadcastOutcome::Relayed {
+                        self.engine.forget(txid);
+                        debug!(trade_id, %replaced, "The replaced tx stays queued.");
+                    }
+                }
+            }
+            Err(e) => warn!(trade_id, %txid, error = %e, "A trade tx is not queued; retrying."),
+        }
+    }
+
+    /// Moves the model by the confirmed spends of `status` and commits it: the peer's Warning
+    /// Tx, a closure on an escrow, and the error state of a reorg (ADR-0004 D6).
+    fn record_facts(
+        &self,
+        model: &mut TradeModel,
+        status: &TradeChainStatus,
+    ) -> Result<(), Status> {
+        let me = model.party();
+        let mut changed = false;
+        for spend in status
+            .spends
+            .iter()
+            .filter(|s| s.confirmations >= TRIGGER_DEPTH)
+        {
+            changed |= match (spend.watched, spend.class) {
+                (
+                    WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout,
+                    SpendClass::Warning(poster),
+                ) if poster != me => model.record_peers_warning(spend.txid, spend.block.hash)?,
+                (WatchedOutput::Escrow(_), class) => model.close_on_escrow_spend(class)?,
+                _ => false,
+            };
+        }
+        let (reorged, seen) = self.check_reorg(model, status);
+        if changed || reorged {
+            self.durable.finish(model, Ok(()))?;
+        }
+        // Kept only once the model is committed, so that a failed commit sees the reorg again.
+        self.memory
+            .lock()
+            .confirmed
+            .insert(model.trade_id().to_owned(), seen);
+        Ok(())
+    }
+
+    /// Sets [`TradeErrorState::Reorged`] when a confirmed spend seen before, and not final then,
+    /// is no longer in that block of the best chain; clears it once that tx is final again. The
+    /// evidence lives in this run only: a reorg while the daemon is down is not seen (impl-notes).
+    /// Returns whether the model changed and the spends to compare the next status with.
+    fn check_reorg(
+        &self,
+        model: &mut TradeModel,
+        status: &TradeChainStatus,
+    ) -> (bool, BTreeMap<Txid, BlockRef>) {
+        let seen = self
+            .memory
+            .lock()
+            .confirmed
+            .get(model.trade_id())
+            .cloned()
+            .unwrap_or_default();
+        let current: BTreeMap<Txid, (BlockRef, u32)> = status
+            .spends
+            .iter()
+            .filter(|s| s.confirmations >= TRIGGER_DEPTH && moves_state(s.class))
+            .map(|s| (s.txid, (s.block, s.confirmations)))
+            .collect();
+        let mut changed = false;
+        for (txid, block) in &seen {
+            if current
+                .get(txid)
+                .is_none_or(|(now, _)| now.hash != block.hash)
+            {
+                changed |= model.set_reorged(*txid, block.hash);
+            }
+        }
+        let final_again = match model.error_state() {
+            Some(TradeErrorState::Reorged { txid, .. }) => {
+                current.get(txid).is_some_and(|(_, c)| *c >= FINAL_DEPTH)
+            }
+            _ => false,
+        };
+        if final_again {
+            changed |= model.clear_reorged();
+        }
+        let seen = current
+            .into_iter()
+            .filter(|(_, (_, c))| *c < FINAL_DEPTH)
+            .map(|(txid, (block, _))| (txid, block))
+            .collect();
+        (changed, seen)
+    }
+
+    /// The tx that the trade's chain view calls for next, if any (ADR-0001 D6, ADR-0002 D5,
+    /// ADR-0003 D4): the answer to a confirmed peer Warning Tx, or our claim of our own escrow.
+    fn next_tx(&self, model: &TradeModel, facts: &Facts<'_>) -> ModelResult<Option<NextTx>> {
+        let me = model.party();
+        let status = facts.status;
+        let tip = status.tip_height;
+        let escrow_spent = |party| {
+            status
+                .spends
+                .iter()
+                .any(|s| s.watched == WatchedOutput::Escrow(party))
+        };
+        let warning = |poster| {
+            status.spends.iter().find(|s| {
+                s.class == SpendClass::Warning(poster)
+                    && s.confirmations >= TRIGGER_DEPTH
+                    && matches!(
+                        s.watched,
+                        WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout
+                    )
+            })
+        };
+        let peer = other(me);
+        if let Some(peers_warning) = warning(peer).filter(|_| !escrow_spent(peer)) {
+            return self.answer(model, facts, peers_warning.block.height);
+        }
+        if let Some(own_warning) = warning(me).filter(|_| !escrow_spent(me)) {
+            let claim_from = model.timelocks().first_claim_tip(own_warning.block.height);
+            if tip < claim_from {
+                return Ok(None);
+            }
+            return self.claim(model, facts);
+        }
+        if model.posted_my_warning_tx() {
+            return Self::resume_warning(model, facts);
+        }
+        Ok(None)
+    }
+
+    /// Our Warning Tx, alone, for an own Warning state whose step stopped before the outbox entry
+    /// and was not called again (ADR-0005 D8): from its first valid tip, while no deposit payout
+    /// is spent and nothing queues it, and only if its presigned rate meets the relay floor, as
+    /// a child needs the wallet and is `PublishWarningTx`'s to build. An error state does not
+    /// stop it: INV-0004-10 refuses a new decision to post, and this sends the Warning Tx that
+    /// the trade decided on already, as its outbox entry would (INV-0001-25), such as one that a
+    /// reorg took out of the chain after the engine dropped its final entry.
+    fn resume_warning(model: &TradeModel, facts: &Facts<'_>) -> ModelResult<Option<NextTx>> {
+        let status = facts.status;
+        let own = model.my_warning_tx()?;
+        let txid = own.tx.compute_txid();
+        let valid = status
+            .deposit
+            .block_height
+            .is_some_and(|h| status.tip_height >= model.timelocks().first_warning_tip(h));
+        let relayable = facts
+            .relay_floor
+            .is_some_and(|floor| own.fee / own.tx.weight() >= floor);
+        if !valid
+            || !relayable
+            || payout_spent(status)
+            || facts.queued.iter().any(|e| e.txid() == txid)
+        {
+            return Ok(None);
+        }
+        Ok(Some(NextTx::single(own.tx, "own Warning Tx, resumed")))
+    }
+
+    /// The Redirect or Penalty Tx, once [`timelocks::choose_response`] calls for it, and a new
+    /// Penalty Tx at the bumped rate once [`fees::should_bump`] does (INV-0003-09).
+    fn answer(
+        &self,
+        model: &TradeModel,
+        facts: &Facts<'_>,
+        warning_height: u32,
+    ) -> ModelResult<Option<NextTx>> {
+        let tip = facts.status.tip_height;
+        let input = ResponseInput {
+            key_held: model.holds_peers_escrow_key(),
+            warning_height,
+            start_tip: facts.start_tip,
+            messages_processed: false,
+            tip,
+        };
+        let escrow = model.peers_escrow()?;
+        let queued = queued_spend_of(facts.queued, escrow.outpoint);
+        match timelocks::choose_response(&model.timelocks(), &model.timing(), &input) {
+            Response::Redirect => self.redirect(model, facts, queued),
+            Response::Penalty if facts.degraded => stored_answer(model, &input, queued),
+            Response::Penalty => {
+                // A Redirect Tx queued before the key arrived is replaced at once, a queued
+                // Penalty Tx by a bumped one. Picked by txid, as a crash between the enqueue of
+                // a replacement and the forget of the old entry leaves both.
+                let redirect = model.my_redirect_tx()?.compute_txid();
+                let queued_penalty = facts
+                    .queued
+                    .iter()
+                    .filter(|q| q.txid() != redirect)
+                    .find(|q| spends(q, escrow.outpoint));
+                let queued_redirect = facts.queued.iter().find(|q| q.txid() == redirect);
+                let paid = queued_penalty
+                    .map(|q| rate_of(q.submission.main_tx(), escrow.prevout.value))
+                    .transpose()?;
+                if queued_penalty.is_none()
+                    && queued_redirect.is_some()
+                    && self.memory.lock().penalty_signed_at.get(model.trade_id()) == Some(&tip)
+                {
+                    // The node did not take the Penalty Tx in place of the Redirect Tx at this
+                    // tip: once per block, not at every sync.
+                    return Ok(None);
+                }
+                let policy = fees::bump_policy(model.network());
+                let deadline = model
+                    .timing()
+                    .response_deadline(&model.timelocks(), warning_height);
+                // The interval of a Penalty Tx queued before this run starts at the first sync.
+                let since = paid.map(|_| {
+                    let mut memory = self.memory.lock();
+                    let at = memory
+                        .penalty_signed_at
+                        .entry(model.trade_id().to_owned())
+                        .or_insert(tip);
+                    tip.saturating_sub(*at)
+                });
+                let cap = model.max_penalty_fee_rate()?;
+                let target = fees::bump_target(
+                    policy,
+                    &BumpInput {
+                        presigned: model.prepared_fee_rate()?,
+                        estimate: facts.estimate,
+                        relay_floor: facts.relay_floor,
+                        previous_target: paid,
+                        blocks_to_deadline: Some(deadline.saturating_sub(tip)),
+                        blocks_since_bump: since.unwrap_or(0),
+                    },
+                )
+                .min(cap);
+                if paid.is_some_and(|paid| !fees::should_bump(policy, paid, target, false, since)) {
+                    return Ok(None);
+                }
+                let replaced = queued_penalty.or(queued_redirect);
+                let needed = replaced
+                    .map(|old| replacement_rate(old, escrow.prevout.value, PENALTY_WEIGHT))
+                    .transpose()?;
+                let rate = match needed {
+                    None => target,
+                    Some(Some(needed)) if needed <= cap => target.max(needed),
+                    Some(Some(needed)) => {
+                        debug!(trade_id = model.trade_id(), %needed, %cap,
+                            "The Penalty Tx cannot replace the queued tx within its cap.");
+                        return Ok(None);
+                    }
+                    // A package queued without its fee, by an earlier binary: the cap, the most
+                    // it may offer.
+                    Some(None) => cap,
+                };
+                let PeerWarningTxResponse::Penalty(tx) =
+                    model.response_to_peers_warning_tx(rate)?
+                else {
+                    return Ok(None);
+                };
+                self.memory
+                    .lock()
+                    .penalty_signed_at
+                    .insert(model.trade_id().to_owned(), tip);
+                let mut next = NextTx::single(tx, "Penalty Tx");
+                next.replaces = replaced.map(OutboxEntry::txid);
+                // A Redirect Tx that the node keeps confirms in place of a refused Penalty Tx.
+                next.keep_replaced_until_taken = queued_penalty.is_none();
+                Ok(Some(next))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Our Redirect Tx, with a CPFP child from wallet coins while its presigned rate is below the
+    /// target (ADR-0003 D4 (f)): the Redirect reserve of D4 (e) is not built, so the wallet's
+    /// coins fund it, and a wallet without coins sends the Redirect Tx alone. A Redirect Tx
+    /// queued alone that the target outgrew gets a child at most once per block. Without a relay
+    /// floor nothing says that a child is needed, so none is built. A child is built once; one at a
+    /// new target is `BumpFee`'s (WP-10). The child signs wallet coins only, so a degraded trade
+    /// gets one too: nothing of the trade is signed anew.
+    fn redirect(
+        &self,
+        model: &TradeModel,
+        facts: &Facts<'_>,
+        queued: Option<&OutboxEntry>,
+    ) -> ModelResult<Option<NextTx>> {
+        let redirect = model.my_redirect_tx()?;
+        let queued_alone = match queued {
+            None => false,
+            Some(q)
+                if q.txid() == redirect.compute_txid()
+                    && matches!(q.submission, Submission::Single(_)) =>
+            {
+                true
+            }
+            Some(_) => return Ok(None),
+        };
+        let spent = model.peers_escrow()?.prevout.value;
+        let presigned = rate_of(&redirect, spent)?;
+        let target = fees::bump_target(
+            fees::bump_policy(model.network()),
+            &BumpInput {
+                presigned,
+                estimate: facts.estimate,
+                relay_floor: facts.relay_floor,
+                previous_target: None,
+                blocks_to_deadline: None,
+                blocks_since_bump: 0,
+            },
+        );
+        let wants_child = facts.relay_floor.is_some() && presigned < target;
+        if queued_alone {
+            let tip = facts.status.tip_height;
+            let mut memory = self.memory.lock();
+            let tried_at = memory
+                .redirect_child_at
+                .insert(model.trade_id().to_owned(), tip);
+            if !wants_child || tried_at == Some(tip) {
+                return Ok(None);
+            }
+        }
+        let paid = redirect.output.iter().map(|o| o.value).sum();
+        let parent_fee = spent
+            .checked_sub(paid)
+            .ok_or(ProtocolErrorKind::MalformedPreparedTx("own redirect tx"))?;
+        let mut next = NextTx::single(redirect, "Redirect Tx");
+        next.entry.parent_fee_rate = Some(presigned);
+        if wants_child {
+            next.child = Some(ChildFor {
+                own_vout: model.my_redirect_anchor_vout()?,
+                parent_fee,
+                target,
+                max_package_fee: fees::bump_spend_cap(spent),
+            });
+        }
+        Ok(Some(next))
+    }
+
+    /// Builds the CPFP child of `next` from wallet coins, queues the package and locks the coins
+    /// that the child spends besides the anchor, all with the wallet held, as `PublishWarningTx`
+    /// does. A child the wallet cannot build leaves the tx to go out alone.
+    async fn attach_child(&self, trade_id: &str, next: &mut NextTx, child_for: &ChildFor) {
+        let Some(trade_wallet) = &self.trade_wallet else {
+            return;
+        };
+        let mut wallet = match trade_wallet.lock().await {
+            Ok(wallet) => wallet,
+            Err(e) => {
+                warn!(trade_id, error = %e, "No CPFP child: the wallet is busy; the tx goes alone.");
+                return;
+            }
+        };
+        let parent = next.entry.submission.main_tx().clone();
+        let request = CpfpRequest {
+            parent: &parent,
+            own_vout: child_for.own_vout,
+            parent_fee: child_for.parent_fee,
+            target: child_for.target,
+            funding: CpfpFunding::WalletCoins,
+            max_package_fee: child_for.max_package_fee,
+            replaces: None,
+        };
+        let child = match wallet.build_cpfp_child(&request) {
+            Ok(child) => child,
+            Err(e) => {
+                warn!(trade_id, what = next.what, error = %e, "No CPFP child; the tx goes alone.");
+                return;
+            }
+        };
+        let parent_txid = parent.compute_txid();
+        let coins: Vec<OutPoint> = child
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .filter(|o| o.txid != parent_txid)
+            .collect();
+        next.entry.package_fee = cpfp::package_fee(&request, &child, None).ok();
+        next.entry.submission = Submission::Package { parent, child };
+        next.what = "Redirect Tx with a CPFP child";
+        // The entry first, as the obligation, then the locks. A lock that fails leaves its coin
+        // selectable by another spend, which would only cost the child, until the next open of
+        // the store locks it again.
+        if let Err(e) = self.engine.enqueue(&next.entry) {
+            warn!(trade_id, error = %e, "The package is not queued; retrying.");
+            next.entry.submission = Submission::Single(next.entry.submission.main_tx().clone());
+            next.entry.package_fee = None;
+            return;
+        }
+        for coin in coins {
+            if let Err(e) = wallet.lock_utxo(coin) {
+                warn!(trade_id, %coin, error = %e, "A coin of a CPFP child is not locked.");
+            }
+        }
+    }
+
+    /// Our claim of our escrow: the presigned key-path Claim Tx while it pays the target, else
+    /// the script-path claim at the target, its fee within the spend cap of the escrow (ADR-0001
+    /// D1, ADR-0003 D4 (d)). A queued claim that pays less than the target, as the relay floor
+    /// rose after it was sent, is replaced by a script-path claim at most once per bump
+    /// interval; the claim has no deadline, so it never turns urgent. A degraded trade makes no
+    /// new signature (ADR-0004 D3), so it sends the presigned one only.
+    fn claim(&self, model: &TradeModel, facts: &Facts<'_>) -> ModelResult<Option<NextTx>> {
+        let escrow = model.my_escrow()?;
+        let spent = escrow.prevout.value;
+        let queued = queued_spend_of(facts.queued, escrow.outpoint);
+        let (presigned, presigned_rate) = model.my_claim_tx()?;
+        let key_path = || NextTx::single(presigned.clone(), "Claim Tx (key path)");
+        if facts.degraded {
+            return Ok(queued.is_none().then(key_path));
+        }
+        let policy = fees::bump_policy(model.network());
+        let paid = queued
+            .map(|q| rate_of(q.submission.main_tx(), spent))
+            .transpose()?;
+        let target = fees::bump_target(
+            policy,
+            &BumpInput {
+                presigned: presigned_rate,
+                estimate: facts.estimate,
+                relay_floor: facts.relay_floor,
+                previous_target: paid,
+                blocks_to_deadline: None,
+                blocks_since_bump: 0,
+            },
+        );
+        let tip = facts.status.tip_height;
+        let Some((old, paid)) = queued.zip(paid) else {
+            if presigned_rate >= target {
+                return Ok(Some(key_path()));
+            }
+            return Ok(Some(
+                match capped_script_path_claim(model, target, None, spent)? {
+                    Some(claim) if rate_of(&claim, spent)? > presigned_rate => {
+                        self.memory
+                            .lock()
+                            .claim_signed_at
+                            .insert(model.trade_id().to_owned(), tip);
+                        NextTx::single(claim, "Claim Tx (script path)")
+                    }
+                    // The cap leaves no better rate than the presigned one.
+                    _ => key_path(),
+                },
+            ));
+        };
+        let since = {
+            let mut memory = self.memory.lock();
+            let at = memory
+                .claim_signed_at
+                .entry(model.trade_id().to_owned())
+                .or_insert(tip);
+            tip.saturating_sub(*at)
+        };
+        if !fees::should_bump(policy, paid, target, false, Some(since)) {
+            return Ok(None);
+        }
+        let Some(claim) = capped_script_path_claim(model, target, Some(old), spent)? else {
+            debug!(
+                trade_id = model.trade_id(),
+                "The claim cannot be replaced within its cap."
+            );
+            return Ok(None);
+        };
+        self.memory
+            .lock()
+            .claim_signed_at
+            .insert(model.trade_id().to_owned(), tip);
+        let mut next = NextTx::single(claim, "Claim Tx (script path), bumped");
+        next.replaces = Some(old.txid());
+        next.keep_replaced_until_taken = true;
+        Ok(Some(next))
+    }
+
+    /// Unlocks the wallet coins of a CPFP child whose entry left the outbox, or whose entry has
+    /// another child now (ADR-0003 D4): the child never confirmed, or it did and its coins are
+    /// spent, so the lock is no longer needed either way. Coins still in a queued child stay, and
+    /// a coin stays due until its unlock succeeds, a busy wallet included.
+    async fn release_dropped_child_coins(&self) {
+        let Some(trade_wallet) = &self.trade_wallet else {
+            return;
+        };
+        let current = self.queued_child_coins();
+        let due = {
+            let mut memory = self.memory.lock();
+            let still: BTreeSet<OutPoint> = current.values().flatten().copied().collect();
+            let dropped: Vec<OutPoint> = memory
+                .child_coins
+                .values()
+                .flatten()
+                .filter(|coin| !still.contains(coin))
+                .copied()
+                .collect();
+            memory.unlock_due.extend(dropped);
+            memory.child_coins = current;
+            memory.unlock_due.clone()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let mut wallet = match trade_wallet.lock().await {
+            Ok(wallet) => wallet,
+            Err(e) => {
+                warn!(error = %e, "The coins of a dropped CPFP child stay locked; retrying.");
+                return;
+            }
+        };
+        // Read again with the wallet held, as a step that queues a child holds it too: a coin
+        // that a child queued meanwhile spends stays locked.
+        let still: BTreeSet<OutPoint> = self.queued_child_coins().into_values().flatten().collect();
+        let locked: BTreeSet<OutPoint> = wallet.list_locked_utxos().into_iter().collect();
+        let mut settled = BTreeSet::new();
+        for coin in &due {
+            if still.contains(coin) || !locked.contains(coin) {
+                settled.insert(*coin);
+                continue;
+            }
+            match wallet.unlock_utxo(*coin) {
+                Ok(()) => {
+                    info!(%coin, "Coin of a dropped CPFP child released.");
+                    settled.insert(*coin);
+                }
+                Err(e) => {
+                    warn!(%coin, error = %e, "A coin of a dropped CPFP child stays locked; retrying.");
+                }
+            }
+        }
+        self.memory
+            .lock()
+            .unlock_due
+            .retain(|coin| !settled.contains(coin));
+    }
+
+    /// The wallet coins of each queued CPFP child, by the txid of its entry.
+    fn queued_child_coins(&self) -> BTreeMap<Txid, BTreeSet<OutPoint>> {
+        self.engine
+            .tracked_ids()
+            .iter()
+            .flat_map(|id| self.engine.queued_for(id))
+            .filter_map(|entry| match &entry.submission {
+                Submission::Package { parent, child } => {
+                    let parent_txid = parent.compute_txid();
+                    let coins = child
+                        .input
+                        .iter()
+                        .map(|i| i.previous_output)
+                        .filter(|o| o.txid != parent_txid)
+                        .collect();
+                    Some((entry.txid(), coins))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The buyer's side of a Swap Tx on chain (ADR-0001 D3 (c)): the adaptor signature reveals the
@@ -187,41 +859,239 @@ impl ChainDriver {
             Err(e) => warn!(trade_id, error = %e, "Swap Tx seen, but the close failed; retrying."),
         }
     }
+}
 
-    /// A confirmed Warning Tx. The peer's is answered by the Redirect or Penalty Tx, but only once
-    /// the known gaps of INV-0001-21 are closed (WP-06): until then the answer is computed and
-    /// reported, never sent.
-    fn on_warning(&self, trade_id: &str, poster: Party, confirmations: u32) {
-        let Some(model) = self.trade_models.get_trade_model(trade_id) else {
-            return;
-        };
-        let Ok(model) = model.lock() else {
-            warn!(
-                trade_id,
-                "A Warning Tx is on chain, but the trade state is unusable."
-            );
-            return;
-        };
-        let me = if model.am_buyer() {
-            Party::Buyer
-        } else {
-            Party::Seller
-        };
-        if poster == me {
-            return;
+type ModelResult<T> = Result<T, ProtocolErrorKind>;
+
+/// The answer of a degraded trade, which makes no new signature (ADR-0004 D3): the stored Penalty
+/// Tx, or the presigned Redirect Tx when it is due and none is stored (the close paths compute
+/// it, so a key that came in a close that failed after its commit leaves none), as an unanswered
+/// Warning Tx loses the escrow.
+fn stored_answer(
+    model: &TradeModel,
+    input: &ResponseInput,
+    queued: Option<&OutboxEntry>,
+) -> ModelResult<Option<NextTx>> {
+    let without_key = ResponseInput {
+        key_held: false,
+        ..*input
+    };
+    let (tx, what) = match model.signed_penalty_tx() {
+        Ok(tx) => (tx.clone(), "stored Penalty Tx"),
+        Err(_)
+            if queued.is_none()
+                && timelocks::choose_response(
+                    &model.timelocks(),
+                    &model.timing(),
+                    &without_key,
+                ) == Response::Redirect =>
+        {
+            (model.my_redirect_tx()?, "Redirect Tx, no stored Penalty Tx")
         }
-        let answer = match model.prepared_response_to_peers_warning_tx() {
-            Ok(PeerWarningTxResponse::Penalty(tx)) => format!("Penalty Tx {}", tx.compute_txid()),
-            Ok(PeerWarningTxResponse::Redirect(tx)) => {
-                format!("Redirect Tx {}", tx.compute_txid())
-            }
-            Err(e) => format!("none ({e})"),
-        };
-        warn!(
-            trade_id,
-            confirmations, answer, "The peer's Warning Tx is on chain; the answer is NOT sent."
-        );
+        Err(_) => return Ok(None),
+    };
+    Ok(queued
+        .is_none_or(|q| q.txid() != tx.compute_txid())
+        .then(|| NextTx::single(tx, what)))
+}
+
+/// The fee inputs of a sync, the same for every trade.
+#[derive(Clone, Copy, Default)]
+struct Market {
+    relay_floor: Option<FeeRate>,
+    estimate: Option<FeeRate>,
+}
+
+/// What [`ChainDriver::next_tx`] decides on, besides the model.
+struct Facts<'a> {
+    status: &'a TradeChainStatus,
+    start_tip: u32,
+    relay_floor: Option<FeeRate>,
+    /// The fresh or else the last known fee estimate, if the daemon has a source.
+    estimate: Option<FeeRate>,
+    degraded: bool,
+    /// The trade's queued outbox entries.
+    queued: &'a [OutboxEntry],
+}
+
+/// A tx to send, and the queued entry it replaces.
+struct NextTx {
+    entry: OutboxEntry,
+    replaces: Option<Txid>,
+    /// The replaced entry stays queued until the backend took the new tx, which otherwise is
+    /// forgotten.
+    keep_replaced_until_taken: bool,
+    /// The CPFP child to build from wallet coins before it is sent.
+    child: Option<ChildFor>,
+    what: &'static str,
+}
+
+/// What a CPFP child from wallet coins is built for (`CpfpRequest` without the parent).
+struct ChildFor {
+    own_vout: u32,
+    parent_fee: Amount,
+    target: FeeRate,
+    max_package_fee: Amount,
+}
+
+impl NextTx {
+    const fn single(tx: Transaction, what: &'static str) -> Self {
+        Self {
+            entry: OutboxEntry {
+                trade_id: String::new(),
+                submission: Submission::Single(tx),
+                parent_fee_rate: None,
+                package_fee: None,
+            },
+            replaces: None,
+            keep_replaced_until_taken: false,
+            child: None,
+            what,
+        }
     }
+}
+
+const fn other(party: Party) -> Party {
+    match party {
+        Party::Buyer => Party::Seller,
+        Party::Seller => Party::Buyer,
+    }
+}
+
+/// Whether the trade's state rests on a confirmed spend of this class.
+const fn moves_state(class: SpendClass) -> bool {
+    matches!(
+        class,
+        SpendClass::Warning(_)
+            | SpendClass::Redirect(_)
+            | SpendClass::Claim(_)
+            | SpendClass::Penalty(_)
+            | SpendClass::Swap
+    )
+}
+
+/// Whether a deposit payout is spent, in a block or not.
+fn payout_spent(status: &TradeChainStatus) -> bool {
+    status.spends.iter().any(|s| {
+        matches!(
+            s.watched,
+            WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout
+        )
+    })
+}
+
+/// Whether a sync may send a tx whose fee needs the relay floor: a Warning Tx is confirmed.
+fn needs_relay_floor(status: &TradeChainStatus) -> bool {
+    status
+        .spends
+        .iter()
+        .any(|s| matches!(s.class, SpendClass::Warning(_)) && s.confirmations >= TRIGGER_DEPTH)
+}
+
+/// The queued entry whose tx spends `outpoint` and pays the most fee: after a P2P relay a
+/// replaced spend stays queued beside its replacement, and a bump compares with the newest. Every
+/// spend of an escrow has it as its one input, so the most fee is the least paid out.
+fn queued_spend_of(queued: &[OutboxEntry], outpoint: OutPoint) -> Option<&OutboxEntry> {
+    queued
+        .iter()
+        .filter(|e| spends(e, outpoint))
+        .min_by_key(|e| {
+            e.submission
+                .main_tx()
+                .output
+                .iter()
+                .map(|o| o.value)
+                .sum::<Amount>()
+        })
+}
+
+/// Whether the main tx of `entry` spends `outpoint`.
+fn spends(entry: &OutboxEntry, outpoint: OutPoint) -> bool {
+    entry
+        .submission
+        .main_tx()
+        .input
+        .iter()
+        .any(|i| i.previous_output == outpoint)
+}
+
+/// The signed weight of the Penalty Tx, which has one key-path input and one output.
+const PENALTY_WEIGHT: Weight = protocol::transaction::SIGNED_FORWARDING_TX_WEIGHT;
+
+/// The rate of a node's increment for a replacement: Bitcoin Core's `-incrementalrelayfee`
+/// default of 1 sat/vB, an upper bound of the lower defaults of later versions.
+const INCREMENTAL_RELAY_FEE: FeeRate = FeeRate::from_sat_per_kwu(250);
+
+/// The lowest rate at which a tx of `weight` replaces the queued entry `old`, whose main tx spends
+/// `spent` (BIP 125 rules 3, 4 and 6): a fee of at least the old fee, of a package its parent's
+/// and child's together, plus the increment on the new size, and a higher rate than the old main
+/// tx's own. `None` for a package queued without its fee.
+fn replacement_rate(
+    old: &OutboxEntry,
+    spent: Amount,
+    weight: Weight,
+) -> ModelResult<Option<FeeRate>> {
+    let old_tx = old.submission.main_tx();
+    let paid = old_tx.output.iter().map(|o| o.value).sum();
+    let parent_fee = spent
+        .checked_sub(paid)
+        .ok_or(ProtocolErrorKind::MalformedPreparedTx("queued tx fee"))?
+        .to_sat();
+    // A package is replaced with its child, whose fee the replacement pays too (rule 3); the
+    // rate it beats is the parent's own, the one tx it conflicts with directly.
+    let old_fee = match (&old.submission, old.package_fee) {
+        (Submission::Single(_), _) => parent_fee,
+        (Submission::Package { .. }, Some(package_fee)) => package_fee.to_sat().max(parent_fee),
+        _ => return Ok(None),
+    };
+    let increment = INCREMENTAL_RELAY_FEE
+        .to_sat_per_kwu()
+        .saturating_mul(weight.to_vbytes_ceil() * 4)
+        .div_ceil(1000);
+    // Rounded up, so that the fee at the rate is at least the old fee plus the increment.
+    let by_fee = old_fee
+        .saturating_add(increment)
+        .saturating_mul(1000)
+        .div_ceil(weight.to_wu().max(1));
+    let by_rate = parent_fee.saturating_mul(1000) / old_tx.weight().to_wu().max(1) + 1;
+    Ok(Some(FeeRate::from_sat_per_kwu(by_fee.max(by_rate))))
+}
+
+/// The script-path claim at `rate`, at least at the rate that replaces the queued claim
+/// `replaces`, with its fee within the spend cap of the escrow that it spends, `spent` (ADR-0003
+/// D4 (d)): a relay floor, which one peer of a compact block filter node may raise, never takes
+/// more. Above the cap it is signed at the cap rate, and `None` if that rate is below the floor
+/// or does not replace `replaces`.
+fn capped_script_path_claim(
+    model: &TradeModel,
+    rate: FeeRate,
+    replaces: Option<&OutboxEntry>,
+    spent: Amount,
+) -> ModelResult<Option<Transaction>> {
+    let weight = model.script_path_claim_weight()?;
+    let cap_rate = fees::bump_spend_cap(spent) / weight;
+    let needed = match replaces {
+        Some(old) => replacement_rate(old, spent, weight)?,
+        None => None,
+    };
+    let rate = rate.max(needed.unwrap_or(FeeRate::ZERO));
+    let rate = if rate <= cap_rate {
+        rate
+    } else if cap_rate < fees::FEE_RATE_FLOOR || needed.is_some_and(|needed| needed > cap_rate) {
+        return Ok(None);
+    } else {
+        cap_rate
+    };
+    Ok(Some(model.sign_script_path_claim(rate)?))
+}
+
+/// The rate of a one-input tx that spends `spent`.
+fn rate_of(tx: &Transaction, spent: Amount) -> ModelResult<FeeRate> {
+    let paid = tx.output.iter().map(|o| o.value).sum();
+    let fee = spent
+        .checked_sub(paid)
+        .ok_or(ProtocolErrorKind::MalformedPreparedTx("queued tx fee"))?;
+    Ok(fee / tx.weight())
 }
 
 /// The spend of SP for an open buyer's trade to close on: the Swap Tx, once it has
@@ -262,6 +1132,10 @@ mod tests {
             txid: tx.compute_txid(),
             tx: Arc::new(tx),
             confirmations,
+            block: BlockRef {
+                height: 0,
+                hash: bdk_wallet::bitcoin::BlockHash::all_zeros(),
+            },
         }
     }
 
@@ -277,6 +1151,37 @@ mod tests {
             spends,
             alerts: vec![],
         }
+    }
+
+    #[test]
+    fn the_queued_spend_of_an_escrow_is_the_one_that_pays_most() {
+        // A claim bumped over P2P keeps both entries queued: the bump compares with the newer.
+        let escrow = OutPoint::new(Txid::all_zeros(), 0);
+        let entry = |paid: u64| OutboxEntry {
+            trade_id: String::new(),
+            submission: Submission::Single(Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![bdk_wallet::bitcoin::TxIn {
+                    previous_output: escrow,
+                    ..Default::default()
+                }],
+                output: vec![bdk_wallet::bitcoin::TxOut {
+                    value: Amount::from_sat(paid),
+                    script_pubkey: bdk_wallet::bitcoin::ScriptBuf::new(),
+                }],
+            }),
+            parent_fee_rate: None,
+            package_fee: None,
+        };
+        let (old, new) = (entry(9_000), entry(8_000));
+        for queued in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
+            assert_eq!(queued_spend_of(&queued, escrow), Some(&new));
+        }
+        assert_eq!(
+            queued_spend_of(&[old], OutPoint::new(Txid::all_zeros(), 1)),
+            None
+        );
     }
 
     #[test]

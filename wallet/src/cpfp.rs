@@ -57,7 +57,9 @@ pub enum CpfpFunding {
     /// spends on chain; a reserve coin of the trade's own (D4 (e)) does not tie the trade to the
     /// rest of the wallet. Coins under an imported key, such as earlier trades' payouts, are never
     /// taken, so a wallet that holds only those funds no Warning child until the reserve (RP-04)
-    /// exists; the Warning Tx then goes alone if it pays the relay floor.
+    /// exists; the Warning Tx then goes alone if it pays the relay floor. Until then the chain
+    /// driver also funds a Redirect Tx's child this way, a stopgap for the missing reserve whose
+    /// child links the trade to the wallet and fails when the wallet has no spare coin.
     WalletCoins,
     /// The trade's reserve coin and nothing else, which the trade keeps locked for this use
     /// (ADR-0003 D4 (e)).
@@ -153,6 +155,25 @@ fn at_target(request: &CpfpRequest<'_>, replaced: Replaced) -> bool {
         .and_then(|package_vsize| request.target.fee_vb(package_vsize))
         .zip(request.parent_fee.checked_add(replaced.fee))
         .is_some_and(|(needed, paid)| paid >= needed)
+}
+
+/// The fees that the parent of `request` and `child`, which [`build_cpfp_child`] built for it,
+/// pay together: what a tx that replaces the package has to outbid (BIP 125 rule 3). The child's
+/// fee is the one its plan priced at the weight of its input count, which its signed weight never
+/// exceeds. A child that [`CpfpRequest::replaces`] another was priced against `replaced`, that
+/// child's fee and size.
+pub fn package_fee(
+    request: &CpfpRequest<'_>,
+    child: &Transaction,
+    replaced: Option<Replaced>,
+) -> Result<Amount, CpfpError> {
+    let fee = child_fee(request, child_weight(child.input.len() as u64), replaced)?;
+    request
+        .parent_fee
+        .checked_add(fee)
+        .ok_or(CpfpError::Unfunded {
+            needed: Amount::MAX,
+        })
 }
 
 /// The change and the weight of a child that takes `chosen` besides the parent's output, or
@@ -534,6 +555,10 @@ mod tests {
                 child_fee(&request, child_weight(2), None).unwrap(),
                 "the planned fee"
             );
+            assert_eq!(
+                package_fee(&request, &child, None).unwrap(),
+                fee + request.parent_fee
+            );
             // At the target on the sizes a node rounds up to whole vbytes.
             let package_vsize = (parent.vsize() + child.vsize()) as u64;
             assert!((fee + request.parent_fee).to_sat() * 1000 >= 10_000 * package_vsize);
@@ -898,6 +923,20 @@ mod tests {
         assert!(
             second.output[0].value < first.output[0].value,
             "a higher fee"
+        );
+        // Priced as a replacement of the first child, as the wallet built it.
+        let first_fee =
+            package_fee(&first_request, &first, None).unwrap() - first_request.parent_fee;
+        let replaced = Replaced {
+            fee: first_fee,
+            weight: first.weight(),
+        };
+        let own_value = parent.output[1].value;
+        let second_fee =
+            own_value + wallet.get_utxo(coin).unwrap().txout.value - second.output[0].value;
+        assert_eq!(
+            package_fee(&replacing, &second, Some(replaced)).unwrap(),
+            second_fee + replacing.parent_fee
         );
 
         // At the first target it is not replaced, and a tx of another output is no child of it.

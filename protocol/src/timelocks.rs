@@ -315,7 +315,6 @@ pub struct ResponseInput {
 /// The response to a peer Warning Tx (ADR-0002 D5, INV-0002-10): the Penalty Tx as soon as the
 /// key is held, else the Redirect Tx after the grace for pending messages, and at the response
 /// deadline at the latest. It never answers [`Response::Wait`] at or after the deadline.
-// TODO(WP-06): no caller yet; the driver that answers a peer's Warning Tx calls it.
 pub const fn choose_response(
     timelocks: &TimelockParams,
     timing: &TimingPolicy,

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::hex::DisplayHex as _;
-use bdk_wallet::bitcoin::{FeeRate, Transaction, Txid, consensus};
+use bdk_wallet::bitcoin::{Amount, FeeRate, Transaction, Txid, consensus};
 use bdk_wallet::rusqlite::{self, Connection, ErrorCode, OptionalExtension as _, params};
 use chain::ChainApiError;
 use chain::observe::Submission;
@@ -479,6 +479,7 @@ fn outbox_record(entry: &OutboxEntry) -> Result<pb::OutboxEntry> {
         tx: consensus::serialize(tx),
         child,
         parent_fee_rate: entry.parent_fee_rate.map(FeeRate::to_sat_per_kwu),
+        package_fee: entry.package_fee.map(Amount::to_sat),
     })
 }
 
@@ -500,6 +501,12 @@ fn outbox_entry_of(bytes: &[u8]) -> Result<OutboxEntry> {
         trade_id: record.trade_id,
         submission,
         parent_fee_rate: record.parent_fee_rate.map(FeeRate::from_sat_per_kwu),
+        // Kept for a package only, so that a damaged record never prices the replacement of a
+        // single tx.
+        package_fee: record
+            .package_fee
+            .filter(|_| record.child.is_some())
+            .map(Amount::from_sat),
     })
 }
 
@@ -618,6 +625,7 @@ mod tests {
             trade_id: trade_id.to_owned(),
             submission: Submission::Single(tx(value)),
             parent_fee_rate: Some(FeeRate::from_sat_per_kwu(1_000)),
+            package_fee: None,
         }
     }
 
@@ -841,9 +849,11 @@ mod tests {
                 child: tx(2),
             },
             parent_fee_rate: Some(FeeRate::from_sat_per_kwu(2_000)),
+            package_fee: Some(Amount::from_sat(5_000)),
         };
         let no_fee_rate = OutboxEntry {
             parent_fee_rate: None,
+            package_fee: None,
             ..entry("t2", 3)
         };
         let outbox = StoreOutbox::default();

@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tonic::{Request, Response, Result, Status};
 use tracing::{Span, debug, error, instrument, trace, warn};
-use wallet::cpfp::{CpfpError, CpfpFunding, CpfpRequest};
+use wallet::cpfp::{self, CpfpError, CpfpFunding, CpfpRequest};
 use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
@@ -119,6 +119,8 @@ impl MusigImpl {
             trade_models: Arc::clone(&self.trade_models),
             trade_wallet: self.trade_wallet.clone(),
             durable: Arc::clone(&self.durable),
+            fee_estimator: self.fee_estimator.clone(),
+            memory: crate::chain_driver::DriverMemory::default(),
         };
         let task = tokio::spawn(driver.run(interval));
         self.chain_engine = Some(engine);
@@ -126,7 +128,8 @@ impl MusigImpl {
     }
 
     /// Takes the fee estimate from `estimator` (ADR-0003 D1), such as one that also asks the
-    /// daemon's Bitcoin Core node.
+    /// daemon's Bitcoin Core node, for the steps and for the chain driver: call it before
+    /// [`Self::with_chain_engine`], which hands it on.
     #[must_use]
     pub fn with_fee_estimator(mut self, estimator: Arc<FeeEstimator>) -> Self {
         self.fee_estimator = estimator;
@@ -208,6 +211,7 @@ impl MusigImpl {
             trade_id: trade_id.to_owned(),
             submission: Submission::Single(tx.clone()),
             parent_fee_rate: None,
+            package_fee: None,
         };
         if engine.is_queued(entry.txid()) {
             return Ok(());
@@ -276,7 +280,8 @@ impl MusigImpl {
                 let mut trade_model = lock_trade_model(&trade_model)?;
                 let trade_id = request.trade_id().to_owned();
                 steps.run(&trade_id, request.step(), || {
-                    let outcome = handler(request, &mut trade_model);
+                    let outcome = refuse_if_degraded(&durable, &trade_id)
+                        .and_then(|()| handler(request, &mut trade_model));
                     durable.finish(&mut trade_model, outcome)
                 })
             })
@@ -294,6 +299,23 @@ impl MusigImpl {
     async fn handle_musig_wallet_request<Req, Res, F>(
         &self,
         request: Request<Req>,
+        handler: F,
+    ) -> Result<Response<Res>>
+    where
+        Req: MusigRequest + StepRequest + Send + 'static,
+        Res: Serialize + Message + Default + Send + 'static,
+        F: FnOnce(Req, &mut TradeModel, &mut dyn ProtocolWalletApi) -> Result<Res> + Send + 'static,
+    {
+        self.handle_musig_wallet_request_unless_exempt(request, |_, _| false, handler)
+            .await
+    }
+
+    /// As [`Self::handle_musig_wallet_request`], with the steps that `exempt` names served for a
+    /// degraded trade as well (see [`refuse_if_degraded`]).
+    async fn handle_musig_wallet_request_unless_exempt<Req, Res, F>(
+        &self,
+        request: Request<Req>,
+        exempt: fn(&Req, &TradeModel) -> bool,
         handler: F,
     ) -> Result<Response<Res>>
     where
@@ -319,7 +341,13 @@ impl MusigImpl {
                     .map_err(|e| status_from(&e))?;
                 let mut trade_model = lock_trade_model(&trade_model)?;
                 steps.run(&trade_id, request.step(), || {
-                    let outcome = handler(request, &mut trade_model, &mut *wallet);
+                    let gate = if exempt(&request, &trade_model) {
+                        Ok(())
+                    } else {
+                        refuse_if_degraded(&durable, &trade_id)
+                    };
+                    let outcome =
+                        gate.and_then(|()| handler(request, &mut trade_model, &mut *wallet));
                     durable.finish(&mut trade_model, outcome)
                 })
             })
@@ -373,6 +401,7 @@ async fn broadcast_trade_tx(
         trade_id: trade_id.to_owned(),
         submission: Submission::Single(tx.clone()),
         parent_fee_rate: None,
+        package_fee: None,
     };
     // A tx already queued stays as it is until the network takes a version of it: a retry with
     // other witnesses has the same txid, and must neither replace nor, if refused, remove the
@@ -424,6 +453,36 @@ fn decode_own_tx(bytes: &[u8]) -> Result<Transaction> {
 /// so it is refused rather than used: the trade is quarantined, the others go on.
 fn lock_trade_model(trade_model: &Mutex<TradeModel>) -> Result<MutexGuard<'_, TradeModel>> {
     trade_model.lock().map_err(|_| quarantined())
+}
+
+/// Refuses a new step of a degraded trade (ADR-0004 D3, INV-0004-16), which is watch-only: a
+/// step signs the trade's txs, releases a key share or decides to post the Warning Tx, and a
+/// degraded trade's stored values may hold a lock this binary does not trust. The chain driver
+/// still sends the trade's stored txs and closes on the chain's moves, the closure-time Penalty Tx
+/// of a Swap Tx that revealed the peer's share included, as that signature rests on the full key
+/// alone. The one exempt step is the seller's keyless forced close, which only queues the stored
+/// Swap Tx after the share left at F (`is_sellers_keyless_forced_close`). A step completed earlier
+/// in this run is answered from the store; a trade degraded at load has no such step.
+fn refuse_if_degraded(durable: &DurableTrades, trade_id: &str) -> Result<()> {
+    if durable.is_degraded(trade_id) {
+        return Err(DaemonError::new(
+            Reason::TradeDegraded,
+            "the trade is degraded: its stored txs are still sent and the peer's moves answered, \
+             but none of its txs is signed anew and no key share is released",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The seller's `CloseTrade` without a key share or Swap Tx, and with no stored peer share: the
+/// forced close, legal only from `SellerReadyToRelease`, which queues the stored Swap Tx and signs
+/// nothing; the share its response carries left at F. A degraded seller's one exit of its own.
+fn is_sellers_keyless_forced_close(request: &CloseTradeRequest, model: &TradeModel) -> bool {
+    !model.am_buyer()
+        && request.my_output_peers_prv_key_share.is_none()
+        && request.swap_tx.is_none()
+        && model.peer_private_key_share_for_my_output().is_none()
 }
 
 /// As [`lock_trade_model`], without waiting for the lock.
@@ -482,6 +541,10 @@ fn init_trade_replay(
         Replay::New => Ok(None),
     }
 }
+
+/// The refusal of a call that needs the chain engine in a daemon that runs none.
+const NO_CHAIN_ENGINE: &str = "no chain engine runs: start musigd with --chain-watch for a \
+    Bitcoin Core node, or on regtest with a --wallet-peer for compact block filters";
 
 /// A fee rate of a request, refused outside the floor and the cap (INV-0003-01), with the
 /// message the model gives the same refusal.
@@ -630,10 +693,10 @@ const MAX_TRADE_ID_LEN: usize = 256;
 /// - the trade store of ADR-0004 is complete: a trade's state and the outbox survive a restart once
 ///   musigd runs with `--wallet-dir` (RP-03, WP-03), but the client cannot yet reconcile its view
 ///   with the daemon's (`ReconcileTrade` and the unreconciled gate of D7), so a store restored from
-///   an older copy is not detected (no `StaleStore`, and nothing sets a `TradeErrorState` yet); a
-///   retried call gets its stored response only within one run, as the step store is not in the
-///   trade record (D3); closed trades are never erased and aborted setup rows never pruned (D10,
-///   `SETUP_TTL`); and a migration makes no copy of the store first (D9);
+///   an older copy is not detected (no `StaleStore`; the chain driver sets only `Reorged` and
+///   `ConflictingWarning`); a retried call gets its stored response only within one run, as the
+///   step store is not in the trade record (D3); closed trades are never erased and aborted setup
+///   rows never pruned (D10, `SETUP_TTL`); and a migration makes no copy of the store first (D9);
 /// - one daemon runs per wallet: the trade store is in the locked `--data-dir`, so a second musigd
 ///   on that directory exits before it opens the store (INV-0004-15), but nothing stops two daemons
 ///   with different data directories on one `--wallet-dir`, whose sweep of stray coin locks would
@@ -669,13 +732,15 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   (a)), not only behind `--chain-watch` on a Bitcoin Core node, and that backend gives
 ///   `PublishWarningTx` a relay floor, or the maintainers decide on a static one: without a floor
 ///   the step refuses every Warning Tx (`CHAIN_BACKEND_UNAVAILABLE`, WP-04b);
-/// - the Redirect Tx can be fee-bumped by a CPFP child from a reserved coin (ADR-0003 D4 (e)); the
-///   Warning Tx's child takes wallet coins (`PublishWarningTx`, RW-31);
-/// - a peer's confirmed Warning Tx is answered by the chain watcher (WP-06) from every state, so
-///   the known gaps of INV-0001-21 (b)(d) in `protocol::state` are closed (ADR-0004);
-/// - a trade with a `TradeErrorState` refuses to sign our Warning Tx and a Custom Payout Tx
-///   (INV-0004-10); nothing sets an error state yet, so this must land with the first code that
-///   does (WP-06);
+/// - the Redirect Tx can be fee-bumped by a CPFP child from a reserved coin (ADR-0003 D4 (e),
+///   INV-0003-11): today its child takes wallet coins as the Warning Tx's does (D4 (f)), so a
+///   wallet with no spare coin sends a Redirect Tx below the relay floor alone, and it is lost;
+/// - the daemon derives `swap_due` and sends the seller's Swap Tx once it is due (ADR-0002 D4,
+///   ADR-0005 D7, RP-07): today a seller whose buyer never sends G after F, or who released past
+///   `t_cut`, waits for the client to force the close, and the buyer's Warning Tx can win;
+/// - a maker whose signed deposit the taker never broadcasts gets its inputs back by a double spend
+///   after the deposit timeout (ADR-0005 D7): no code reclaims them today, and the trade waits
+///   before its deposit with the maker's coins locked;
 /// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8, WP-10), without
 ///   which a buyer refuses every trade;
 /// - a trade negotiates its fee rates only when bisq2 sets `feeRateNegotiation` (ADR-0003 D2,
@@ -685,26 +750,25 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   opening mainnet adds the same test over a mainnet trade wallet); of the budgets only the
 ///   presigned one is enforced (`compute_unsigned_prepared_txs`), not the deposit's, so until it
 ///   is, a client's pushed estimate (`SetFeeRateEstimate`), which no plausibility check bounds
-///   below the cap, is trusted for the deposit rate and as a lower bound of the `PublishWarningTx`
-///   target;
+///   below the cap, is trusted for the deposit rate, as a lower bound of the `PublishWarningTx`
+///   target, and as the market input of the chain driver's Penalty, claim and Redirect child
+///   targets, each within its spend cap;
 /// - `BumpFee` bounds neither the steps a client creates (one per tx kind and target) nor the coins
-///   it locks: a replacement takes the coins of the child it replaces first, but when it needs
-///   others the replaced child's stay locked (RP-04);
-/// - a driver posts the answer that `protocol::timelocks::choose_response` picks for a peer's
-///   Warning Tx, and one re-bumps posted txs per block as the market and the deadline move
-///   (`should_bump`, `bump_target`, WP-06, WP-10): the child of our Warning Tx is built by
-///   `PublishWarningTx` and rebuilt only on a client's `BumpFee` (within the spend cap, unlike the
-///   manual bump of ADR-0003 D4 (h)), and the coins it locks are not released when it is dropped
-///   (RP-04); a queued package whose child can no longer be mined (its coin spent by another
-///   instance on the seed or reorged out, as a child may take a coin of one confirmation) goes out
-///   as its parent alone only when the parent pays the relay floor, else it waits for a client's
-///   `BumpFee`;
-/// - a trade in its own Warning state whose Warning Tx is neither queued nor in a block (the step
-///   stopped between its commit and its queue) is alerted on and resumed by the daemon (WP-06):
-///   today only a retry of `PublishWarningTx` queues it;
-/// - the fee cap of a re-signed Penalty Tx is decided (ADR-0003 D4 (d) caps a bump at
-///   `BUMP_SPEND_CAP_BPS`, INV-0001-11 signs the Penalty at the cap rate) and enforced in
-///   `sign_penalty_tx` before a bump driver calls it (WP-06, ADR-0003 open point 11);
+///   it locks: a replacement takes the coins of the child it replaces first, and when it needs
+///   others the replaced child's stay locked until a later sync of the chain driver, or the store's
+///   next open, releases them (RP-04);
+/// - the child of our Warning Tx is re-bumped by the daemon as the market and the deadline move
+///   (`should_bump`, `bump_target`, WP-10): it is built by `PublishWarningTx` and rebuilt only on a
+///   client's `BumpFee` (within the spend cap, unlike the manual bump of ADR-0003 D4 (h)); a queued
+///   package whose child can no longer be mined (its coin spent by another instance on the seed or
+///   reorged out, as a child may take a coin of one confirmation) goes out as its parent alone only
+///   when the parent pays the relay floor, else it waits for a client's `BumpFee`;
+/// - the bump clocks of the Penalty Tx and the script-path claim are persisted (ADR-0003 D4 (d), "a
+///   restart resumes from the persisted target"): the chain driver keeps them in memory, so a
+///   restart starts the interval again;
+/// - the maintainers ratify the Penalty Tx's fee cap, which the chain driver applies
+///   (`max_penalty_fee_rate`, the spend cap of ADR-0003 D4 (d)) while `sign_penalty_tx` signs up to
+///   the cap rate of INV-0001-11 (ADR-0003 open point 11);
 /// - the claim lock C = 1440 ships only with the check that rejects a peer of another lock profile
 ///   before the nonce round (INV-0001-27) and the matching bump of bisq2's `MuSigProtocol.VERSION`
 ///   next to `TIMELOCK_PROFILE_DIGEST` (INV-0002-06): until then an old and a new daemon fail at
@@ -717,8 +781,8 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   filter, and takes a stale estimate as a lower bound for as long as the node fails, with no
 ///   maximum age (D4 (d), "the last known"); and a change of a profile's timing margins comes with
 ///   a restore migration or a per-record policy, as a stored trade whose locks do not fit the
-///   running binary's margins is refused at load and then not watched (`crate::protocol::record`,
-///   until `degraded` mode);
+///   running binary's margins loads `degraded`: watched and answered with its stored txs, but every
+///   step that signs or releases a key share is refused (ADR-0004 D3);
 /// - the trade flow shows users the presence the locks rest on (bisq2, WP-10): a trader is online,
 ///   with its node synced, within `C - 1 - response_margin` blocks of a peer's Warning Tx (about
 ///   nine days on mainnet), or the peer's Claim Tx can take the escrow; and a seller who goes away
@@ -958,6 +1022,7 @@ impl musig_server::Musig for MusigImpl {
             let trade_wallet = Arc::clone(self.trade_wallet()?);
             self.trades_ready().await?;
             let trade_model = self.trade_model(&request.trade_id)?;
+            refuse_if_degraded(&self.durable, &request.trade_id)?;
             let peers_deposit_psbt: Psbt = request
                 .peers_deposit_psbt
                 .ok_or_else(|| missing_field("peersDepositPsbt"))?
@@ -1015,12 +1080,10 @@ impl musig_server::Musig for MusigImpl {
     ) -> Result<Response<Self::SubscribeTradeChainStatusStream>> {
         handle_request_async(request, |request| async move {
             self.trades_ready().await?;
-            let engine = self.chain_engine.as_ref().ok_or_else(|| {
-                error::status(
-                    Reason::IllegalState,
-                    "no chain engine configured; start musigd with --chain-watch",
-                )
-            })?;
+            let engine = self
+                .chain_engine
+                .as_ref()
+                .ok_or_else(|| error::status(Reason::IllegalState, NO_CHAIN_ENGINE))?;
             self.track_trade(&request.trade_id).await?;
             let statuses = engine.subscribe(&request.trade_id);
             let trade_id = request.trade_id;
@@ -1114,7 +1177,7 @@ impl musig_server::Musig for MusigImpl {
         let trade_id = request.get_ref().trade_id.clone();
         let engine = self.chain_engine.clone();
         let durable = Arc::clone(&self.durable);
-        let response = self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+        let response = self.handle_musig_wallet_request_unless_exempt(request, is_sellers_keyless_forced_close, move |request, trade_model, wallet| {
             let penalty_tx_fee_rate = request.penalty_tx_fee_rate.map(u64::check_in_signed_range).transpose()?;
             // Decoded before the first change to the trade, so that a malformed request leaves
             // it as it was.
@@ -1178,12 +1241,10 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<PublishWarningTxRequest>,
     ) -> Result<Response<PublishWarningTxResponse>> {
-        let engine = self.chain_engine.clone().ok_or_else(|| {
-            error::status(
-                Reason::IllegalState,
-                "no chain engine configured; start musigd with --chain-watch",
-            )
-        })?;
+        let engine = self
+            .chain_engine
+            .clone()
+            .ok_or_else(|| error::status(Reason::IllegalState, NO_CHAIN_ENGINE))?;
         // The market inputs of the target, read before the wallet and the trade are locked.
         let estimate = self.fee_estimator.estimate(Instant::now()).await.rate();
         let relay_floor = engine.relay_floor().await;
@@ -1236,18 +1297,22 @@ impl musig_server::Musig for MusigImpl {
                         blocks_since_bump: 0,
                     },
                 );
+                let child_request = CpfpRequest {
+                    parent: &own.tx,
+                    own_vout: own.anchor_vout,
+                    parent_fee: own.fee,
+                    target,
+                    funding: CpfpFunding::WalletCoins,
+                    max_package_fee: fees::bump_spend_cap(own.spent),
+                    replaces: None,
+                };
                 // Decided before the state changes, so that a refusal leaves the trade as it was.
                 let child = warning_child(presigned, target, relay_floor, || {
-                    wallet.build_cpfp_child(&CpfpRequest {
-                        parent: &own.tx,
-                        own_vout: own.anchor_vout,
-                        parent_fee: own.fee,
-                        target,
-                        funding: CpfpFunding::WalletCoins,
-                        max_package_fee: fees::bump_spend_cap(own.spent),
-                        replaces: None,
-                    })
+                    wallet.build_cpfp_child(&child_request)
                 })?;
+                let package_fee = child
+                    .as_ref()
+                    .and_then(|child| cpfp::package_fee(&child_request, child, None).ok());
                 trade_model.decide_to_post_my_warning_tx()?;
                 durable.commit(trade_model)?;
                 let entry = OutboxEntry {
@@ -1260,6 +1325,7 @@ impl musig_server::Musig for MusigImpl {
                         None => Submission::Single(own.tx.clone()),
                     },
                     parent_fee_rate: Some(presigned),
+                    package_fee,
                 };
                 // The entry is the obligation and comes first: a coin lock that fails after it is
                 // done again by the retry, which answers from the entry.
@@ -1304,12 +1370,10 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<BumpFeeRequest>,
     ) -> Result<Response<BumpFeeResponse>> {
-        let engine = self.chain_engine.clone().ok_or_else(|| {
-            error::status(
-                Reason::IllegalState,
-                "no chain engine configured; start musigd with --chain-watch",
-            )
-        })?;
+        let engine = self
+            .chain_engine
+            .clone()
+            .ok_or_else(|| error::status(Reason::IllegalState, NO_CHAIN_ENGINE))?;
         // Read before the wallet and the trade are locked, as in `PublishWarningTx`.
         let relay_floor = engine.relay_floor().await;
         let trade_id = request.get_ref().trade_id.clone();
@@ -1317,9 +1381,9 @@ impl musig_server::Musig for MusigImpl {
         let response = self
             .handle_musig_wallet_request(request, move |request, trade_model, wallet| {
                 let target = request_fee_rate(request.target_fee_rate, "targetFeeRate")?;
-                let own = bumpable_tx(request.tx_kind(), trade_model)?;
-                let txid = own.tx.compute_txid();
                 let status = step_engine.subscribe(&request.trade_id).borrow().clone();
+                let own = bumpable_tx(request.tx_kind(), trade_model, status.as_ref())?;
+                let txid = own.tx.compute_txid();
                 check_bump(txid, target, relay_floor, status.as_ref())?;
                 let Some(entry) = step_engine.queued(txid) else {
                     return Err(DaemonError::new(
@@ -1336,7 +1400,7 @@ impl musig_server::Musig for MusigImpl {
                 if queued_child.is_none() && own.fee / own.tx.weight() >= target {
                     return Ok(bump_response(&own.tx, None));
                 }
-                let built = wallet.build_cpfp_child(&CpfpRequest {
+                let child_request = CpfpRequest {
                     parent: &own.tx,
                     own_vout: own.anchor_vout,
                     parent_fee: own.fee,
@@ -1344,7 +1408,8 @@ impl musig_server::Musig for MusigImpl {
                     funding: CpfpFunding::WalletCoins,
                     max_package_fee: fees::bump_spend_cap(own.spent),
                     replaces: queued_child.as_ref(),
-                });
+                };
+                let built = wallet.build_cpfp_child(&child_request);
                 let child = match built {
                     Ok(child) => child,
                     Err(WalletErrorKind::Cpfp(CpfpError::AlreadyAtTarget)) => {
@@ -1358,16 +1423,31 @@ impl musig_server::Musig for MusigImpl {
                     }
                     Err(e) => return Err(ProtocolErrorKind::from(e).into()),
                 };
+                // The queued package's fee gives the fee of the replaced child, against which the
+                // new one was priced; a package queued before that fee was kept leaves it unknown.
+                let package_fee = match (&queued_child, entry.package_fee) {
+                    (None, _) => cpfp::package_fee(&child_request, &child, None).ok(),
+                    (Some(old), Some(old_fee)) => old_fee.checked_sub(own.fee).and_then(|fee| {
+                        let replaced = cpfp::Replaced {
+                            fee,
+                            weight: old.weight(),
+                        };
+                        cpfp::package_fee(&child_request, &child, Some(replaced)).ok()
+                    }),
+                    (Some(_), None) => None,
+                };
                 let entry = OutboxEntry {
                     submission: Submission::Package {
                         parent: own.tx.clone(),
                         child: child.clone(),
                     },
+                    package_fee,
                     ..entry
                 };
                 // As in `PublishWarningTx`: the entry first, then the locks, which a retry takes
-                // again from it (the `AlreadyAtTarget` arm). The coins of a replaced child stay
-                // locked (RP-04).
+                // again from it (the `AlreadyAtTarget` arm). The coins of a replaced child that the
+                // new one does not take are released by a later sync of the chain driver, or by the
+                // store's next open.
                 step_engine
                     .enqueue(&entry)
                     .map_err(|e| outbox_failure(&request.trade_id, &e))?;
@@ -1836,15 +1916,7 @@ fn check_bump(
     status: Option<&TradeChainStatus>,
 ) -> Result<()> {
     if let Some(status) = status {
-        if spent_by(status, txid) {
-            return Err(DaemonError::new(
-                Reason::TxAlreadyConfirmed,
-                "the tx is in a block: nothing to bump",
-            )
-            .with_txid(&txid)
-            .into());
-        }
-        check_warning_inputs_unspent(txid, status)?;
+        check_unspent(txid, status)?;
     }
     if let Some(floor) = relay_floor.filter(|floor| target < *floor) {
         return Err(DaemonError::new(
@@ -1858,6 +1930,19 @@ fn check_bump(
         .into());
     }
     Ok(())
+}
+
+/// Refuses a bump of `txid` once it is in a block or another tx spent its inputs.
+fn check_unspent(txid: Txid, status: &TradeChainStatus) -> Result<()> {
+    if spent_by(status, txid) {
+        return Err(DaemonError::new(
+            Reason::TxAlreadyConfirmed,
+            "the tx is in a block: nothing to bump",
+        )
+        .with_txid(&txid)
+        .into());
+    }
+    check_warning_inputs_unspent(txid, status)
 }
 
 /// Whether the engine has seen `txid` spend one of the trade's watched outputs.
@@ -1980,19 +2065,33 @@ fn child_dropped(child_txid: Txid) -> Status {
 }
 
 /// Our posted tx of `kind`, whose anchor `BumpFee` spends.
-fn bumpable_tx(kind: TxKind, trade_model: &TradeModel) -> Result<OwnWarningTx> {
+fn bumpable_tx(
+    kind: TxKind,
+    trade_model: &TradeModel,
+    status: Option<&TradeChainStatus>,
+) -> Result<OwnWarningTx> {
     match kind {
         TxKind::Warning if trade_model.posted_my_warning_tx() => Ok(trade_model.my_warning_tx()?),
-        TxKind::Warning => Err(error::status(
-            Reason::IllegalState,
-            "our Warning Tx is not posted: PublishWarningTx first",
-        )),
-        // TODO(WP-06): the Redirect Tx, once posted with its child from the trade's reserve;
+        TxKind::Warning => {
+            // The chain driver moves a trade on once a spend of the deposit confirms, such as the
+            // peer's Warning Tx, or ours and then our claim: the chain tells why nothing is
+            // bumped then, posted or not.
+            if let (Some(status), Ok(own)) = (status, trade_model.my_warning_tx()) {
+                check_unspent(own.tx.compute_txid(), status)?;
+            }
+            Err(error::status(
+                Reason::IllegalState,
+                "our Warning Tx is not posted: PublishWarningTx first",
+            ))
+        }
+        // TODO(WP-06): the Redirect Tx, once posted with its child from the trade's reserve (the
+        // chain driver gives it a child of wallet coins until then, and never rebuilds it);
         // `check_bump` then needs the competing-spend check of the Redirect Tx's own inputs, as
-        // `check_warning_inputs_unspent` knows the Warning Tx's only.
+        // `check_warning_inputs_unspent` knows the Warning Tx's only, and the new package's fee
+        // is what a Penalty Tx outbids.
         TxKind::Redirect => Err(error::status(
             Reason::IllegalState,
-            "this daemon posts no Redirect Tx yet",
+            "BumpFee bumps no Redirect Tx yet: the chain driver sends it",
         )),
         TxKind::Unspecified => Err(DaemonError::new(
             Reason::InvalidRequest,
@@ -2029,8 +2128,8 @@ fn bump_response(parent: &Transaction, child: Option<&Transaction>) -> BumpFeeRe
 }
 
 /// Keeps the coins that the child of our Warning Tx spends besides the anchor from a later trade
-/// or send while the child is unconfirmed. Locking a coin again changes nothing.
-// TODO(RP-04): nothing releases these locks when the child is dropped and never confirms.
+/// or send while the child is unconfirmed. Locking a coin again changes nothing. The chain
+/// driver releases them once the child's entry leaves the outbox.
 fn lock_child_coins(
     wallet: &mut dyn ProtocolWalletApi,
     warning_txid: Txid,
@@ -2623,6 +2722,11 @@ mod tests {
             panic!("no stream without an engine");
         };
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        // Compact block filters are the regtest default since WP-04b, so the text names both
+        // ways to get an engine.
+        for way in ["--chain-watch", "--wallet-peer"] {
+            assert!(status.message().contains(way), "{}", status.message());
+        }
     }
 
     /// A chain backend that never gives a tip.
@@ -2726,6 +2830,8 @@ mod tests {
             trade_models,
             trade_wallet: None,
             durable: Arc::default(),
+            fee_estimator: Arc::default(),
+            memory: crate::chain_driver::DriverMemory::default(),
         };
         driver.sync_once().await.unwrap();
         let status = engine.subscribe(&trade_id).borrow().clone().unwrap();
@@ -3038,6 +3144,8 @@ mod tests {
                 trade_models: Arc::clone(&trade_models),
                 trade_wallet: None,
                 durable: Arc::default(),
+                fee_estimator: Arc::default(),
+                memory: crate::chain_driver::DriverMemory::default(),
             };
             let posting = Self {
                 trade_id,
@@ -3601,6 +3709,10 @@ mod tests {
                 tx: Arc::new(tx.clone()),
                 txid: tx.compute_txid(),
                 confirmations: 1,
+                block: chain::observe::BlockRef {
+                    height: 100,
+                    hash: BlockHash::all_zeros(),
+                },
             }],
             alerts: vec![],
         };
@@ -3669,7 +3781,14 @@ mod tests {
             .chain
             .mine_blocks(protocol::chain_watch::FINAL_DEPTH);
         posting.driver.sync_once().await.unwrap();
-        assert_eq!(outbox.entries(), vec![], "final, so dropped");
+        // The claim of our escrow is due by now, and queued; the Warning Tx is not.
+        assert!(
+            !outbox
+                .entries()
+                .iter()
+                .any(|e| e.txid() == warning.compute_txid()),
+            "final, so dropped"
+        );
         let wallet = Arc::clone(first.trade_wallet().unwrap());
         let coin = child.input[1].previous_output;
         wallet.lock().await.unwrap().unlock_utxo(coin).unwrap();
@@ -3690,7 +3809,13 @@ mod tests {
             .into_inner();
         assert_eq!(again.warning_tx, response.warning_tx);
         assert_eq!(again.cpfp_child_tx, None);
-        assert_eq!(outbox.entries(), vec![]);
+        assert!(
+            !outbox
+                .entries()
+                .iter()
+                .any(|e| e.txid() == warning.compute_txid()),
+            "the Warning Tx is not queued again"
+        );
         assert_eq!(posting.chain.submissions().len(), submitted);
         assert!(!wallet.lock().await.unwrap().is_utxo_locked(coin));
     }
@@ -3864,6 +3989,8 @@ mod tests {
             trade_models: Arc::clone(&trade_models),
             trade_wallet: None,
             durable: Arc::default(),
+            fee_estimator: Arc::default(),
+            memory: crate::chain_driver::DriverMemory::default(),
         }
         .sync_once()
         .await?;
@@ -3956,6 +4083,8 @@ mod tests {
             trade_models: Arc::clone(&trade_models),
             trade_wallet: None,
             durable: Arc::default(),
+            fee_estimator: Arc::default(),
+            memory: crate::chain_driver::DriverMemory::default(),
         }
         .sync_once()
         .await?;
@@ -4123,6 +4252,98 @@ mod tests {
         assert_eq!(wallet.published(), vec![swap_tx.clone(), swap_tx]);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_loaded_outside_the_margins_refuses_its_steps_on_every_retry()
+    -> anyhow::Result<()> {
+        // INV-0004-16 from the store to the RPC: a record whose claim lock misses this binary's
+        // margins loads degraded, and the daemon over that store refuses its next step with
+        // TRADE_DEGRADED. A retry is refused too: no step of this run completed, so none replays.
+        use protocol::timelocks::{NetworkProfile, TimelockParams, TimingPolicy};
+
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::{TestWallet, Trade};
+
+        let short = NetworkProfile {
+            timelocks: TimelockParams {
+                warning: 5,
+                redirect: 1,
+                claim: 3,
+            },
+            timing: TimingPolicy {
+                swap_margin: 2,
+                g_wait: 1,
+                response_margin: 1,
+                message_grace: 1,
+            },
+        };
+        let dir = tempfile::tempdir()?;
+        let trade = Trade::set_up_with_profile(true, short)?;
+        let seller_id = trade.seller.model.trade_id().to_owned();
+        let wallet = Arc::new(StoreWallet::new(TestWallet::funded(9)));
+        let first = MusigImpl::with_trade_wallet(Arc::clone(&wallet) as _)
+            .with_trade_store(dir.path().to_path_buf(), Arc::default());
+        first.trades_ready().await?;
+        first.durable.commit(&trade.seller.model)?;
+        drop(first);
+
+        let musig = MusigImpl::with_trade_wallet(wallet as _)
+            .with_trade_store(dir.path().to_path_buf(), Arc::default());
+        musig.trades_ready().await?;
+        assert!(musig.trade_model(&seller_id).is_ok(), "loaded");
+        for _ in 0..2 {
+            let refused = musig
+                .get_nonce_shares(Request::new(NonceSharesRequest {
+                    trade_id: seller_id.clone(),
+                    ..NonceSharesRequest::default()
+                }))
+                .await
+                .expect_err("degraded");
+            assert_eq!(reason_of(&refused), Reason::TradeDegraded, "{refused}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_degraded_seller_still_force_closes_with_its_stored_swap_tx() {
+        // ADR-0004 D3: a degraded trade signs nothing anew, but the seller's keyless forced
+        // close only queues the stored Swap Tx, its share having left at F, so it is the one
+        // step a degraded seller is served; a close that brings the buyer's share is refused.
+        let mut trade = crate::protocol::trade_tests::trade_with_signed_swap_tx().unwrap();
+        trade.seller.model.set_seller_ready_to_release().unwrap();
+        let (musig, wallet) = seller_without_an_engine(trade.seller);
+        musig.durable.mark_degraded_for_test("SellerAsTaker");
+        let refused = musig
+            .close_trade(Request::new(CloseTradeRequest {
+                trade_id: "SellerAsTaker".to_owned(),
+                my_output_peers_prv_key_share: Some(vec![1; 32]),
+                ..CloseTradeRequest::default()
+            }))
+            .await
+            .expect_err("a share to take is a new step");
+        assert_eq!(reason_of(&refused), Reason::TradeDegraded, "{refused}");
+        // The first publish has an unknown outcome on this wallet; the trade closed anyway.
+        let first = musig
+            .close_trade(forced_close())
+            .await
+            .expect_err("unknown outcome");
+        assert_ne!(reason_of(&first), Reason::TradeDegraded, "{first}");
+        let model = musig.trade_model("SellerAsTaker").unwrap();
+        assert_eq!(
+            model.lock().unwrap().state(),
+            TradeState::TradeClosed(ClosureType::Forced)
+        );
+        let signed_swap_tx = model.lock().unwrap().signed_swap_tx().unwrap().clone();
+        let retried = musig
+            .close_trade(forced_close())
+            .await
+            .unwrap()
+            .into_inner();
+        let swap_tx: Transaction =
+            consensus::deserialize(&retried.swap_tx.expect("the Swap Tx")).unwrap();
+        assert_eq!(swap_tx, signed_swap_tx, "the stored tx, not a new one");
+        assert_eq!(wallet.published(), vec![swap_tx.clone(), swap_tx]);
+    }
+
     #[tokio::test]
     async fn without_an_engine_a_custom_close_publishes_the_custom_payout_tx_on_every_call() {
         let mut trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
@@ -4239,6 +4460,10 @@ mod tests {
                 tx: Arc::new(spending_tx.clone()),
                 txid,
                 confirmations: 1,
+                block: chain::observe::BlockRef {
+                    height: 7,
+                    hash: BlockHash::all_zeros(),
+                },
             }],
             alerts: vec![],
         };
@@ -5025,7 +5250,8 @@ mod tests {
     #[tokio::test]
     async fn a_bump_replayed_after_its_tx_left_the_queue_answers_only_for_a_block() {
         // The engine lets a tx go once it is final in a block, and drops it once a competing
-        // spend is: only the first leaves the stored answer true.
+        // spend is: only the first leaves the stored answer true. The chain driver queues its next
+        // tx meanwhile, our Claim Tx or its answer to the peer's Warning Tx.
         for competing in [false, true] {
             let outbox = Arc::new(MemoryOutbox::default());
             let mut posting = Posting::new(
@@ -5067,7 +5293,11 @@ mod tests {
                 .chain
                 .mine_blocks(protocol::chain_watch::FINAL_DEPTH);
             posting.driver.sync_once().await.unwrap();
-            assert_eq!(outbox.entries(), vec![], "competing: {competing}");
+            let warning_txid = warning.compute_txid();
+            assert!(
+                outbox.entries().iter().all(|e| e.txid() != warning_txid),
+                "competing: {competing}"
+            );
             let replayed = musig.bump_fee(bump(TxKind::Warning, 20_000)).await;
             if competing {
                 let err = replayed.expect_err("not in a block");
@@ -5075,6 +5305,31 @@ mod tests {
             } else {
                 assert_eq!(replayed.unwrap().into_inner(), bumped);
             }
+            // A new target once the driver moved the trade on, by the peer's Warning Tx or by our
+            // claim: the chain tells why nothing is bumped.
+            if !competing {
+                let claim = outbox.entries()[0].submission.main_tx().clone();
+                posting.chain.mine_with(vec![claim]);
+                posting
+                    .chain
+                    .mine_blocks(protocol::chain_watch::FINAL_DEPTH);
+                posting.driver.sync_once().await.unwrap();
+                assert_ne!(
+                    state_of(&musig),
+                    TradeState::SellersWarning,
+                    "closed by the claim"
+                );
+            }
+            let err = musig
+                .bump_fee(bump(TxKind::Warning, 25_000))
+                .await
+                .expect_err("nothing to bump");
+            let expected = if competing {
+                Reason::InputsSpent
+            } else {
+                Reason::TxAlreadyConfirmed
+            };
+            assert_eq!(reason_of(&err), expected, "{err}");
         }
     }
 
@@ -5164,6 +5419,21 @@ mod tests {
             SPARE,
             kwu(30_000)
         ));
+        // The queue keeps what the package pays, which a tx that replaces it has to outbid.
+        let warning_fee = musig
+            .trade_model("SellerAsTaker")
+            .unwrap()
+            .lock()
+            .unwrap()
+            .my_warning_tx()
+            .unwrap()
+            .fee;
+        let child_fee =
+            warning.output[1].value + SPARE - third.output.iter().map(|o| o.value).sum::<Amount>();
+        assert_eq!(
+            outbox.entries()[0].package_fee,
+            Some(warning_fee + child_fee)
+        );
         let package = Submission::Package {
             parent: warning,
             child: third,
@@ -5365,6 +5635,30 @@ mod tests {
             err.message().contains(&format!("spend cap of {cap} sat")),
             "{err}"
         );
+        assert_eq!(queued(&outbox), before);
+    }
+
+    #[tokio::test]
+    async fn a_bump_without_an_engine_names_both_and_a_degraded_trade_bumps_nothing() {
+        let err = MusigImpl::default()
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .expect_err("no chain engine");
+        assert_eq!(refusal(&err).0, Reason::IllegalState);
+        assert!(
+            err.message().contains("--chain-watch") && err.message().contains("--wallet-peer"),
+            "{err}"
+        );
+        // ADR-0004 D3: a degraded trade makes no new signature, a child's included.
+        let (musig, _chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        musig.publish_warning_tx(publish_warning()).await.unwrap();
+        let before = queued(&outbox);
+        musig.durable.mark_degraded_for_test("SellerAsTaker");
+        let err = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .expect_err("degraded");
+        assert_eq!(refusal(&err).0, Reason::TradeDegraded);
         assert_eq!(queued(&outbox), before);
     }
 
@@ -5669,6 +5963,120 @@ mod tests {
             ("degraded".into(), "Deposit".into(), 1)
         );
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[expect(clippy::too_many_lines, reason = "one call per refused RPC")]
+    async fn a_degraded_trade_refuses_every_step_that_signs_or_releases_a_secret() {
+        // ADR-0004 D3, INV-0004-16: no step of a degraded trade signs, releases a key share or
+        // decides to post the Warning Tx; the chain driver alone sends its stored txs.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting = Posting::new(None, SPARE, WARNING_VALID, Arc::clone(&outbox) as _).await;
+        let trade_id = posting.trade_id.clone();
+        let musig = posting.daemon();
+        musig.durable.mark_degraded_for_test(&trade_id);
+        let id = || trade_id.clone();
+        let refusals = [
+            (
+                "GetNonceShares",
+                musig
+                    .get_nonce_shares(Request::new(NonceSharesRequest {
+                        trade_id: id(),
+                        ..NonceSharesRequest::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+            (
+                "GetPartialSignatures",
+                musig
+                    .get_partial_signatures(Request::new(PartialSignaturesRequest {
+                        trade_id: id(),
+                        ..PartialSignaturesRequest::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+            (
+                "SignDepositTx",
+                musig
+                    .sign_deposit_tx(Request::new(DepositTxSignatureRequest {
+                        trade_id: id(),
+                        ..DepositTxSignatureRequest::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+            (
+                "PublishDepositTx",
+                musig
+                    .publish_deposit_tx(Request::new(PublishDepositTxRequest {
+                        trade_id: id(),
+                        ..PublishDepositTxRequest::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+            (
+                "SignSwapTx",
+                musig
+                    .sign_swap_tx(Request::new(SwapTxSignatureRequest {
+                        trade_id: id(),
+                        ..SwapTxSignatureRequest::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+            (
+                "CloseTrade with a key share",
+                musig
+                    .close_trade(Request::new(CloseTradeRequest {
+                        trade_id: id(),
+                        my_output_peers_prv_key_share: Some(vec![1; 32]),
+                        ..CloseTradeRequest::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+            (
+                "SignCustomPayoutTx",
+                musig
+                    .sign_custom_payout_tx(Request::new(CustomPayoutPsbtRequest {
+                        trade_id: id(),
+                        ..CustomPayoutPsbtRequest::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+            (
+                "CustomCloseTrade",
+                musig
+                    .custom_close_trade(Request::new(CustomCloseTradeRequest {
+                        trade_id: id(),
+                        ..CustomCloseTradeRequest::default()
+                    }))
+                    .await
+                    .err(),
+            ),
+            (
+                "PublishWarningTx",
+                musig
+                    .publish_warning_tx(Request::new(PublishWarningTxRequest { trade_id: id() }))
+                    .await
+                    .err(),
+            ),
+        ];
+        for (call, refused) in refusals {
+            let refused = refused.unwrap_or_else(|| panic!("{call} answered"));
+            assert_eq!(
+                reason_of(&refused),
+                Reason::TradeDegraded,
+                "{call}: {refused}"
+            );
+        }
+        let model = musig.trade_model(&trade_id).unwrap();
+        assert!(!model.lock().unwrap().posted_my_warning_tx());
+        assert!(outbox.entries().is_empty(), "nothing queued");
     }
 
     #[tokio::test]

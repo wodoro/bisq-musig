@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bdk_wallet::bitcoin::address::{NetworkChecked, NetworkUnchecked, NetworkValidation};
 use bdk_wallet::bitcoin::hashes::sha256;
 use bdk_wallet::bitcoin::{
-    Address, Amount, FeeRate, Network, OutPoint, Psbt, Script, ScriptBuf, TapSighash, Transaction,
-    Txid, XOnlyPublicKey,
+    Address, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, Script, ScriptBuf, TapSighash,
+    Transaction, Txid, Weight, XOnlyPublicKey,
 };
 use musig2::secp::{MaybeScalar, Point, Scalar};
 use musig2::{PartialSignature, PubNonce};
-use protocol::chain_watch::{ESCROW_VOUT, Party, TradeTxids};
+use protocol::chain_watch::{ESCROW_VOUT, Party, SpendClass, TradeTxids};
+use protocol::claim::ScriptPathClaim;
 use protocol::fees::FeeRateRange;
 use protocol::multisig::{KeyCtx, KeyPair, PointExt as _, SigCtx};
 use protocol::receiver::{REDIRECT_TX_EXTRA_OUTPUTS, Receiver, ReceiverList};
@@ -71,8 +72,8 @@ pub struct TradeModel {
     my_role: Role,
     network: Network,
     state: TradeState,
-    /// A chain conflict with no edge in the state order (ADR-0004 D6). Nothing sets it yet: the
-    /// chain driver that detects the conflicts is WP-06's.
+    /// A chain conflict with no edge in the state order (ADR-0004 D6), which the chain driver sets
+    /// from its evidence.
     error_state: Option<TradeErrorState>,
     /// The wallet tip when the trade was created. No tx of the trade is in a block below it, so
     /// a reloaded trade is watched from there.
@@ -1447,6 +1448,14 @@ impl TradeModel {
         Ok(tx)
     }
 
+    /// The highest rate the chain driver bumps the Penalty Tx to: its fee stays within
+    /// [`fees::bump_spend_cap`] of the escrow (ADR-0003 D4 (d), open point 11). A rate the client
+    /// passes is bound by the fee rate cap only (INV-0001-11).
+    pub fn max_penalty_fee_rate(&self) -> Result<FeeRate> {
+        let spent = self.peer_txs().warning.builder.escrow()?.prevout.value;
+        Ok(fees::bump_spend_cap(spent) / transaction::SIGNED_FORWARDING_TX_WEIGHT)
+    }
+
     /// The answer to a confirmed Warning Tx of the peer: the Penalty Tx if the full key of the
     /// peer's escrow is held, else our Redirect Tx (ADR-0001 D6 (c), INV-0001-20). It depends only
     /// on the model as it is now, so call it again on every new block until a spend of the escrow
@@ -1456,30 +1465,225 @@ impl TradeModel {
         &self,
         penalty_fee_rate: FeeRate,
     ) -> Result<PeerWarningTxResponse> {
-        if self
-            .keys
-            .my_payout_ctx()
-            .peers_key_share()
-            .and_then(KeyPair::prv_key)
-            .is_ok()
-        {
+        if self.holds_peers_escrow_key() {
             return Ok(PeerWarningTxResponse::Penalty(
                 self.sign_penalty_tx(penalty_fee_rate)?,
             ));
         }
-        let my_txs = if self.am_buyer() {
+        Ok(PeerWarningTxResponse::Redirect(self.my_redirect_tx()?))
+    }
+
+    /// Whether the trade's locks keep the margins of the running binary's policy for its network.
+    /// A stored trade whose locks do not is served degraded (ADR-0004 D3): a damaged or old record
+    /// must not make new signatures on a lock that may be a theft window, but it is still watched
+    /// and answered with its stored txs.
+    pub const fn fits_network_margins(&self) -> bool {
+        timelocks::profile(self.network)
+            .timing
+            .check(&self.timelocks)
+            .is_ok()
+    }
+
+    /// When the trade acts on a Warning Tx (ADR-0002 D5).
+    pub const fn timing(&self) -> TimingPolicy {
+        self.timing
+    }
+
+    /// Our party in the chain classes.
+    pub const fn party(&self) -> Party {
+        if self.am_buyer() {
+            Party::Buyer
+        } else {
+            Party::Seller
+        }
+    }
+
+    /// The rate all presigned txs pay.
+    pub fn prepared_fee_rate(&self) -> Result<FeeRate> {
+        self.prepared_tx_fee_rate()
+    }
+
+    /// Whether the full key of the peer's escrow is held, so the Penalty Tx is our answer to the
+    /// peer's Warning Tx.
+    pub fn holds_peers_escrow_key(&self) -> bool {
+        self.keys
+            .my_payout_ctx()
+            .peers_key_share()
+            .and_then(KeyPair::prv_key)
+            .is_ok()
+    }
+
+    /// Records the peer's Warning Tx `txid`, confirmed in `block` (ADR-0004 D6). The trade moves
+    /// to the peer's Warning state where the order has an edge to it. From our own Warning
+    /// state, where our Warning Tx lost the race, it sets [`TradeErrorState::ConflictingWarning`]
+    /// and takes the one jump that authorises. A closed trade keeps its closure until the answer
+    /// confirms, and a state without an edge (once our key share is released, say) stays: the
+    /// answer depends on the chain and the keys, never on this move. Returns whether the model
+    /// changed; the same facts again change nothing.
+    pub fn record_peers_warning(&mut self, txid: Txid, block: BlockHash) -> Result<bool> {
+        let peers = self.peers_warning_state();
+        if self.state == peers || self.is_closed() {
+            return Ok(false);
+        }
+        if let Some(target) = self.state.conflicting_warning_target(self.am_buyer()) {
+            let own_txid = self.my_warning_tx()?.tx.compute_txid();
+            warn!(trade_id = self.trade_id, %own_txid, confirmed_txid = %txid,
+                "The peer's Warning Tx confirmed instead of ours.");
+            self.error_state = Some(TradeErrorState::ConflictingWarning {
+                own_txid,
+                confirmed_txid: txid,
+                block,
+            });
+            self.state = target;
+            return Ok(true);
+        }
+        match self.update_state(peers) {
+            Err(ProtocolErrorKind::IllegalStateTransition { .. }) => Ok(false),
+            changed => changed,
+        }
+    }
+
+    /// The closure that a confirmed spend of a Warning Tx escrow means (ADR-0004 D6): a Redirect
+    /// or Claim Tx of either party, or our own Penalty Tx. Any other spend, and one the order has
+    /// no edge to (the peer's Claim Tx after we released our key share, say), leaves the state:
+    /// the engine alerts on the escrows that are lost. Returns whether the state changed.
+    pub fn close_on_escrow_spend(&mut self, class: SpendClass) -> Result<bool> {
+        let closure = match class {
+            SpendClass::Redirect(Party::Buyer) => ClosureType::BuyersRedirect,
+            SpendClass::Redirect(Party::Seller) => ClosureType::SellersRedirect,
+            SpendClass::Claim(Party::Buyer) => ClosureType::BuyersClaim,
+            SpendClass::Claim(Party::Seller) => ClosureType::SellersClaim,
+            SpendClass::Penalty(taker) if taker == self.party() => ClosureType::Penalty,
+            _ => return Ok(false),
+        };
+        match self.update_state(TradeState::TradeClosed(closure)) {
+            Err(ProtocolErrorKind::IllegalStateTransition { .. }) => Ok(false),
+            changed => changed,
+        }
+    }
+
+    /// Sets [`TradeErrorState::Reorged`]: the confirmed `txid` that the state rests on, seen in
+    /// `block`, is no longer in the best chain. The state does not move back. An error state
+    /// already set is kept, as its evidence came first. Returns whether the model changed.
+    pub fn set_reorged(&mut self, txid: Txid, block: BlockHash) -> bool {
+        if let Some(kept) = &self.error_state {
+            warn!(trade_id = self.trade_id, %txid, %block, ?kept,
+                "A confirmed tx of the trade was reorged out; the earlier error state is kept.");
+            return false;
+        }
+        warn!(trade_id = self.trade_id, %txid, %block, "A confirmed tx of the trade was reorged out.");
+        self.error_state = Some(TradeErrorState::Reorged { txid, block });
+        true
+    }
+
+    /// Clears [`TradeErrorState::Reorged`] once the tx it names is final in the best chain again
+    /// (ADR-0004 D6). Returns whether it did. A tx that a conflicting one replaced for good never
+    /// is, so the state then stays, as evidence, until a human resolves the trade.
+    pub fn clear_reorged(&mut self) -> bool {
+        if matches!(self.error_state, Some(TradeErrorState::Reorged { .. })) {
+            info!(trade_id = self.trade_id, "The reorged tx is final again.");
+            self.error_state = None;
+            return true;
+        }
+        false
+    }
+
+    /// Our presigned Redirect Tx.
+    pub fn my_redirect_tx(&self) -> Result<Transaction> {
+        Ok(self.my_txs().redirect.builder.signed_tx()?.clone())
+    }
+
+    /// The output of our Redirect Tx that a CPFP child spends, its anchor to our wallet.
+    pub fn my_redirect_anchor_vout(&self) -> Result<u32> {
+        let builder = &self.my_txs().redirect.builder;
+        let anchor = builder.anchor_address()?.script_pubkey();
+        builder
+            .signed_tx()?
+            .output
+            .iter()
+            .position(|o| o.script_pubkey == anchor)
+            .and_then(|vout| u32::try_from(vout).ok())
+            .ok_or(ProtocolErrorKind::MalformedPreparedTx("own redirect tx"))
+    }
+
+    /// Our presigned key-path Claim Tx and the rate it pays.
+    pub fn my_claim_tx(&self) -> Result<(Transaction, FeeRate)> {
+        let builder = &self.my_txs().claim.builder;
+        let tx = builder.signed_tx()?.clone();
+        let rate = fee_of(&tx, builder.input()?.prevout.value)? / tx.weight();
+        Ok((tx, rate))
+    }
+
+    /// Our claim through the escrow's claim leaf at `fee_rate` (ADR-0001 D1, INV-0001-17), to
+    /// the payout of the presigned Claim Tx, for when that one pays too little.
+    pub fn sign_script_path_claim(&self, fee_rate: FeeRate) -> Result<Transaction> {
+        let fee_rate = check_fee_rate(fee_rate)?;
+        let leaf_secret = self.keys.my_payout_ctx().my_key_share()?.prv_key()?;
+        self.with_script_path_claim(|claim| Ok(claim.sign(leaf_secret, fee_rate)?))
+    }
+
+    /// The signed weight of our script-path claim, the same at every fee rate, from the public
+    /// key of the leaf: pricing a claim signs nothing.
+    pub fn script_path_claim_weight(&self) -> Result<Weight> {
+        let leaf_key = self.keys.my_payout_ctx().my_key_share()?.pub_key();
+        let leaf_key = XOnlyPublicKey::from_slice(&leaf_key.serialize_xonly())
+            .map_err(|_| ProtocolErrorKind::MalformedPreparedTx("own claim leaf key"))?;
+        self.with_script_path_claim(|claim| Ok(claim.weight(leaf_key)?))
+    }
+
+    fn with_script_path_claim<T>(
+        &self,
+        use_claim: impl FnOnce(&ScriptPathClaim<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let my_txs = self.my_txs();
+        let [buyer_internal_key, seller_internal_key] = self.keys.internal_keys()?;
+        let escrow = my_txs.warning.builder.escrow()?;
+        use_claim(&ScriptPathClaim {
+            escrow: &escrow,
+            // Our escrow is the peer's payout key, tweaked with our claim leaf.
+            internal_key: if self.am_buyer() {
+                seller_internal_key
+            } else {
+                buyer_internal_key
+            },
+            claim_lock_time: self.timelocks.claim_lock_time(),
+            payout_address: my_txs.claim.builder.payout_address()?,
+        })
+    }
+
+    /// The escrow output of our own Warning Tx.
+    pub fn my_escrow(&self) -> Result<transaction::TxOutput> {
+        Ok(self.my_txs().warning.builder.escrow()?)
+    }
+
+    /// The escrow output of the peer's Warning Tx.
+    pub fn peers_escrow(&self) -> Result<transaction::TxOutput> {
+        Ok(self.peer_txs().warning.builder.escrow()?)
+    }
+
+    const fn my_txs(&self) -> &ArbitrationTxs {
+        if self.am_buyer() {
             &self.buyer_txs
         } else {
             &self.seller_txs
-        };
-        Ok(PeerWarningTxResponse::Redirect(
-            my_txs.redirect.builder.signed_tx()?.clone(),
-        ))
+        }
     }
 
-    /// As [`Self::response_to_peers_warning_tx`], with the Penalty Tx at the prepared fee rate.
-    pub fn prepared_response_to_peers_warning_tx(&self) -> Result<PeerWarningTxResponse> {
-        self.response_to_peers_warning_tx(self.prepared_tx_fee_rate()?)
+    const fn peer_txs(&self) -> &ArbitrationTxs {
+        if self.am_buyer() {
+            &self.seller_txs
+        } else {
+            &self.buyer_txs
+        }
+    }
+
+    /// The Warning state of the peer, which its confirmed Warning Tx moves the trade to.
+    const fn peers_warning_state(&self) -> TradeState {
+        if self.am_buyer() {
+            TradeState::SellersWarning
+        } else {
+            TradeState::BuyersWarning
+        }
     }
 
     pub fn set_buyer_ready_to_release(&mut self) -> Result<bool> {
@@ -1489,11 +1693,15 @@ impl TradeModel {
     }
 
     pub fn set_seller_ready_to_release(&mut self) -> Result<bool> {
-        // NOTE: It is somewhat unsafe for the seller to start closing the trade near to (or after)
-        //  the timelock expiry of the buyer's Warning Tx, since in case of an unresponsive buyer
-        //  and subsequent force-closure, the Swap Tx could then be replaced by it, without the
-        //  seller realising, but the seller won't have a signed Penalty Tx in that case.
-        // TODO: Consider adding a protection against such late closures.
+        // A late release, near or after the end of the buyer's Warning lock, lets an unresponsive
+        // buyer's Warning Tx beat the seller's Swap Tx while the seller holds no Penalty Tx. The
+        // seller then lacks the escrow key, so the chain driver answers that Warning Tx with the
+        // seller's presigned Redirect Tx (INV-0001-21 (b)), which burns the buyer's side but does
+        // not return the seller's funds.
+        // TODO(RP-07, ADR-0002 D4): a release past t_cut is allowed (zones B and C) with the Swap
+        //  Tx due at once, but the daemon derives no `swap_due` and sends no Swap Tx when it is
+        //  due (ADR-0005 D7): the window from F to G is the client's to keep short, and until
+        //  then a late release can lose the seller's funds.
 
         // Regardless of role, make sure we have the Swap Tx final signature before proceeding:
         self.swap_tx.builder.signed_tx()?;
@@ -1581,8 +1789,10 @@ impl TradeModel {
     ) -> Result<bool> {
         match closure_type {
             ClosureType::Forced if !self.am_buyer() => {
+                // `CloseTrade` queues the Swap Tx in the same step, before the closed state is
+                // committed: with a chain engine it is resubmitted until final, without one it is
+                // sent once per call (the retry contract of rpc.proto, RW-24).
                 self.swap_tx.builder.signed_tx()?;
-                // TODO: Make sure we are committed to broadcasting the Swap Tx.
             }
             ClosureType::Cooperative => {
                 // TODO(RW-02): Neither this nor the release of our key share in SignSwapTx checks
@@ -1602,9 +1812,9 @@ impl TradeModel {
                 self.import_my_payout_key(prv_key, wallet)?;
             }
             ClosureType::Custom => {
+                // `CustomCloseTrade` queues the Custom Payout Tx as for the Swap Tx (RW-24); the
+                // outbox drops it once it, or a conflicting spend, is final.
                 self.custom_payout_tx.builder.signed_tx()?;
-                // TODO: Make sure we are committed to broadcasting the Custom Payout Tx, unless we
-                //  have already seen it on the network.
             }
             _ => return Err(ProtocolErrorKind::UnsupportedClosureType(closure_type)),
         }
@@ -1667,7 +1877,12 @@ impl TradeModel {
         Ok(())
     }
 
+    /// Refused while an error state is set (INV-0004-10): the chain may hold a tx the payout
+    /// conflicts with.
     pub fn sign_custom_payout_psbt(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<bool> {
+        if self.error_state.is_some() {
+            return Err(ProtocolErrorKind::InErrorState);
+        }
         self.custom_payout_tx.builder.sign_partial(wallet)?;
         self.update_state(TradeState::CustomPayoutSigned)
     }

@@ -10,7 +10,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bdk_wallet::bitcoin::{FeeRate, OutPoint, ScriptBuf, Transaction, Txid};
+use bdk_wallet::bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, Transaction, Txid};
 use chain::ChainApiError;
 use chain::observe::{
     BlockRef, BoxFuture, BroadcastOutcome, Broadcaster, ChainSource, ChainWatcher, HeaderRef,
@@ -18,8 +18,8 @@ use chain::observe::{
 };
 use futures_util::future;
 use protocol::chain_watch::{
-    ANSWERS_PEER_WARNINGS, FINAL_DEPTH, Party, SpendClass, SpendContext, TradeTxids, WatchedOutput,
-    classify_spend, confirmations,
+    FINAL_DEPTH, Party, SpendClass, SpendContext, TradeTxids, WatchedOutput, classify_spend,
+    confirmations,
 };
 use tokio::sync::watch;
 use tokio::time;
@@ -94,6 +94,8 @@ pub struct SpendStatus {
     pub tx: Arc<Transaction>,
     pub txid: Txid,
     pub confirmations: u32,
+    /// The block of the best chain that holds the spend: the evidence of an error state.
+    pub block: BlockRef,
 }
 
 /// The chain view of one trade at one tip: a snapshot, re-derived from the chain at every sync
@@ -128,6 +130,10 @@ pub struct OutboxEntry {
     pub submission: Submission,
     /// The parent's own fee rate, for the parent-then-child fallback of a package.
     pub parent_fee_rate: Option<FeeRate>,
+    /// What the parent and child of a package pay in fees together, which a tx that replaces
+    /// the package has to outbid (BIP 125 rule 3). `None` for a single tx, and for a package
+    /// queued before this was kept.
+    pub package_fee: Option<Amount>,
 }
 
 impl OutboxEntry {
@@ -650,6 +656,15 @@ impl ChainEngine {
         self.timed_broadcaster().relay_floor().await
     }
 
+    /// Every queued entry of `trade_id`.
+    pub fn queued_for(&self, trade_id: &str) -> Vec<OutboxEntry> {
+        self.outbox
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.trade_id == trade_id)
+            .collect()
+    }
+
     pub fn is_queued(&self, txid: Txid) -> bool {
         self.outbox
             .entries()
@@ -708,6 +723,7 @@ impl ChainEngine {
         if let Submission::Package { parent, child } = &entry.submission {
             let alone = OutboxEntry {
                 submission: Submission::Single(parent.clone()),
+                package_fee: None,
                 ..entry.clone()
             };
             let child_txid = child.compute_txid();
@@ -913,8 +929,9 @@ impl ChainEngine {
     /// the tx already, such as the wallet's Bitcoin Core node that took it first, does not fetch
     /// it, so the alert after [`FINAL_DEPTH`] blocks is also raised for a tx waiting in its
     /// mempool, say for a low fee. A P2P backend also cannot tell a timelocked tx from a refused
-    /// one; the outbox holds none yet (the Claim Tx is not sent, WP-06). A timelocked tx the node
-    /// refuses until its lock ends is no news, and an invalid one is dropped.
+    /// one; the chain driver queues the Claim and the Redirect Tx only from their first valid tip,
+    /// so none waits for its lock. A timelocked tx the node refuses until its lock ends is no
+    /// news, and an invalid one is dropped.
     fn count_refusal(&self, entry: &OutboxEntry, outcome: &BroadcastOutcome) {
         let txid = entry.txid();
         let mut registry = self.registry();
@@ -1018,7 +1035,7 @@ fn trade_status(
             SpendClass::DepositConflicted => status
                 .alerts
                 .push(format!("the deposit is conflicted by {}", fact.txid)),
-            SpendClass::Warning(poster) if poster != trade.me && !ANSWERS_PEER_WARNINGS => {
+            SpendClass::Warning(poster) if poster != trade.me => {
                 unanswered_warning = Some((poster, fact.txid));
             }
             // The two ways an escrow is lost: an unanswered peer Warning Tx matured, or the
@@ -1040,6 +1057,7 @@ fn trade_status(
             tx: Arc::clone(&fact.tx),
             txid: fact.txid,
             confirmations: confirmations(fact.block.height, tip),
+            block: fact.block,
         };
         if reported.insert((trade_id.to_owned(), outpoint, fact.txid, fact.block.height)) {
             events.push(TradeEvent {
@@ -1050,18 +1068,17 @@ fn trade_status(
         status.spends.push(spend);
     }
     if let Some((poster, txid)) = unanswered_warning {
-        // While its escrow is unspent, the answer (Redirect or Penalty Tx) is still due, and
-        // this daemon does not send it while INV-0001-21 has known gaps (WP-06). Any spend of
-        // the escrow but the answer has an alert of its own above.
+        // While its escrow is unspent, the answer (Redirect or Penalty Tx) is still due: the chain
+        // driver sends it, and the alert lasts until a spend of the escrow is in a block. Any
+        // spend of the escrow but the answer has an alert of its own above.
         let escrow = WatchKey::Outpoint(trade.txids.escrow_of(poster));
         if !matches!(
             watcher.fact(&escrow),
             Some(WatchFact::Seen(_) | WatchFact::Final(_))
         ) {
             status.alerts.push(format!(
-                "the peer's Warning Tx {txid} is on chain and this daemon does not answer it \
-                 (INV-0001-21 known gaps): the Redirect or Penalty Tx must be sent before the \
-                 peer's Claim Tx is valid"
+                "the peer's Warning Tx {txid} is on chain and not answered yet: the Redirect or \
+                 Penalty Tx must confirm before the peer's Claim Tx is valid"
             ));
         }
     }

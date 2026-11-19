@@ -2567,3 +2567,568 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
     assert!(logs >= 2, "the logs of both daemons were read");
     Ok(())
 }
+
+/// What [`trade_to_confirmed_deposit`] leaves behind.
+struct ConfirmedDeposit {
+    txids: rpc::pb::musigrpc::ContractualTxIds,
+    redirection_receivers: Vec<ReceiverAddressAndAmount>,
+}
+
+/// Starts both daemons, funds them and runs a trade up to its Deposit Tx in a block.
+async fn trade_to_confirmed_deposit(
+    env: &mut TestEnv,
+    t: &mut Traders,
+) -> anyhow::Result<ConfirmedDeposit> {
+    use Side::{Buyer, Seller};
+    for side in [Seller, Buyer] {
+        let address = t.start(env, side).await?.new_address().await?;
+        env.fund_address(&address, FUNDING)?;
+    }
+    env.mine_block()?;
+    for side in [Seller, Buyer] {
+        wait_for_free_balance(t.daemon(side)?, FUNDING).await?;
+    }
+    let trade_fee_receiver = ReceiverAddressAndAmount {
+        address: env.new_address()?.to_string(),
+        amount: TRADE_FEE.to_sat(),
+    };
+    // With negotiated rates (RP-10), which the trade's presigned txs then pay.
+    for side in [Seller, Buyer] {
+        push_estimate(t.daemon(side)?).await?;
+    }
+    let buyer_keys = t.daemon(Buyer)?.musig.init_trade(taker_init(TRADE_ID));
+    let buyer_keys = buyer_keys.await?.into_inner();
+    let seller_keys = t
+        .daemon(Seller)?
+        .musig
+        .init_trade(maker_init(TRADE_ID, &buyer_keys));
+    let seller_keys = seller_keys.await?.into_inner();
+    assert_agreed_rates(&seller_keys);
+    let seller_nonces = t
+        .daemon(Seller)?
+        .musig
+        .get_nonce_shares(nonce_shares_request(&buyer_keys, &trade_fee_receiver))
+        .await?
+        .into_inner();
+    let buyer_nonces = t
+        .daemon(Buyer)?
+        .musig
+        .get_nonce_shares(nonce_shares_request(&seller_keys, &trade_fee_receiver))
+        .await?
+        .into_inner();
+    let redirection_receivers: Vec<ReceiverAddressAndAmount> =
+        Receiver::compute_receivers_from_shares(
+            vec![(env.new_address()?, 1.0)],
+            seller_nonces.redirection_amount_msat,
+            PREPARED_TX_FEE_RATE,
+        )
+        .context("no redirection receivers")?
+        .iter()
+        .map(|r| ReceiverAddressAndAmount {
+            address: r.address.to_string(),
+            amount: r.amount.to_sat(),
+        })
+        .collect();
+    let partial_sigs_request = |peers_nonce_shares: &NonceSharesMessage| PartialSignaturesRequest {
+        trade_id: TRADE_ID.to_owned(),
+        peers_nonce_shares: Some(peers_nonce_shares.clone()),
+        redirection_receivers: redirection_receivers.clone(),
+        buyer_ready_to_release: false,
+    };
+    let seller_sigs = t
+        .daemon(Seller)?
+        .musig
+        .get_partial_signatures(partial_sigs_request(&buyer_nonces))
+        .await?
+        .into_inner();
+    let buyer_sigs = t
+        .daemon(Buyer)?
+        .musig
+        .get_partial_signatures(partial_sigs_request(&seller_nonces))
+        .await?
+        .into_inner();
+    let sign_request = |peers: &PartialSignaturesMessage| DepositTxSignatureRequest {
+        trade_id: TRADE_ID.to_owned(),
+        peers_partial_signatures: Some(peers.clone()),
+    };
+    let seller_deposit_psbt = t
+        .daemon(Seller)?
+        .musig
+        .sign_deposit_tx(sign_request(&buyer_sigs))
+        .await?
+        .into_inner();
+    t.daemon(Buyer)?
+        .musig
+        .sign_deposit_tx(sign_request(&seller_sigs))
+        .await?;
+    t.daemon(Buyer)?
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(seller_deposit_psbt),
+        })
+        .await?;
+    let txids = seller_sigs
+        .contractual_tx_ids
+        .context("missing contractual txids")?;
+    let deposit_txid: Txid = txids.deposit_tx_id.parse()?;
+    wait_for_mempool(env, deposit_txid, "the Deposit Tx").await?;
+    env.mine_block()?;
+    Ok(ConfirmedDeposit {
+        txids,
+        redirection_receivers,
+    })
+}
+
+async fn wait_for_mempool(env: &TestEnv, txid: Txid, what: &str) -> anyhow::Result<()> {
+    let rpc = env.bitcoin_core_rpc_client()?;
+    wait_for(&format!("{what} in the mempool"), || {
+        let found = rpc.get_mempool_entry(&txid).is_ok();
+        async move { Ok(found.then_some(())) }
+    })
+    .await
+}
+
+/// `PublishWarningTx` on `side`, at the first block from which its Warning Tx is valid.
+async fn publish_warning_when_valid(
+    env: &mut TestEnv,
+    t: &mut Traders,
+    side: Side,
+) -> anyhow::Result<Transaction> {
+    for _ in 0..20 {
+        let request = rpc::pb::musigrpc::PublishWarningTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+        };
+        match t.daemon(side)?.musig.publish_warning_tx(request).await {
+            Ok(response) => return Ok(consensus::deserialize(&response.into_inner().warning_tx)?),
+            Err(e) if e.code() == Code::FailedPrecondition || e.code() == Code::Unavailable => {
+                env.mine_block()?;
+                tokio::time::sleep(WALLET_POLL_PERIOD * 5).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("the Warning Tx never became valid")
+}
+
+/// Waits for the trade's state on `side` to contain `state`.
+async fn wait_for_state(t: &mut Traders, side: Side, state: &str) -> anyhow::Result<()> {
+    let daemon = t.daemon(side)?;
+    wait_for(&format!("{side:?} in {state}"), || {
+        let mut musig = daemon.musig.clone();
+        let state = state.to_owned();
+        async move {
+            let status = musig
+                .get_trade_status(GetTradeStatusRequest {
+                    trade_id: TRADE_ID.to_owned(),
+                })
+                .await?
+                .into_inner();
+            Ok(status.state.contains(&state).then_some(()))
+        }
+    })
+    .await
+}
+
+/// Long enough for a daemon's chain driver to act on a synced tip several times: it syncs every
+/// second (`--wallet-poll-secs 1`). Only used to show that a tx is not sent.
+const DRIVER_TICKS: Duration = Duration::from_secs(3);
+
+/// The chain status stream of the test trade on `daemon`.
+async fn chain_status_stream(daemon: &mut Daemon) -> anyhow::Result<Streaming<TradeChainStatus>> {
+    Ok(daemon
+        .musig
+        .subscribe_trade_chain_status(SubscribeTradeChainStatusRequest {
+            trade_id: TRADE_ID.to_owned(),
+        })
+        .await?
+        .into_inner())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_warning_is_answered_by_the_redirect_tx_across_a_restart() -> anyhow::Result<()> {
+    // ADR-0001 D6 (c), INV-0001-21 end to end on regtest: the seller posts its Warning Tx; the
+    // buyer's daemon, killed and restarted after it confirmed, answers with its presigned
+    // Redirect Tx within the response deadline, and both trades close on it. The receivers get
+    // exactly their amounts and the seller's escrow pays exactly the presigned fee.
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let deposit = trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    let warning_tx = publish_warning_when_valid(&mut env, &mut t, Seller).await?;
+    assert_eq!(
+        warning_tx.compute_txid().to_string(),
+        deposit.txids.sellers_warning_tx_id
+    );
+    wait_for_mempool(&env, warning_tx.compute_txid(), "the Warning Tx").await?;
+    t.kill(Buyer);
+    env.mine_block()?;
+    let h_w = u32::try_from(env.block_count()?)?;
+    t.start(&env, Buyer).await?;
+
+    let redirect_txid: Txid = deposit.txids.buyers_redirect_tx_id.parse()?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    // Regtest: the grace for pending messages ends one block after the restart at h_W, before
+    // the response deadline at h_W + 2; the seller's Claim Tx is valid from h_W + 5. While the
+    // grace runs the Redirect Tx would be valid, so its absence shows the driver waits.
+    let mut stream = chain_status_stream(t.daemon(Buyer)?).await?;
+    next_chain_status_with(&mut stream, "the buyer's sync of h_W", |s| {
+        s.tip_height == h_w
+    })
+    .await?;
+    tokio::time::sleep(DRIVER_TICKS).await;
+    ensure!(
+        rpc.get_mempool_entry(&redirect_txid).is_err(),
+        "the Redirect Tx was sent before the grace ended"
+    );
+    env.mine_block()?;
+    wait_for_mempool(&env, redirect_txid, "the Redirect Tx").await?;
+    ensure!(
+        u32::try_from(env.block_count()?)? == h_w + 1,
+        "the Redirect Tx was sent at the end of the grace"
+    );
+    env.mine_block()?;
+    wait_for_state(&mut t, Buyer, "BuyersRedirect").await?;
+    wait_for_state(&mut t, Seller, "BuyersRedirect").await?;
+
+    let redirect_tx: Transaction =
+        consensus::deserialize(&rpc.get_raw_transaction_info(&redirect_txid, None)?.hex)?;
+    let escrow = OutPoint::new(warning_tx.compute_txid(), 0);
+    assert_eq!(redirect_tx.input[0].previous_output, escrow);
+    for receiver in &deposit.redirection_receivers {
+        let script = receiver
+            .address
+            .parse::<Address<NetworkUnchecked>>()?
+            .assume_checked()
+            .script_pubkey();
+        let paid: Amount = redirect_tx
+            .output
+            .iter()
+            .filter(|o| o.script_pubkey == script)
+            .map(|o| o.value)
+            .sum();
+        assert_eq!(
+            paid.to_sat(),
+            receiver.amount,
+            "exactly the receiver's amount"
+        );
+    }
+    let anchors: Vec<_> = redirect_tx
+        .output
+        .iter()
+        .filter(|o| o.value == protocol::transaction::ANCHOR_AMOUNT)
+        .collect();
+    assert_eq!(anchors.len(), 1, "one anchor");
+    assert_eq!(
+        redirect_tx.output.len(),
+        deposit.redirection_receivers.len() + 1
+    );
+    let paid_out: Amount = redirect_tx.output.iter().map(|o| o.value).sum();
+    let fee = warning_tx.output[0].value - paid_out;
+    assert_eq!(
+        fee,
+        PREPARED_TX_FEE_RATE * redirect_tx.weight(),
+        "the presigned rate on the signed weight, rounded up"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unanswered_warning_is_claimed_by_its_poster_across_a_restart() -> anyhow::Result<()> {
+    // ADR-0001 D6 (d), INV-0005-02 end to end on regtest: the buyer is down, so the seller's
+    // Warning Tx goes unanswered. The seller's daemon, killed and restarted while the claim lock
+    // runs, sends its presigned key-path Claim Tx at the first tip it is valid from, and the
+    // seller's wallet gets exactly the escrow less the presigned fee.
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    t.kill(Buyer);
+    let warning_tx = publish_warning_when_valid(&mut env, &mut t, Seller).await?;
+    wait_for_mempool(&env, warning_tx.compute_txid(), "the Warning Tx").await?;
+    env.mine_block()?;
+    let h_w = u32::try_from(env.block_count()?)?;
+    t.kill(Seller);
+    env.mine_blocks(2)?;
+    t.start(&env, Seller).await?;
+    let escrow = OutPoint::new(warning_tx.compute_txid(), 0);
+    // The Claim Tx is valid in block h_W + 5, so it is sent at tip h_W + 4. A node refuses it
+    // before that tip, so "not before" is the driver's (MockChain test); here each block is
+    // mined only once the seller's daemon synced the one before, and the wait is bounded.
+    let mut stream = chain_status_stream(t.daemon(Seller)?).await?;
+    loop {
+        let tip = u32::try_from(env.block_count()?)?;
+        next_chain_status_with(&mut stream, &format!("the seller's sync of {tip}"), |s| {
+            s.tip_height >= tip
+        })
+        .await?;
+        if tip >= h_w + 4 {
+            break;
+        }
+        env.mine_block()?;
+    }
+    let claim_tx = wait_for("the Claim Tx in the mempool", || {
+        let spend = mempool_spend_of(&env, escrow);
+        async move { spend }
+    })
+    .await?;
+    ensure!(
+        u32::try_from(env.block_count()?)? == h_w + 4,
+        "the Claim Tx was sent at the first tip it is valid from"
+    );
+    assert_eq!(
+        claim_tx.input[0].witness.len(),
+        1,
+        "the presigned key-path Claim Tx"
+    );
+    let claimed = claim_tx.output[0].value;
+    assert_eq!(
+        warning_tx.output[0].value - claimed,
+        PREPARED_TX_FEE_RATE * protocol::transaction::SIGNED_FORWARDING_TX_WEIGHT,
+        "exactly the presigned fee"
+    );
+    env.mine_block()?;
+    wait_for_state(&mut t, Seller, "SellersClaim").await?;
+    let claim_txid = claim_tx.compute_txid();
+    let seller = t.daemon(Seller)?;
+    let utxo = wait_for_utxo(seller, OutPoint::new(claim_txid, 0)).await?;
+    assert_eq!(
+        utxo.amount,
+        claimed.to_sat(),
+        "the seller's wallet holds the claim"
+    );
+    Ok(())
+}
+
+/// Waits for the trade's error state on `side` to be `error_state` ("" for none).
+async fn wait_for_error_state(
+    t: &mut Traders,
+    side: Side,
+    error_state: &str,
+) -> anyhow::Result<()> {
+    let daemon = t.daemon(side)?;
+    wait_for(
+        &format!("{side:?} with error state {error_state:?}"),
+        || {
+            let mut daemon_musig = daemon.musig.clone();
+            let error_state = error_state.to_owned();
+            async move {
+                let status = daemon_musig
+                    .get_trade_status(GetTradeStatusRequest {
+                        trade_id: TRADE_ID.to_owned(),
+                    })
+                    .await?
+                    .into_inner();
+                Ok((status.error_state == error_state).then_some(()))
+            }
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reorged_warning_sets_the_reorged_error_state_until_it_is_final_again()
+-> anyhow::Result<()> {
+    // ADR-0004 D6 on regtest: the seller's confirmed Warning Tx leaves the best chain when its
+    // block is invalidated, so the seller's trade is Reorged; the node puts the tx back in its
+    // mempool, and once the block is back and the Warning Tx is final, the error state clears.
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    t.kill(Buyer);
+    let warning_tx = publish_warning_when_valid(&mut env, &mut t, Seller).await?;
+    let warning_txid = warning_tx.compute_txid();
+    wait_for_mempool(&env, warning_txid, "the Warning Tx").await?;
+    env.mine_block()?;
+    let h_w = u32::try_from(env.block_count()?)?;
+    let mut stream = chain_status_stream(t.daemon(Seller)?).await?;
+    next_chain_status_with(&mut stream, "the seller's sync of h_W", |s| {
+        s.tip_height == h_w
+    })
+    .await?;
+    tokio::time::sleep(DRIVER_TICKS).await;
+    wait_for_error_state(&mut t, Seller, "").await?;
+
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let block = rpc
+        .get_raw_transaction_info(&warning_txid, None)?
+        .blockhash
+        .context("the Warning Tx is confirmed")?;
+    rpc.invalidate_block(&block)?;
+    wait_for_error_state(&mut t, Seller, "Reorged").await?;
+    assert_eq!(
+        trade_status(t.daemon(Seller)?, TRADE_ID).await?.state,
+        "SellersWarning",
+        "the state does not move back"
+    );
+    rpc.reconsider_block(&block)?;
+    // Final at FINAL_DEPTH confirmations; the Claim Tx confirms on the way, in the next block
+    // after h_W + 4, and closes the trade.
+    while env.block_count()? < u64::from(h_w + protocol::chain_watch::FINAL_DEPTH - 1) {
+        env.mine_block()?;
+    }
+    wait_for_error_state(&mut t, Seller, "").await?;
+    Ok(())
+}
+
+/// Copies the files of `from` into `to`, which must be empty or absent.
+fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// The mempool tx that spends `outpoint`, if any.
+fn mempool_spend_of(env: &TestEnv, outpoint: OutPoint) -> anyhow::Result<Option<Transaction>> {
+    let rpc = env.bitcoin_core_rpc_client()?;
+    Ok(rpc
+        .get_raw_mempool()?
+        .into_iter()
+        .filter_map(|txid| rpc.get_raw_transaction(&txid, None).ok())
+        .find(|tx| tx.input.iter().any(|i| i.previous_output == outpoint)))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario, best read top to bottom"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_warning_is_penalised_and_the_penalty_bumped_by_replacement() -> anyhow::Result<()>
+{
+    // INV-0001-20 and INV-0003-09 end to end on regtest: the seller restores a backup taken
+    // before it released its key share (message F) and posts its Warning Tx after the trade
+    // closed cooperatively. The buyer's daemon, restarted since the close, holds the escrow key
+    // and answers at once with
+    // the Penalty Tx; a block later, in the urgent window, it signs it anew at 1.5 times the
+    // rate, the node replaces the first, and the buyer's wallet gets exactly the escrow less the
+    // bumped fee.
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    let buyer_release = t
+        .daemon(Buyer)?
+        .musig
+        .get_partial_signatures(PartialSignaturesRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_nonce_shares: None,
+            redirection_receivers: vec![],
+            buyer_ready_to_release: true,
+        })
+        .await?
+        .into_inner();
+    t.daemon(Seller)?
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: buyer_release
+                .swap_tx_input_partial_signature
+                .context("buyer must release swap sig")?,
+            seller_ready_to_release: false,
+        })
+        .await?;
+    // The seller's backup, taken while it has not released its key share.
+    let backup = tempfile::tempdir()?;
+    let seller_dir = t.dirs[Seller as usize].path().to_owned();
+    t.kill(Seller);
+    copy_dir(&seller_dir, backup.path())?;
+    t.start(&env, Seller).await?;
+    let seller_release = t
+        .daemon(Seller)?
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: vec![],
+            seller_ready_to_release: true,
+        })
+        .await?
+        .into_inner();
+    let close_request = |share: Option<Vec<u8>>| CloseTradeRequest {
+        trade_id: TRADE_ID.to_owned(),
+        my_output_peers_prv_key_share: share,
+        swap_tx: None,
+        penalty_tx_fee_rate: None,
+    };
+    let buyer_close = t
+        .daemon(Buyer)?
+        .musig
+        .close_trade(close_request(seller_release.peer_output_prv_key_share))
+        .await?
+        .into_inner();
+    t.daemon(Seller)?
+        .musig
+        .close_trade(close_request(buyer_close.peer_output_prv_key_share))
+        .await?;
+    // The buyer's daemon restarts: its closed trade is watched again, with the escrow key.
+    t.kill(Buyer);
+    assert_eq!(
+        trade_status(t.start(&env, Buyer).await?, TRADE_ID)
+            .await?
+            .state,
+        "TradeClosed:Cooperative"
+    );
+
+    // --- The seller runs from its stale backup and posts its Warning Tx ---
+    t.kill(Seller);
+    std::fs::remove_dir_all(&seller_dir)?;
+    copy_dir(backup.path(), &seller_dir)?;
+    t.start(&env, Seller).await?;
+    assert_eq!(
+        trade_status(t.daemon(Seller)?, TRADE_ID).await?.state,
+        "BuyerReadyToRelease"
+    );
+    let warning_tx = publish_warning_when_valid(&mut env, &mut t, Seller).await?;
+    wait_for_mempool(&env, warning_tx.compute_txid(), "the Warning Tx").await?;
+    env.mine_block()?;
+    let escrow = OutPoint::new(warning_tx.compute_txid(), 0);
+    let escrow_value = warning_tx.output[0].value;
+    let first = wait_for("the Penalty Tx in the mempool", || {
+        let spend = mempool_spend_of(&env, escrow);
+        async move { spend }
+    })
+    .await?;
+    let rate = |tx: &Transaction| (escrow_value - tx.output[0].value) / tx.weight();
+    assert_eq!(rate(&first), PREPARED_TX_FEE_RATE, "not urgent yet");
+
+    // --- An empty block: the urgent window, where the Penalty Tx is signed anew ---
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let miner = env.new_address()?.to_string();
+    rpc.call::<bdk_wallet::serde_json::Value>(
+        "generateblock",
+        &[miner.into(), bdk_wallet::serde_json::json!([])],
+    )?;
+    let first_txid = first.compute_txid();
+    let bumped = wait_for("the bumped Penalty Tx in the mempool", || {
+        let spend = mempool_spend_of(&env, escrow);
+        async move { Ok(spend?.filter(|tx| tx.compute_txid() != first_txid)) }
+    })
+    .await?;
+    assert_eq!(
+        rate(&bumped),
+        FeeRate::from_sat_per_kwu(PREPARED_TX_FEE_RATE.to_sat_per_kwu() * 3 / 2),
+        "1.5 times the rate"
+    );
+    assert!(rpc.get_mempool_entry(&first_txid).is_err(), "replaced");
+    env.mine_block()?;
+    wait_for_state(&mut t, Buyer, "Penalty").await?;
+    let buyer = t.daemon(Buyer)?;
+    let utxo = wait_for_utxo(buyer, OutPoint::new(bumped.compute_txid(), 0)).await?;
+    assert_eq!(
+        utxo.amount,
+        (escrow_value
+            - FeeRate::from_sat_per_kwu(PREPARED_TX_FEE_RATE.to_sat_per_kwu() * 3 / 2)
+                * protocol::transaction::SIGNED_FORWARDING_TX_WEIGHT)
+            .to_sat(),
+        "exactly the escrow less the bumped fee"
+    );
+    Ok(())
+}

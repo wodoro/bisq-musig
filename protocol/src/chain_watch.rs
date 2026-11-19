@@ -12,10 +12,10 @@ pub const TRIGGER_DEPTH: u32 = 1;
 pub const FINAL_DEPTH: u32 = 6;
 
 /// Whether the daemon sends its answer (the Redirect or Penalty Tx) to a peer's confirmed Warning
-/// Tx. While false, the watcher computes and reports the answer and never sends it. A test in
-/// `state` keeps it false while a gap of INV-0001-21 is known: the two left need the
-/// `ConflictingWarning` jump, which the watcher takes in WP-06 together with sending the answer.
-pub const ANSWERS_PEER_WARNINGS: bool = false;
+/// Tx. A test in `state` keeps it false while a gap of INV-0001-21 is known; the last two closed
+/// with the `ConflictingWarning` jump that the daemon's chain driver takes. It stays as the guard
+/// of that test: a gap that reopens must turn it off, which fails the driver's build.
+pub const ANSWERS_PEER_WARNINGS: bool = true;
 
 /// The confirmations at `tip` of a tx confirmed at `conf_height`; 0 if `tip` is below it, which
 /// happens only between a reorg and the next scan.
