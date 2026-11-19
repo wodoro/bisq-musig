@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::{Amount, FeeRate, Network, Psbt, Transaction, Txid, consensus};
@@ -16,7 +16,7 @@ use drop_stream::DropStreamExt as _;
 use futures_util::stream::{self, BoxStream, Stream, StreamExt as _, TryStream, TryStreamExt as _};
 use prost::Message;
 use protocol::chain_watch::{Party, SpendClass, WatchedOutput};
-use protocol::fees::{self, BumpInput};
+use protocol::fees::{self, BumpInput, FeeRateRange};
 use protocol::state::{ClosureType, TradeErrorState, TradeState};
 use protocol::timelocks::TimelockParams;
 use serde::Serialize;
@@ -31,21 +31,23 @@ use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::bmp_wallet_service::{BroadcastRejected, status_from};
 use crate::chain_driver::ChainDriver;
-use crate::chain_engine::{ChainEngine, OutboxEntry, TradeChainStatus};
+use crate::chain_engine::{ChainEngine, OutboxEntry, Submitted, TradeChainStatus};
 use crate::durable_trades::DurableTrades;
 use crate::error::{self, DaemonError, Outcome, Reason};
-use crate::fee_estimate::FeeEstimator;
+use crate::fee_estimate::{FeeEstimate, FeeEstimator};
 use crate::pb::convert::{CheckInSignedRange as _, SentNonceShares, TryProtoInto};
 pub use crate::pb::musigrpc::musig_server::MusigServer;
 use crate::pb::musigrpc::{
-    CloseTradeRequest, CloseTradeResponse, CustomCloseTradeRequest, CustomCloseTradeResponse,
-    CustomPayoutPsbt, CustomPayoutPsbtRequest, DepositPsbt, DepositTxSignatureRequest,
+    BumpFeeRequest, BumpFeeResponse, CloseTradeRequest, CloseTradeResponse,
+    CustomCloseTradeRequest, CustomCloseTradeResponse, CustomPayoutPsbt, CustomPayoutPsbtRequest,
+    DepositPsbt, DepositTxSignatureRequest, FeeRateBounds, FeeRateNegotiation,
     GetTradeStatusRequest, NonceSharesMessage, NonceSharesRequest, PartialSignaturesMessage,
     PartialSignaturesRequest, PubKeySharesRequest, PubKeySharesResponse, PublishDepositTxRequest,
-    PublishWarningTxRequest, PublishWarningTxResponse, SubscribeTradeChainStatusRequest,
+    PublishWarningTxRequest, PublishWarningTxResponse, SetFeeRateEstimateRequest,
+    SetFeeRateEstimateResponse, SubscribeTradeChainStatusRequest,
     SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, SwapTxSignatureResponse,
     TradeChainStatus as TradeChainStatusProto, TradeOutputSpend, TradeStatus, TxConfirmationStatus,
-    musig_server,
+    TxKind, musig_server,
 };
 pub use crate::pb::walletrpc::wallet_server::WalletServer;
 use crate::pb::walletrpc::{
@@ -53,7 +55,8 @@ use crate::pb::walletrpc::{
     NewAddressResponse, WalletBalanceRequest, WalletBalanceResponse, wallet_server,
 };
 use crate::protocol::{
-    ExchangedKeys, ProtocolErrorKind, TradeModel, TradeModelMemoryStore, TradeModelStore as _,
+    AgreedFeeRates, ExchangedKeys, FeeAgreement, OwnWarningTx, ProtocolErrorKind, Role, TradeModel,
+    TradeModelMemoryStore, TradeModelStore as _,
 };
 use crate::replay::{Replay, StepRequest, StepStore};
 use crate::trade_store::StoreOutbox;
@@ -74,13 +77,17 @@ pub struct MusigImpl {
     steps: Arc<StepStore>,
     chain_engine: Option<Arc<ChainEngine>>,
     durable: Arc<DurableTrades>,
-    /// The market rate for a bump target; without it the target is the floors.
-    fee_estimator: Option<Arc<FeeEstimator>>,
+    /// The client's or the node's fee estimate (ADR-0003 D1): what a new trade's fee rate ranges
+    /// are taken from, and a lower bound of a bump target.
+    fee_estimator: Arc<FeeEstimator>,
 }
 
 impl MusigImpl {
+    /// The daemon of `trade_wallet`, whose fee estimate is what the client pushes, or on regtest
+    /// a fixed one (see [`FeeEstimator::without_node`]).
     pub fn with_trade_wallet(trade_wallet: Arc<dyn TradeWallet>) -> Self {
         Self {
+            fee_estimator: Arc::new(FeeEstimator::without_node(trade_wallet.network())),
             trade_wallet: Some(trade_wallet),
             ..Self::default()
         }
@@ -118,10 +125,11 @@ impl MusigImpl {
         (self, task)
     }
 
-    /// Takes the fee estimate of bump targets from `estimator` (ADR-0003 D1).
+    /// Takes the fee estimate from `estimator` (ADR-0003 D1), such as one that also asks the
+    /// daemon's Bitcoin Core node.
     #[must_use]
     pub fn with_fee_estimator(mut self, estimator: Arc<FeeEstimator>) -> Self {
-        self.fee_estimator = Some(estimator);
+        self.fee_estimator = estimator;
         self
     }
 
@@ -475,6 +483,142 @@ fn init_trade_replay(
     }
 }
 
+/// A fee rate of a request, refused outside the floor and the cap (INV-0003-01), with the
+/// message the model gives the same refusal.
+fn request_fee_rate(sat_per_kwu: u64, field: &str) -> Result<FeeRate> {
+    let rate = FeeRate::from_sat_per_kwu(sat_per_kwu);
+    fees::check_fee_rate(rate).map_err(|_| {
+        Status::from(
+            DaemonError::new(Reason::InvalidRequest, "fee rate out of bounds").with_field(field),
+        )
+    })
+}
+
+/// A fee rate range a peer sent, refused unless well formed (ADR-0003 D2).
+fn peer_fee_rate_range(bounds: &FeeRateBounds, field: &str) -> Result<FeeRateRange> {
+    FeeRateRange::new(
+        FeeRate::from_sat_per_kwu(bounds.min_sat_per_kwu),
+        FeeRate::from_sat_per_kwu(bounds.max_sat_per_kwu),
+    )
+    .map_err(|e| {
+        Status::from(DaemonError::new(Reason::InvalidPeerData, e.to_string()).with_field(field))
+    })
+}
+
+const fn fee_rate_bounds(range: FeeRateRange) -> FeeRateBounds {
+    FeeRateBounds {
+        min_sat_per_kwu: range.min().to_sat_per_kwu(),
+        max_sat_per_kwu: range.max().to_sat_per_kwu(),
+    }
+}
+
+/// The fee rate agreement a new trade starts with (ADR-0003 D2), from the daemon's fresh
+/// `estimate`: none without `negotiation`, which only a test network allows (INV-0003-02, -03);
+/// for a taker its own ranges around the deposit and the prepared estimate; for a maker the
+/// taker's ranges and the rates it accepts in them. Pure, and run before any key exists, so a
+/// refusal leaves nothing behind.
+fn negotiate_fee_rates(
+    role: Role,
+    negotiation: Option<&FeeRateNegotiation>,
+    estimate: FeeRate,
+    network: Network,
+) -> Result<Option<FeeAgreement>> {
+    const DEPOSIT_RANGE: &str = "feeRateNegotiation.peersDepositTxFeeRateRange";
+    const PREPARED_RANGE: &str = "feeRateNegotiation.peersPreparedTxFeeRateRange";
+    let Some(negotiation) = negotiation else {
+        if network == Network::Bitcoin {
+            return Err(DaemonError::new(
+                Reason::InvalidRequest,
+                "a mainnet trade negotiates its fee rates",
+            )
+            .with_field("feeRateNegotiation")
+            .into());
+        }
+        return Ok(None);
+    };
+    let user_max = negotiation
+        .max_fee_rate
+        .map(|max| request_fee_rate(max, "feeRateNegotiation.maxFeeRate"))
+        .transpose()?;
+    let deposit_estimate = fees::deposit_estimate(estimate);
+    let is_maker = matches!(role, Role::SellerAsMaker | Role::BuyerAsMaker);
+    let peers_ranges = (
+        negotiation.peers_deposit_tx_fee_rate_range.as_ref(),
+        negotiation.peers_prepared_tx_fee_rate_range.as_ref(),
+    );
+    let misplaced = |why: &str, field: &str| {
+        Err(Status::from(
+            DaemonError::new(Reason::InvalidRequest, why).with_field(field),
+        ))
+    };
+    match (is_maker, peers_ranges) {
+        (false, (None, None)) => Ok(Some(FeeAgreement {
+            deposit_range: fees::own_range(deposit_estimate, user_max),
+            prepared_range: fees::own_range(estimate, user_max),
+            rates: None,
+        })),
+        (false, _) => misplaced("a taker passes no peer fee rate range", DEPOSIT_RANGE),
+        (true, (Some(deposit), Some(prepared))) => {
+            let deposit_range = peer_fee_rate_range(deposit, DEPOSIT_RANGE)?;
+            let prepared_range = peer_fee_rate_range(prepared, PREPARED_RANGE)?;
+            let accept = |range: &FeeRateRange, own_estimate: FeeRate, field: &str| {
+                fees::accept_peer_range(range, own_estimate, user_max).map_err(|e| {
+                    Status::from(
+                        DaemonError::new(
+                            Reason::FeeRateMismatch,
+                            format!("no common fee rate with the taker: {e}"),
+                        )
+                        .with_field(field),
+                    )
+                })
+            };
+            let rates = AgreedFeeRates {
+                deposit: accept(&deposit_range, deposit_estimate, DEPOSIT_RANGE)?,
+                prepared: accept(&prepared_range, estimate, PREPARED_RANGE)?,
+            };
+            Ok(Some(FeeAgreement {
+                deposit_range,
+                prepared_range,
+                rates: Some(rates),
+            }))
+        }
+        (true, (None, _)) => misplaced("a maker passes both of the taker's ranges", DEPOSIT_RANGE),
+        (true, (Some(_), None)) => {
+            misplaced("a maker passes both of the taker's ranges", PREPARED_RANGE)
+        }
+    }
+}
+
+/// Puts what the trade's negotiation gives its trader to send into `response`: a taker's ranges,
+/// a maker's accepted rates.
+const fn answer_fee_rates(response: &mut PubKeySharesResponse, agreement: Option<FeeAgreement>) {
+    let Some(agreement) = agreement else {
+        return;
+    };
+    match agreement.rates {
+        None => {
+            response.deposit_tx_fee_rate_range = Some(fee_rate_bounds(agreement.deposit_range));
+            response.prepared_tx_fee_rate_range = Some(fee_rate_bounds(agreement.prepared_range));
+        }
+        Some(rates) => {
+            response.deposit_tx_fee_rate = Some(rates.deposit.to_sat_per_kwu());
+            response.prepared_tx_fee_rate = Some(rates.prepared.to_sat_per_kwu());
+        }
+    }
+}
+
+/// The rate of a fresh estimate, which a new trade needs (ADR-0003 D1, the fourth `InitTrade`
+/// precondition of ADR-0009 D3): its fee rate ranges come from it.
+fn fresh_estimate(estimate: FeeEstimate) -> Result<FeeRate> {
+    match estimate {
+        FeeEstimate::Fresh(rate) => Ok(rate),
+        FeeEstimate::Stale(_) | FeeEstimate::Missing => Err(error::status(
+            Reason::FeeEstimateStale,
+            "no fresh fee estimate: push one with SetFeeRateEstimate",
+        )),
+    }
+}
+
 /// The longest trade id `InitTrade` takes, in bytes. Each id gets a row of the trade store that
 /// outlives a restart, so its size is bounded; bisq2's ids are far shorter.
 const MAX_TRADE_ID_LEN: usize = 256;
@@ -534,18 +678,27 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   does (WP-06);
 /// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8, WP-10), without
 ///   which a buyer refuses every trade;
-/// - the prepared fee rate is negotiated as ranges on the wire and checked by both daemons before
-///   any nonce is used (ADR-0003 D2, INV-0003-03, WP-10): `protocol::fees::accept_peer_range` and
-///   `check_accepted_rate` have no caller yet; of the budgets only the presigned one is enforced
-///   (`compute_unsigned_prepared_txs`), not the deposit's;
+/// - a trade negotiates its fee rates only when bisq2 sets `feeRateNegotiation` (ADR-0003 D2,
+///   INV-0003-02, INV-0003-03; WP-12 carries the ranges and rates in its setup messages), and a
+///   trade without it takes any rate within the bounds, which `InitTrade` refuses on mainnet (a
+///   unit test of `negotiate_fee_rates` pins it, as `trades_allowed_on` stops `InitTrade` first:
+///   opening mainnet adds the same test over a mainnet trade wallet); of the budgets only the
+///   presigned one is enforced (`compute_unsigned_prepared_txs`), not the deposit's, so until it
+///   is, a client's pushed estimate (`SetFeeRateEstimate`), which no plausibility check bounds
+///   below the cap, is trusted for the deposit rate and as a lower bound of the `PublishWarningTx`
+///   target;
+/// - `BumpFee` bounds neither the steps a client creates (one per tx kind and target) nor the coins
+///   it locks: a replacement takes the coins of the child it replaces first, but when it needs
+///   others the replaced child's stay locked (RP-04);
 /// - a driver posts the answer that `protocol::timelocks::choose_response` picks for a peer's
 ///   Warning Tx, and one re-bumps posted txs per block as the market and the deadline move
-///   (`should_bump`, `bump_target`, WP-06, WP-10): the child of our Warning Tx is built once by
-///   `PublishWarningTx` and not rebuilt, and the coins it locks are not released when it is dropped
+///   (`should_bump`, `bump_target`, WP-06, WP-10): the child of our Warning Tx is built by
+///   `PublishWarningTx` and rebuilt only on a client's `BumpFee` (within the spend cap, unlike the
+///   manual bump of ADR-0003 D4 (h)), and the coins it locks are not released when it is dropped
 ///   (RP-04); a queued package whose child can no longer be mined (its coin spent by another
 ///   instance on the seed or reorged out, as a child may take a coin of one confirmation) goes out
-///   as its parent alone only when the parent pays the relay floor, else it waits for a rebuilt
-///   child (`BumpFee`, WP-10);
+///   as its parent alone only when the parent pays the relay floor, else it waits for a client's
+///   `BumpFee`;
 /// - a trade in its own Warning state whose Warning Tx is neither queued nor in a block (the step
 ///   stopped between its commit and its queue) is alerted on and resumed by the daemon (WP-06):
 ///   today only a retry of `PublishWarningTx` queues it;
@@ -557,14 +710,15 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   next to `TIMELOCK_PROFILE_DIGEST` (INV-0002-06): until then an old and a new daemon fail at
 ///   signature aggregation, safely but with no typed reason;
 /// - the maintainers ratify the release-gated values of ADR-0002 and ADR-0003 (the lock profile,
-///   the timing margins, the fee floor, cap, budgets and bump policy) and the deviation that the
-///   daemon reads the fee estimate from its Bitcoin Core node until the client pushes it
-///   (`SetFeeRateEstimate`, ADR-0003 D1); the bump target trusts that node's estimate and relay
-///   floor up to the cap rate, as ADR-0003 open point 2 adopts no plausibility filter, and takes a
-///   stale estimate as a lower bound for as long as the node fails, with no maximum age (D4 (d),
-///   "the last known"); and a change of a profile's timing margins comes with a restore migration
-///   or a per-record policy, as a stored trade whose locks do not fit the running binary's margins
-///   is refused at load and then not watched (`crate::protocol::record`, until `degraded` mode);
+///   the timing margins, the fee floor, cap, budgets and bump policy) and the deviation that a
+///   daemon with `--chain-watch` reads the fee estimate from its Bitcoin Core node while the client
+///   pushed no fresh one (`SetFeeRateEstimate`, ADR-0003 D1); the bump target trusts that node's
+///   estimate and relay floor up to the cap rate, as ADR-0003 open point 2 adopts no plausibility
+///   filter, and takes a stale estimate as a lower bound for as long as the node fails, with no
+///   maximum age (D4 (d), "the last known"); and a change of a profile's timing margins comes with
+///   a restore migration or a per-record policy, as a stored trade whose locks do not fit the
+///   running binary's margins is refused at load and then not watched (`crate::protocol::record`,
+///   until `degraded` mode);
 /// - the trade flow shows users the presence the locks rest on (bisq2, WP-10): a trader is online,
 ///   with its node synced, within `C - 1 - response_margin` blocks of a peer's Warning Tx (about
 ///   nine days on mainnet), or the peer's Claim Tx can take the escrow; and a seller who goes away
@@ -608,13 +762,20 @@ impl musig_server::Musig for MusigImpl {
             if let Some(refused) = self.durable.unavailable(&request.trade_id) {
                 return Err(refused);
             }
+            // A replay is answered from its stored step without the estimate (ADR-0009 D3), so
+            // it never waits for a fetch from the node.
+            if let Some(response) = init_trade_replay(&self.steps, &self.trade_models, &request)? {
+                return Ok(response);
+            }
+            // Read before the wallet is locked, as a fetch from the node can take its timeout.
+            let estimate = self.fee_estimator.estimate(Instant::now()).await;
             let (steps, trade_models, durable) = (
                 Arc::clone(&self.steps),
                 Arc::clone(&self.trade_models),
                 Arc::clone(&self.durable),
             );
             run_blocking(move || {
-                // Checked before waiting for the wallet, and again under its lock, which every
+                // Checked again before waiting for the wallet, and under its lock, which every
                 // init takes: so a concurrent init of the same id takes no key either.
                 if let Some(response) = init_trade_replay(&steps, &trade_models, &request)? {
                     return Ok(response);
@@ -633,20 +794,29 @@ impl musig_server::Musig for MusigImpl {
                          only with a --wallet-peer)",
                     )
                 })?;
-                let mut trade_model = TradeModel::new(
-                    request.trade_id.clone(),
-                    request.my_role.try_proto_into()?,
+                let role: Role = request.my_role.try_proto_into()?;
+                let negotiated = negotiate_fee_rates(
+                    role,
+                    request.fee_rate_negotiation.as_ref(),
+                    fresh_estimate(estimate)?,
                     trade_wallet.network(),
-                );
+                )?;
+                let mut trade_model =
+                    TradeModel::new(request.trade_id.clone(), role, trade_wallet.network());
+                if let Some(agreement) = negotiated {
+                    trade_model.set_fee_agreement(agreement);
+                }
                 trade_model.set_start_height(current_block_height);
                 trade_model.init_my_key_shares(&mut *wallet)?;
                 let my_key_shares = trade_model.my_key_shares()?;
-                let response = PubKeySharesResponse {
+                let mut response = PubKeySharesResponse {
                     buyer_output_pub_key_share: my_key_shares.buyer_payout.serialize().into(),
                     seller_output_pub_key_share: my_key_shares.seller_payout.serialize().into(),
                     multisig_script_key: my_key_shares.multisig_script.serialize().into(),
                     current_block_height,
+                    ..PubKeySharesResponse::default()
                 };
+                answer_fee_rates(&mut response, negotiated);
                 // The setup row first, so that a restart answers the trade as aborted, not as
                 // unknown; then the response, so that a lookup that finds the trade also finds it.
                 durable.add_setup(&trade_model)?;
@@ -670,6 +840,12 @@ impl musig_server::Musig for MusigImpl {
         request: Request<NonceSharesRequest>,
     ) -> Result<Response<NonceSharesMessage>> {
         self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+            // Every rate is checked before the first setter, so a refused request changes nothing.
+            let rates = AgreedFeeRates {
+                deposit: request_fee_rate(request.deposit_tx_fee_rate, "depositTxFeeRate")?,
+                prepared: request_fee_rate(request.prepared_tx_fee_rate, "preparedTxFeeRate")?,
+            };
+            trade_model.check_fee_rates(rates)?;
             trade_model.set_peer_key_shares(&ExchangedKeys {
                 buyer_payout: request.buyer_output_peers_pub_key_share.try_proto_into()?,
                 seller_payout: request.seller_output_peers_pub_key_share.try_proto_into()?,
@@ -682,10 +858,9 @@ impl musig_server::Musig for MusigImpl {
                 Amount::from_sat(request.buyers_security_deposit.check_in_signed_range()?))?;
             trade_model.set_sellers_security_deposit(
                 Amount::from_sat(request.sellers_security_deposit.check_in_signed_range()?))?;
-            trade_model.set_deposit_tx_fee_rate(
-                FeeRate::from_sat_per_kwu(request.deposit_tx_fee_rate.check_in_signed_range()?))?;
-            trade_model.set_prepared_tx_fee_rate(
-                FeeRate::from_sat_per_kwu(request.prepared_tx_fee_rate.check_in_signed_range()?))?;
+            trade_model.set_deposit_tx_fee_rate(rates.deposit)?;
+            trade_model.set_prepared_tx_fee_rate(rates.prepared)?;
+            trade_model.agree_fee_rates(rates)?;
             trade_model.set_trade_fee_receiver(request.trade_fee_receiver.try_proto_into()?)?;
             trade_model.init_my_addresses(wallet)?;
             trade_model.init_my_half_deposit_psbt(wallet)?;
@@ -1010,10 +1185,7 @@ impl musig_server::Musig for MusigImpl {
             )
         })?;
         // The market inputs of the target, read before the wallet and the trade are locked.
-        let estimate = match &self.fee_estimator {
-            Some(estimator) => estimator.estimate(Instant::now()).await.rate(),
-            None => None,
-        };
+        let estimate = self.fee_estimator.estimate(Instant::now()).await.rate();
         let relay_floor = engine.relay_floor().await;
         let trade_id = request.get_ref().trade_id.clone();
         let durable = Arc::clone(&self.durable);
@@ -1073,6 +1245,7 @@ impl musig_server::Musig for MusigImpl {
                         target,
                         funding: CpfpFunding::WalletCoins,
                         max_package_fee: fees::bump_spend_cap(own.spent),
+                        replaces: None,
                     })
                 })?;
                 trade_model.decide_to_post_my_warning_tx()?;
@@ -1124,6 +1297,112 @@ impl musig_server::Musig for MusigImpl {
             .into());
         }
         Ok(response)
+    }
+
+    #[instrument(skip_all)]
+    async fn bump_fee(
+        &self,
+        request: Request<BumpFeeRequest>,
+    ) -> Result<Response<BumpFeeResponse>> {
+        let engine = self.chain_engine.clone().ok_or_else(|| {
+            error::status(
+                Reason::IllegalState,
+                "no chain engine configured; start musigd with --chain-watch",
+            )
+        })?;
+        // Read before the wallet and the trade are locked, as in `PublishWarningTx`.
+        let relay_floor = engine.relay_floor().await;
+        let trade_id = request.get_ref().trade_id.clone();
+        let step_engine = Arc::clone(&engine);
+        let response = self
+            .handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+                let target = request_fee_rate(request.target_fee_rate, "targetFeeRate")?;
+                let own = bumpable_tx(request.tx_kind(), trade_model)?;
+                let txid = own.tx.compute_txid();
+                let status = step_engine.subscribe(&request.trade_id).borrow().clone();
+                check_bump(txid, target, relay_floor, status.as_ref())?;
+                let Some(entry) = step_engine.queued(txid) else {
+                    return Err(DaemonError::new(
+                        Reason::IllegalState,
+                        "the tx is not queued: see the trade's chain alerts",
+                    )
+                    .with_txid(&txid)
+                    .into());
+                };
+                let queued_child = match &entry.submission {
+                    Submission::Package { child, .. } => Some(child.clone()),
+                    _ => None,
+                };
+                if queued_child.is_none() && own.fee / own.tx.weight() >= target {
+                    return Ok(bump_response(&own.tx, None));
+                }
+                let built = wallet.build_cpfp_child(&CpfpRequest {
+                    parent: &own.tx,
+                    own_vout: own.anchor_vout,
+                    parent_fee: own.fee,
+                    target,
+                    funding: CpfpFunding::WalletCoins,
+                    max_package_fee: fees::bump_spend_cap(own.spent),
+                    replaces: queued_child.as_ref(),
+                });
+                let child = match built {
+                    Ok(child) => child,
+                    Err(WalletErrorKind::Cpfp(CpfpError::AlreadyAtTarget)) => {
+                        // A run that queued this child and then failed to lock its coins stored
+                        // no step, so its retry ends here: the coins are locked now.
+                        lock_child_coins(wallet, txid, queued_child.as_ref())?;
+                        return Ok(bump_response(&own.tx, queued_child.as_ref()));
+                    }
+                    Err(WalletErrorKind::Cpfp(CpfpError::OverSpendCap { fee, cap })) => {
+                        return Err(over_spend_cap(fee, cap));
+                    }
+                    Err(e) => return Err(ProtocolErrorKind::from(e).into()),
+                };
+                let entry = OutboxEntry {
+                    submission: Submission::Package {
+                        parent: own.tx.clone(),
+                        child: child.clone(),
+                    },
+                    ..entry
+                };
+                // As in `PublishWarningTx`: the entry first, then the locks, which a retry takes
+                // again from it (the `AlreadyAtTarget` arm). The coins of a replaced child stay
+                // locked (RP-04).
+                step_engine
+                    .enqueue(&entry)
+                    .map_err(|e| outbox_failure(&request.trade_id, &e))?;
+                lock_child_coins(wallet, txid, Some(&child))?;
+                Ok(bump_response(&own.tx, Some(&child)))
+            })
+            .await?;
+        send_bumped(&engine, &trade_id, response.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    #[instrument(skip_all)]
+    async fn set_fee_rate_estimate(
+        &self,
+        request: Request<SetFeeRateEstimateRequest>,
+    ) -> Result<Response<SetFeeRateEstimateResponse>> {
+        handle_request(request, |request| {
+            let rate = FeeRate::from_sat_per_kwu(request.sat_per_kwu);
+            fees::check_fee_rate(rate).map_err(|e| {
+                Status::from(
+                    DaemonError::new(Reason::InvalidRequest, e.to_string()).with_field("satPerKwu"),
+                )
+            })?;
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            self.fee_estimator.push(
+                rate,
+                Duration::from_secs(request.observed_at_unix_secs),
+                wall,
+                Instant::now(),
+            );
+            Ok(SetFeeRateEstimateResponse {})
+        })
     }
 
     #[instrument(skip_all)]
@@ -1493,6 +1772,7 @@ impl_musig_req!(CloseTradeRequest);
 impl_musig_req!(CustomPayoutPsbtRequest);
 impl_musig_req!(CustomCloseTradeRequest);
 impl_musig_req!(PublishWarningTxRequest);
+impl_musig_req!(BumpFeeRequest);
 
 /// Refuses our Warning Tx, before any change to the trade, until the chain engine has seen the
 /// Deposit Tx confirmed and the Warning Tx's lock W from its block ended (BIP68): posting it
@@ -1545,6 +1825,41 @@ fn check_warning_inputs_unspent(warning_txid: Txid, status: &TradeChainStatus) -
     }
 }
 
+/// Refuses a bump of our posted tx `txid` that no node would take, before any change: a tx in a
+/// block, one whose inputs another tx spent (as `PublishWarningTx` refuses it), and a target below
+/// the node's relay floor, which holds its mempool minimum. Without a chain status or a floor,
+/// the broadcast tells.
+fn check_bump(
+    txid: Txid,
+    target: FeeRate,
+    relay_floor: Option<FeeRate>,
+    status: Option<&TradeChainStatus>,
+) -> Result<()> {
+    if let Some(status) = status {
+        if spent_by(status, txid) {
+            return Err(DaemonError::new(
+                Reason::TxAlreadyConfirmed,
+                "the tx is in a block: nothing to bump",
+            )
+            .with_txid(&txid)
+            .into());
+        }
+        check_warning_inputs_unspent(txid, status)?;
+    }
+    if let Some(floor) = relay_floor.filter(|floor| target < *floor) {
+        return Err(DaemonError::new(
+            Reason::FeeTooLow,
+            format!(
+                "the target is below the node's relay floor of {} sat/kwu",
+                floor.to_sat_per_kwu()
+            ),
+        )
+        .with_field("targetFeeRate")
+        .into());
+    }
+    Ok(())
+}
+
 /// Whether the engine has seen `txid` spend one of the trade's watched outputs.
 fn spent_by(status: &TradeChainStatus, txid: Txid) -> bool {
     status.spends.iter().any(|spend| spend.txid == txid)
@@ -1553,7 +1868,7 @@ fn spent_by(status: &TradeChainStatus, txid: Txid) -> bool {
 /// The child our Warning Tx goes out with, if any, decided before the trade changes (RW-31,
 /// ADR-0003 D4 (b)). None when the Warning Tx pays the target. A child that the wallet cannot fund
 /// or that would pass the spend cap leaves the Warning Tx alone if it pays the relay floor, as a
-/// node then takes it (ADR-0003 D4 (f)); nothing attaches a child later yet (`BumpFee`, WP-10).
+/// node then takes it (ADR-0003 D4 (f)); a client's `BumpFee` attaches one later.
 /// Without a relay floor nothing tells whether the Warning Tx alone would be taken, so it is
 /// refused, retryably, rather than decided on a guess.
 fn warning_child(
@@ -1580,6 +1895,136 @@ fn warning_child(
             Ok(None)
         }
         Err(e) => Err(ProtocolErrorKind::from(e).into()),
+    }
+}
+
+/// Sends the queued package of a bumped tx after the step, as `PublishWarningTx` does: a retry,
+/// answered from the stored step, submits the queued entry again, and is answered with it, as
+/// the queue, not the step, holds the child that goes out: a replay of an earlier, lower target
+/// gets the child of a later one. A node that refuses a new child may hold the parent with the
+/// child it replaces, so the parent going in alone is no bump: the answer is then
+/// `BROADCAST_FAILED` with the child's txid. A bump whose child the engine dropped as invalid,
+/// leaving the tx queued alone, is never answered as a success: `ILLEGAL_STATE` with that child's
+/// txid. A tx no longer queued is answered from the step once it is in a block, which is why the
+/// engine let it go; otherwise the engine gave up on it, and the answer is `ILLEGAL_STATE`.
+async fn send_bumped(
+    engine: &ChainEngine,
+    trade_id: &str,
+    stored: BumpFeeResponse,
+) -> Result<BumpFeeResponse> {
+    let parent = decode_own_tx(&stored.parent_tx)?;
+    let txid = parent.compute_txid();
+    let Some(entry) = engine.queued(txid) else {
+        let in_block = engine
+            .subscribe(trade_id)
+            .borrow()
+            .as_ref()
+            .is_some_and(|status| spent_by(status, txid));
+        if in_block {
+            return Ok(stored);
+        }
+        return Err(DaemonError::new(
+            Reason::IllegalState,
+            "the tx is no longer queued: see the trade's chain alerts",
+        )
+        .with_txid(&txid)
+        .into());
+    };
+    let child = match &entry.submission {
+        Submission::Package { child, .. } => Some(child.clone()),
+        _ => None,
+    };
+    if let (None, Some(stored_child)) = (&child, &stored.cpfp_child_tx) {
+        return Err(child_dropped(decode_own_tx(stored_child)?.compute_txid()));
+    }
+    let child_txid = child.as_ref().map_or(txid, Transaction::compute_txid);
+    let Submitted {
+        outcome,
+        child_refused,
+    } = engine
+        .broadcast_detailed(entry)
+        .await
+        .map_err(|e| outbox_failure(trade_id, &e))?;
+    let child_kept = engine
+        .queued(txid)
+        .is_some_and(|entry| matches!(entry.submission, Submission::Package { .. }));
+    if child.is_some() && !child_kept {
+        return Err(child_dropped(child_txid));
+    }
+    let (refusal, not_in) = match child_refused {
+        Some(refusal) => (refusal, child_txid),
+        None if outcome.reached_network() => return Ok(bump_response(&parent, child.as_ref())),
+        None => (outcome, txid),
+    };
+    Err(DaemonError::new(
+        Reason::BroadcastFailed,
+        format!(
+            "the bumped package was not taken ({refusal:?}); it stays queued: retry BumpFee, at a \
+             higher target if the node asks more of a replacement"
+        ),
+    )
+    .with_txid(&not_in)
+    .into())
+}
+
+/// The answer to a bump whose child the engine dropped as invalid: the same request cannot bring
+/// it back.
+fn child_dropped(child_txid: Txid) -> Status {
+    DaemonError::new(
+        Reason::IllegalState,
+        "the child of this bump was refused as invalid and dropped, and the tx stays queued alone: \
+         see the trade's chain alerts",
+    )
+    .with_txid(&child_txid)
+    .into()
+}
+
+/// Our posted tx of `kind`, whose anchor `BumpFee` spends.
+fn bumpable_tx(kind: TxKind, trade_model: &TradeModel) -> Result<OwnWarningTx> {
+    match kind {
+        TxKind::Warning if trade_model.posted_my_warning_tx() => Ok(trade_model.my_warning_tx()?),
+        TxKind::Warning => Err(error::status(
+            Reason::IllegalState,
+            "our Warning Tx is not posted: PublishWarningTx first",
+        )),
+        // TODO(WP-06): the Redirect Tx, once posted with its child from the trade's reserve;
+        // `check_bump` then needs the competing-spend check of the Redirect Tx's own inputs, as
+        // `check_warning_inputs_unspent` knows the Warning Tx's only.
+        TxKind::Redirect => Err(error::status(
+            Reason::IllegalState,
+            "this daemon posts no Redirect Tx yet",
+        )),
+        TxKind::Unspecified => Err(DaemonError::new(
+            Reason::InvalidRequest,
+            "request.txKind is unspecified",
+        )
+        .with_field("txKind")
+        .into()),
+    }
+}
+
+/// A bump past the spend cap: the cap is fixed by what the tx spends and the target by the
+/// request, so the same request fails again whatever the market does, unlike the
+/// `FEES_TOO_HIGH` of `PublishWarningTx`, whose target follows the market. A lower target is the
+/// remedy (ADR-0009 D3).
+fn over_spend_cap(fee: Amount, cap: Amount) -> Status {
+    DaemonError::new(
+        Reason::InvalidRequest,
+        format!(
+            "the package would pay {} sat in fees, above its spend cap of {} sat: a lower target \
+             is needed",
+            fee.to_sat(),
+            cap.to_sat()
+        ),
+    )
+    .with_field("targetFeeRate")
+    .into()
+}
+
+fn bump_response(parent: &Transaction, child: Option<&Transaction>) -> BumpFeeResponse {
+    BumpFeeResponse {
+        parent_tx: consensus::serialize(parent),
+        cpfp_child_tx: child.map(consensus::serialize),
     }
 }
 
@@ -2075,7 +2520,7 @@ mod tests {
                 trade_wallet: Some(Arc::new(QueuedFirst(Arc::clone(&engine)))),
                 chain_engine: Some(Arc::clone(&engine)),
                 durable: Arc::default(),
-                fee_estimator: None,
+                fee_estimator: Arc::default(),
             };
             let published = musig
                 .broadcast_trade_tx("trade", &tx, forget_if_refused)
@@ -2141,7 +2586,7 @@ mod tests {
                 trade_wallet: Some(Arc::new(FailingPublish(error))),
                 chain_engine: Some(Arc::clone(&engine)),
                 durable: Arc::default(),
-                fee_estimator: None,
+                fee_estimator: Arc::default(),
             };
             let tx = Transaction {
                 version: Version::TWO,
@@ -2169,7 +2614,7 @@ mod tests {
             trade_wallet: None,
             chain_engine: None,
             durable: Arc::default(),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: "trade".to_owned(),
@@ -2223,7 +2668,7 @@ mod tests {
                 0,
             ))),
             durable: Arc::default(),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         let trade_id = "no-tip";
         assert!(musig.trade_models.add_trade_model(TradeModel::new(
@@ -2270,7 +2715,7 @@ mod tests {
             trade_wallet: None,
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: trade_id.clone(),
@@ -2300,7 +2745,7 @@ mod tests {
                 0,
             ))),
             durable: Arc::default(),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         let subscribe = |trade_id: &str| {
             musig.subscribe_trade_chain_status(Request::new(SubscribeTradeChainStatusRequest {
@@ -2406,7 +2851,7 @@ mod tests {
             trade_wallet: Some(Arc::new(TestTradeWallet::new(seller.wallet))),
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         (musig, engine, outbox)
     }
@@ -2471,7 +2916,7 @@ mod tests {
             ))),
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         let with_witness = |byte| Transaction {
             version: Version::TWO,
@@ -2617,7 +3062,7 @@ mod tests {
                 })),
                 chain_engine: Some(Arc::clone(&self.engine)),
                 durable: Arc::default(),
-                fee_estimator: None,
+                fee_estimator: Arc::default(),
             }
         }
     }
@@ -2810,7 +3255,7 @@ mod tests {
         // ADR-0003 D1 through the handler: a fresh estimate of 10,000 sat/kwu over a relay floor
         // of 2,000 makes the target; an estimator that has no answer leaves the floors.
         let (mut musig, _, _) = seller_to_post_a_warning(Some(kwu(2_000)), SPARE).await;
-        musig.fee_estimator = Some(estimator(Some(kwu(10_000))));
+        musig.fee_estimator = estimator(Some(kwu(10_000)));
         let response = musig
             .publish_warning_tx(publish_warning())
             .await
@@ -2835,7 +3280,7 @@ mod tests {
         ));
 
         let (mut musig, _, _) = seller_to_post_a_warning(Some(kwu(2_000)), SPARE).await;
-        musig.fee_estimator = Some(estimator(None));
+        musig.fee_estimator = estimator(None);
         let response = musig
             .publish_warning_tx(publish_warning())
             .await
@@ -2858,7 +3303,7 @@ mod tests {
         ] {
             let (mut musig, chain, outbox) =
                 seller_to_post_a_warning(Some(kwu(2_000)), spare).await;
-            musig.fee_estimator = Some(estimator(Some(estimate)));
+            musig.fee_estimator = estimator(Some(estimate));
             let response = musig
                 .publish_warning_tx(publish_warning())
                 .await
@@ -2901,7 +3346,7 @@ mod tests {
                 Some(fees::FEE_RATE_CAP),
                 Amount::ONE_BTC,
                 true,
-                (Reason::IllegalState, "above their cap"),
+                (Reason::FeesTooHigh, "above their cap"),
             ),
         ] {
             let outbox = Arc::new(MemoryOutbox::default());
@@ -2922,6 +3367,31 @@ mod tests {
             assert_eq!(outbox.entries(), vec![]);
             assert_eq!(posting.chain.submissions(), vec![]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_warning_refused_as_fees_too_high_goes_out_once_the_fee_market_falls() {
+        // ADR-0009 D3, retryable: the target follows the node's relay floor, so the same request
+        // goes through once the floor falls from the cap rate.
+        let (musig, chain, outbox) =
+            seller_to_post_a_warning(Some(fees::FEE_RATE_CAP), Amount::ONE_BTC).await;
+        let err = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .expect_err("refused");
+        let (reason, outcome, _) = refusal(&err);
+        assert_eq!(
+            (reason, outcome),
+            (Reason::FeesTooHigh, Outcome::NotAppliedRetryable)
+        );
+        chain.set_relay_floor(Some(kwu(10_000)));
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(posted.cpfp_child_tx.is_some());
+        assert_eq!(outbox.entries().len(), 1);
     }
 
     #[tokio::test]
@@ -2990,7 +3460,7 @@ mod tests {
             trade_wallet: first.trade_wallet.clone(),
             chain_engine: first.chain_engine.clone(),
             durable: Arc::clone(&first.durable),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         let again = rerun
             .publish_warning_tx(publish_warning())
@@ -3211,7 +3681,7 @@ mod tests {
             chain_engine: first.chain_engine.clone(),
             trade_models: Arc::clone(&first.trade_models),
             durable: Arc::clone(&first.durable),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         let again = rerun
             .publish_warning_tx(publish_warning())
@@ -3403,7 +3873,7 @@ mod tests {
             trade_wallet: Some(Arc::new(TestTradeWallet::new(seller.wallet))),
             chain_engine: Some(engine),
             durable: Arc::default(),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
 
         let response = musig
@@ -3415,6 +3885,169 @@ mod tests {
             consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child"))?;
         assert_eq!(warning, own.tx);
         assert_eq!(state_of(&musig), TradeState::SellersWarning);
+        let in_mempool = client.get_raw_mempool()?;
+        for tx in [&warning, &child] {
+            assert!(
+                in_mempool.contains(&tx.compute_txid()),
+                "{}",
+                tx.compute_txid()
+            );
+        }
+        let tip = tip_of(&env)?;
+        assert_eq!(mine_exactly(&env, &[&warning, &child])?, tip + 1);
+        for tx in [&warning, &child] {
+            let info = client.get_raw_transaction_info(&tx.compute_txid(), None)?;
+            assert_eq!(info.confirmations, Some(1), "{}", tx.compute_txid());
+        }
+        Ok(())
+    }
+
+    // Needs the regtest node of `testenv`, as the test above.
+    #[tokio::test(flavor = "multi_thread")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one regtest scenario, read top to bottom"
+    )]
+    async fn a_bump_gets_a_warning_package_evicted_from_the_mempool_confirmed_on_regtest()
+    -> anyhow::Result<()> {
+        // RW-25, RW-31 end to end on a Bitcoin Core node: BumpFee replaces the child of the
+        // package PublishWarningTx sent while it is in the mempool; then the package is evicted
+        // when the mempool minimum rises past it, so it is stuck, and BumpFee above the new
+        // minimum rebuilds the child from the same coin, the engine submits the package again,
+        // and both confirm in the next block.
+        use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+        use bdk_wallet::bitcoin::Amount;
+        use protocol::fees::FEE_RATE_FLOOR;
+
+        use crate::chain_backend::CoreRpcChain;
+        use crate::protocol::trade_tests::{
+            blocks_until_accepted, fill_mempool_above, mine_exactly, tip_of,
+            trade_with_a_confirmed_deposit_at,
+        };
+
+        let mut config = testenv::Config::default();
+        config.bitcoind.args.extend([
+            "-maxmempool=5",
+            "-datacarriersize=100000",
+            "-minrelaytxfee=0.00001",
+        ]);
+        let mut env = testenv::TestEnv::new_with_conf(config)?;
+        env.mine_blocks(300)?;
+        let (trade, _) = trade_with_a_confirmed_deposit_at(&mut env, FEE_RATE_FLOOR)?;
+        let seller = trade.seller;
+        let own = seller.model.my_warning_tx()?;
+        blocks_until_accepted(&mut env, &own.tx)?;
+        let client = env.bitcoin_core_rpc_client()?;
+        fill_mempool_above(&client, own.fee / own.tx.weight())?;
+
+        let core = Arc::new(CoreRpcChain::new(Arc::new(env.bitcoin_core_rpc_client()?)));
+        let outbox = Arc::new(MemoryOutbox::default());
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&core) as _,
+            core as _,
+            Arc::clone(&outbox) as _,
+            0,
+        ));
+        engine.track(seller.model.trade_id(), seller.model.tracked_trade(0)?);
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(seller.model));
+        ChainDriver {
+            engine: Arc::clone(&engine),
+            trade_models: Arc::clone(&trade_models),
+            trade_wallet: None,
+            durable: Arc::default(),
+        }
+        .sync_once()
+        .await?;
+        let musig = MusigImpl {
+            trade_models,
+            steps: Arc::default(),
+            trade_wallet: Some(Arc::new(TestTradeWallet::new(seller.wallet))),
+            chain_engine: Some(engine),
+            durable: Arc::default(),
+            fee_estimator: Arc::default(),
+        };
+        let response = musig
+            .publish_warning_tx(publish_warning())
+            .await?
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&response.warning_tx)?;
+        let first: Transaction =
+            consensus::deserialize(response.cpfp_child_tx.as_deref().expect("a child"))?;
+        let coin = first.input[1].previous_output;
+        let coin_value =
+            client.get_raw_transaction(&coin.txid, None)?.output[coin.vout as usize].value;
+        let anchor_value = warning.output[first.input[0].previous_output.vout as usize].value;
+        let first_fee = anchor_value + coin_value - first.output[0].value;
+        let package_rate = (own.fee + first_fee) / (warning.weight() + first.weight());
+
+        // Below the market while in the mempool: a higher target replaces the child there
+        // (BIP 125), from the same coin, and the parent stays.
+        let replacing = musig
+            .bump_fee(bump(TxKind::Warning, package_rate.to_sat_per_kwu() * 2))
+            .await?
+            .into_inner();
+        let second: Transaction =
+            consensus::deserialize(replacing.cpfp_child_tx.as_deref().expect("a child"))?;
+        assert_eq!(
+            second.input[1].previous_output, coin,
+            "the coin of the first child"
+        );
+        let in_mempool = client.get_raw_mempool()?;
+        assert!(in_mempool.contains(&warning.compute_txid()));
+        assert!(
+            in_mempool.contains(&second.compute_txid()),
+            "the replacement"
+        );
+        assert!(!in_mempool.contains(&first.compute_txid()), "replaced");
+        let second_fee = anchor_value + coin_value - second.output[0].value;
+        let package_rate = (own.fee + second_fee) / (warning.weight() + second.weight());
+
+        // Again: the node takes a replacement of the replacement only if it pays what BIP 125
+        // asks over the second child, not over the first.
+        let replacing = musig
+            .bump_fee(bump(TxKind::Warning, package_rate.to_sat_per_kwu() * 2))
+            .await?
+            .into_inner();
+        let third: Transaction =
+            consensus::deserialize(replacing.cpfp_child_tx.as_deref().expect("a child"))?;
+        assert_eq!(third.input[1].previous_output, coin);
+        let in_mempool = client.get_raw_mempool()?;
+        assert!(in_mempool.contains(&warning.compute_txid()));
+        assert!(
+            in_mempool.contains(&third.compute_txid()),
+            "the second replacement"
+        );
+        assert!(!in_mempool.contains(&second.compute_txid()), "replaced");
+        let second = third;
+        let second_fee = anchor_value + coin_value - second.output[0].value;
+        let package_rate = (own.fee + second_fee) / (warning.weight() + second.weight());
+
+        // A second wave until the minimum is 2 sat/vB above the package, so that a tx paying
+        // more than the package was evicted (the minimum is the evicted rate plus 1 sat/vB): the
+        // node evicted the package first, so it is stuck.
+        let floor = fill_mempool_above(&client, kwu(package_rate.to_sat_per_kwu() + 500))?;
+        let in_mempool = client.get_raw_mempool()?;
+        assert!(!in_mempool.contains(&warning.compute_txid()), "evicted");
+        let target = floor.to_sat_per_kwu() * 3 / 2;
+        let bumped = musig
+            .bump_fee(bump(TxKind::Warning, target))
+            .await?
+            .into_inner();
+        assert_eq!(bumped.parent_tx, response.warning_tx);
+        let child: Transaction =
+            consensus::deserialize(bumped.cpfp_child_tx.as_deref().expect("a child"))?;
+        assert_eq!(
+            child.input[1].previous_output, coin,
+            "the coin of the first child"
+        );
+        assert!(
+            child.output[0].value < second.output[0].value,
+            "a higher fee"
+        );
+        let child_fee: Amount = anchor_value + coin_value - child.output[0].value;
+        let vsize = (warning.vsize() + child.vsize()) as u64;
+        assert!(own.fee + child_fee >= kwu(target).fee_vb(vsize).expect("no overflow"));
         let in_mempool = client.get_raw_mempool()?;
         for tx in [&warning, &child] {
             assert!(
@@ -3445,7 +4078,7 @@ mod tests {
             trade_wallet: Some(Arc::clone(&wallet) as _),
             chain_engine: None,
             durable: Arc::default(),
-            fee_estimator: None,
+            fee_estimator: Arc::default(),
         };
         (musig, wallet)
     }
@@ -3627,6 +4260,7 @@ mod tests {
             Request::new(PubKeySharesRequest {
                 trade_id,
                 my_role: crate::pb::musigrpc::Role::SellerAsMaker.into(),
+                fee_rate_negotiation: None,
             })
         };
         let refused = musig
@@ -3638,6 +4272,1267 @@ mod tests {
         assert_eq!(detail.field.as_deref(), Some("tradeId"));
         musig.init_trade(init("t".repeat(MAX_TRADE_ID_LEN))).await?;
         Ok(())
+    }
+
+    fn unix_secs_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn push_estimate(
+        sat_per_kwu: u64,
+        observed_at_unix_secs: u64,
+    ) -> Request<SetFeeRateEstimateRequest> {
+        Request::new(SetFeeRateEstimateRequest {
+            sat_per_kwu,
+            observed_at_unix_secs,
+        })
+    }
+
+    async fn estimate_of(musig: &MusigImpl) -> FeeEstimate {
+        musig.fee_estimator.estimate(Instant::now()).await
+    }
+
+    #[tokio::test]
+    async fn a_pushed_fee_estimate_within_the_bounds_is_taken_and_one_outside_refused() {
+        // INV-0003-01 for SetFeeRateEstimate, and ADR-0003 D1: out of bounds is refused, not
+        // clamped, and a refused push leaves the slot as it was.
+        use protocol::fees::{FEE_RATE_CAP, FEE_RATE_FLOOR};
+
+        let musig = MusigImpl::default();
+        assert_eq!(estimate_of(&musig).await, FeeEstimate::Missing);
+        let now = unix_secs_now();
+        musig
+            .set_fee_rate_estimate(push_estimate(250, now))
+            .await
+            .unwrap();
+        assert_eq!(
+            estimate_of(&musig).await,
+            FeeEstimate::Fresh(FEE_RATE_FLOOR)
+        );
+        musig
+            .set_fee_rate_estimate(push_estimate(250_000, now))
+            .await
+            .unwrap();
+        assert_eq!(estimate_of(&musig).await, FeeEstimate::Fresh(FEE_RATE_CAP));
+        for refused in [0, 249, 250_001, u64::MAX] {
+            let status = musig
+                .set_fee_rate_estimate(push_estimate(refused, now))
+                .await
+                .expect_err("out of bounds");
+            let detail = error::detail(&status).expect("a detail");
+            assert_eq!(detail.reason(), Reason::InvalidRequest, "{refused}");
+            assert_eq!(detail.field.as_deref(), Some("satPerKwu"));
+            assert_eq!(estimate_of(&musig).await, FeeEstimate::Fresh(FEE_RATE_CAP));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_trade_needs_a_fresh_fee_estimate_and_a_replay_does_not() -> anyhow::Result<()> {
+        // INV-0003-04 (rpc) and the fourth InitTrade precondition of ADR-0009 D3: refused
+        // retryably before any key or record exists, and answered once a fresh estimate is
+        // pushed; the replay of a created trade is never gated.
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::TestWallet;
+
+        let dir = tempfile::tempdir()?;
+        let mut musig =
+            MusigImpl::with_trade_wallet(Arc::new(StoreWallet::new(TestWallet::funded(9))) as _)
+                .with_trade_store(dir.path().to_path_buf(), Arc::default());
+        musig.fee_estimator = Arc::default();
+        let init = || {
+            Request::new(PubKeySharesRequest {
+                trade_id: "t".to_owned(),
+                my_role: crate::pb::musigrpc::Role::SellerAsMaker.into(),
+                fee_rate_negotiation: None,
+            })
+        };
+        let refused_while = |status: Status| {
+            let detail = error::detail(&status).expect("a detail");
+            assert_eq!(detail.reason(), Reason::FeeEstimateStale, "{status}");
+            assert_eq!(detail.outcome(), Outcome::NotAppliedRetryable);
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        };
+        refused_while(musig.init_trade(init()).await.expect_err("missing"));
+        let max_age = fees::FEE_ESTIMATE_MAX_AGE.as_secs();
+        musig
+            .set_fee_rate_estimate(push_estimate(2_000, unix_secs_now() - max_age - 1))
+            .await?;
+        refused_while(musig.init_trade(init()).await.expect_err("stale"));
+        let unknown = status(&musig, "t").await.expect_err("no trade, no record");
+        assert_eq!(reason_of(&unknown), Reason::TradeNotFound);
+
+        musig
+            .set_fee_rate_estimate(push_estimate(2_000, unix_secs_now()))
+            .await?;
+        let created = musig.init_trade(init()).await?.into_inner();
+        musig.fee_estimator = Arc::default();
+        assert_eq!(musig.init_trade(init()).await?.into_inner(), created);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_signet_daemon_without_a_node_starts_no_trade_until_the_client_pushes()
+    -> anyhow::Result<()> {
+        // The estimator a daemon on compact block filters gets (`with_trade_wallet`, no node):
+        // off regtest it has no value of its own, so no trade starts on a made-up estimate.
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::TestWallet;
+
+        let dir = tempfile::tempdir()?;
+        let mut wallet = StoreWallet::new(TestWallet::funded(9));
+        wallet.network = Network::Signet;
+        let musig = MusigImpl::with_trade_wallet(Arc::new(wallet) as _)
+            .with_trade_store(dir.path().to_path_buf(), Arc::default());
+        let init = || {
+            Request::new(PubKeySharesRequest {
+                trade_id: "t".to_owned(),
+                my_role: crate::pb::musigrpc::Role::SellerAsMaker.into(),
+                fee_rate_negotiation: None,
+            })
+        };
+        let err = musig.init_trade(init()).await.expect_err("no estimate");
+        assert_eq!(reason_of(&err), Reason::FeeEstimateStale, "{err}");
+        musig
+            .set_fee_rate_estimate(push_estimate(2_000, unix_secs_now()))
+            .await?;
+        musig.init_trade(init()).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_negotiating_init_replays_its_stored_answer_after_the_estimate_moved() {
+        // ADR-0009 D3: a replay is answered from its step, never negotiated again on the new
+        // estimate, and another negotiation for the same trade id creates no second trade.
+        let taker = negotiating_daemon(0, 1_000).await;
+        let a = taker_ranges(&taker).await;
+        taker
+            .set_fee_rate_estimate(push_estimate(2_000, unix_secs_now()))
+            .await
+            .unwrap();
+        assert_eq!(taker_ranges(&taker).await, a);
+        let changed = taker
+            .init_trade(negotiating_init(
+                crate::pb::musigrpc::Role::BuyerAsTaker,
+                FeeRateNegotiation {
+                    max_fee_rate: Some(1_000),
+                    ..FeeRateNegotiation::default()
+                },
+            ))
+            .await
+            .expect_err("another negotiation");
+        assert_eq!(reason_of(&changed), Reason::TradeAlreadyExists);
+
+        let maker = negotiating_daemon(1, 1_000).await;
+        let b = maker_answer(&maker, &a).await.unwrap();
+        maker
+            .set_fee_rate_estimate(push_estimate(1_500, unix_secs_now()))
+            .await
+            .unwrap();
+        assert_eq!(maker_answer(&maker, &a).await.unwrap(), b);
+    }
+
+    /// A daemon on a funded regtest wallet of `keychain` whose client pushed `estimate`.
+    async fn negotiating_daemon(keychain: u32, estimate: u64) -> MusigImpl {
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::TestWallet;
+
+        let musig = MusigImpl::with_trade_wallet(Arc::new(StoreWallet::new(TestWallet::funded(
+            keychain,
+        ))) as _);
+        musig
+            .set_fee_rate_estimate(push_estimate(estimate, unix_secs_now()))
+            .await
+            .unwrap();
+        musig
+    }
+
+    fn bounds(min_sat_per_kwu: u64, max_sat_per_kwu: u64) -> FeeRateBounds {
+        FeeRateBounds {
+            min_sat_per_kwu,
+            max_sat_per_kwu,
+        }
+    }
+
+    fn negotiating_init(
+        role: crate::pb::musigrpc::Role,
+        negotiation: FeeRateNegotiation,
+    ) -> Request<PubKeySharesRequest> {
+        Request::new(PubKeySharesRequest {
+            trade_id: "t".to_owned(),
+            my_role: role.into(),
+            fee_rate_negotiation: Some(negotiation),
+        })
+    }
+
+    /// The taker's own ranges, from `InitTrade` with an empty negotiation.
+    async fn taker_ranges(taker: &MusigImpl) -> PubKeySharesResponse {
+        taker
+            .init_trade(negotiating_init(
+                crate::pb::musigrpc::Role::BuyerAsTaker,
+                FeeRateNegotiation::default(),
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    /// The maker's `InitTrade` with the taker's ranges of `taker`.
+    async fn maker_answer(
+        maker: &MusigImpl,
+        taker: &PubKeySharesResponse,
+    ) -> Result<PubKeySharesResponse> {
+        let negotiation = FeeRateNegotiation {
+            peers_deposit_tx_fee_rate_range: taker.deposit_tx_fee_rate_range,
+            peers_prepared_tx_fee_rate_range: taker.prepared_tx_fee_rate_range,
+            max_fee_rate: None,
+        };
+        Ok(maker
+            .init_trade(negotiating_init(
+                crate::pb::musigrpc::Role::SellerAsMaker,
+                negotiation,
+            ))
+            .await?
+            .into_inner())
+    }
+
+    fn nonce_request(
+        peer: &PubKeySharesResponse,
+        deposit_tx_fee_rate: u64,
+        prepared_tx_fee_rate: u64,
+    ) -> Request<NonceSharesRequest> {
+        Request::new(NonceSharesRequest {
+            trade_id: "t".to_owned(),
+            buyer_output_peers_pub_key_share: peer.buyer_output_pub_key_share.clone(),
+            seller_output_peers_pub_key_share: peer.seller_output_pub_key_share.clone(),
+            peers_multisig_script_key: peer.multisig_script_key.clone(),
+            deposit_tx_fee_rate,
+            prepared_tx_fee_rate,
+            trade_amount: 200_000,
+            buyers_security_deposit: 30_000,
+            sellers_security_deposit: 30_000,
+            trade_fee_receiver: None,
+        })
+    }
+
+    fn refusal(status: &Status) -> (Reason, Outcome, Option<String>) {
+        let detail = error::detail(status).unwrap_or_else(|| panic!("no detail in {status}"));
+        (detail.reason(), detail.outcome(), detail.field)
+    }
+
+    #[tokio::test]
+    async fn negotiated_fee_rates_go_from_the_takers_ranges_to_both_nonce_rounds() {
+        // RP-10, INV-0003-02 and -03 through the daemon steps: e_m = 1.3 x e_t is accepted at
+        // e_m, and both GetNonceShares take exactly the rates of B.
+        let taker = negotiating_daemon(0, 1_000).await;
+        let maker = negotiating_daemon(1, 1_300).await;
+        let a = taker_ranges(&taker).await;
+        // The deposit range is around ceil(1.2 x 1,000) = 1,200.
+        assert_eq!(a.deposit_tx_fee_rate_range, Some(bounds(960, 1_800)));
+        assert_eq!(a.prepared_tx_fee_rate_range, Some(bounds(800, 1_500)));
+        assert_eq!(
+            (a.deposit_tx_fee_rate, a.prepared_tx_fee_rate),
+            (None, None)
+        );
+        let b = maker_answer(&maker, &a).await.unwrap();
+        // The maker's deposit estimate ceil(1.2 x 1,300) = 1,560 and 1,300 lie in both ranges.
+        assert_eq!(
+            (b.deposit_tx_fee_rate, b.prepared_tx_fee_rate),
+            (Some(1_560), Some(1_300))
+        );
+        assert_eq!(b.deposit_tx_fee_rate_range, None);
+
+        maker
+            .get_nonce_shares(nonce_request(&a, 1_560, 1_300))
+            .await
+            .unwrap();
+        // The taker's estimate moved in between: the rates of B still go in.
+        taker
+            .set_fee_rate_estimate(push_estimate(4_000, unix_secs_now()))
+            .await
+            .unwrap();
+        taker
+            .get_nonce_shares(nonce_request(&b, 1_560, 1_300))
+            .await
+            .unwrap();
+        for musig in [&taker, &maker] {
+            let model = musig.trade_model("t").unwrap();
+            let agreement = *lock_trade_model(&model).unwrap().fee_agreement().unwrap();
+            assert_eq!(
+                agreement.rates,
+                Some(AgreedFeeRates {
+                    deposit: kwu(1_560),
+                    prepared: kwu(1_300),
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_maker_accepts_at_the_edge_of_both_ranges_and_refuses_one_past_it() {
+        // INV-0003-03 boundaries. The taker's ranges are [960, 1,800] and [800, 1,500]. A maker
+        // estimate of 1,875 has the own ranges [1,800, 3,375] and [1,500, 2,813]: the rates are
+        // the taker's maxima and the maker's minima at once. At 1,877 both own minima pass them.
+        let taker = negotiating_daemon(0, 1_000).await;
+        let a = taker_ranges(&taker).await;
+        let maker = negotiating_daemon(1, 1_875).await;
+        let b = maker_answer(&maker, &a).await.unwrap();
+        assert_eq!(
+            (b.deposit_tx_fee_rate, b.prepared_tx_fee_rate),
+            (Some(1_800), Some(1_500))
+        );
+
+        let maker = negotiating_daemon(1, 1_877).await;
+        let refused = maker_answer(&maker, &a).await.expect_err("no common rate");
+        assert_eq!(
+            refusal(&refused),
+            (
+                Reason::FeeRateMismatch,
+                Outcome::NotAppliedPermanent,
+                Some("feeRateNegotiation.peersDepositTxFeeRateRange".to_owned())
+            )
+        );
+        // e_m = 2 x e_t: refused too, and nothing was created, so a closer estimate succeeds.
+        let maker = negotiating_daemon(1, 2_000).await;
+        let refused = maker_answer(&maker, &a).await.expect_err("too far apart");
+        assert_eq!(refusal(&refused).0, Reason::FeeRateMismatch);
+        let unknown = status(&maker, "t").await.expect_err("no trade");
+        assert_eq!(reason_of(&unknown), Reason::TradeNotFound);
+        maker
+            .set_fee_rate_estimate(push_estimate(1_000, unix_secs_now()))
+            .await
+            .unwrap();
+        let b = maker_answer(&maker, &a).await.unwrap();
+        assert_eq!(
+            (b.deposit_tx_fee_rate, b.prepared_tx_fee_rate),
+            (Some(1_200), Some(1_000))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_nonce_round_refuses_rates_other_than_the_agreed_ones_before_any_change() {
+        // ADR-0003 D2: the taker refuses a B rate outside its ranges, the maker any rate but its
+        // own answer; each refusal changes nothing, so the corrected request goes through.
+        let taker = negotiating_daemon(0, 1_000).await;
+        let maker = negotiating_daemon(1, 1_000).await;
+        let a = taker_ranges(&taker).await;
+        let b = maker_answer(&maker, &a).await.unwrap();
+        let mismatch = |field: &str| {
+            (
+                Reason::FeeRateMismatch,
+                Outcome::NotAppliedPermanent,
+                Some(field.to_owned()),
+            )
+        };
+        for (deposit, prepared, field) in [
+            (1_801, 1_000, "depositTxFeeRate"),
+            (959, 1_000, "depositTxFeeRate"),
+            (1_200, 1_501, "preparedTxFeeRate"),
+            (1_200, 799, "preparedTxFeeRate"),
+        ] {
+            let refused = taker
+                .get_nonce_shares(nonce_request(&b, deposit, prepared))
+                .await
+                .expect_err("outside the taker's ranges");
+            assert_eq!(refusal(&refused), mismatch(field), "{deposit} {prepared}");
+        }
+        // Rates at the edges of the ranges would do for the taker, but not for this maker.
+        let refused = maker
+            .get_nonce_shares(nonce_request(&a, 1_800, 1_000))
+            .await
+            .expect_err("not the maker's answer");
+        assert_eq!(refusal(&refused), mismatch("depositTxFeeRate"));
+        // Out of bounds is a malformed request whatever was agreed (INV-0003-01).
+        let refused = maker
+            .get_nonce_shares(nonce_request(&a, 1_200, 249))
+            .await
+            .expect_err("below the floor");
+        assert_eq!(
+            refusal(&refused),
+            (
+                Reason::InvalidRequest,
+                Outcome::NotAppliedPermanent,
+                Some("preparedTxFeeRate".to_owned())
+            )
+        );
+        maker
+            .get_nonce_shares(nonce_request(&a, 1_200, 1_000))
+            .await
+            .unwrap();
+        taker
+            .get_nonce_shares(nonce_request(&b, 1_200, 1_000))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_malformed_or_misplaced_fee_rate_negotiation_is_refused_before_any_key() {
+        use crate::pb::musigrpc::Role as R;
+        let maker = negotiating_daemon(1, 1_000).await;
+        let refused = |status: Status| refusal(&status);
+        let negotiation = |deposit, prepared, max_fee_rate| FeeRateNegotiation {
+            peers_deposit_tx_fee_rate_range: deposit,
+            peers_prepared_tx_fee_rate_range: prepared,
+            max_fee_rate,
+        };
+        let cases = [
+            (
+                R::SellerAsMaker,
+                negotiation(Some(bounds(1_000, 900)), Some(bounds(800, 1_500)), None),
+                Reason::InvalidPeerData,
+                "feeRateNegotiation.peersDepositTxFeeRateRange",
+            ),
+            (
+                R::SellerAsMaker,
+                negotiation(Some(bounds(960, 1_800)), Some(bounds(249, 1_500)), None),
+                Reason::InvalidPeerData,
+                "feeRateNegotiation.peersPreparedTxFeeRateRange",
+            ),
+            (
+                R::SellerAsMaker,
+                negotiation(Some(bounds(960, 250_001)), Some(bounds(800, 1_500)), None),
+                Reason::InvalidPeerData,
+                "feeRateNegotiation.peersDepositTxFeeRateRange",
+            ),
+            (
+                R::SellerAsMaker,
+                negotiation(Some(bounds(960, 1_800)), None, None),
+                Reason::InvalidRequest,
+                "feeRateNegotiation.peersPreparedTxFeeRateRange",
+            ),
+            (
+                R::BuyerAsTaker,
+                negotiation(Some(bounds(960, 1_800)), None, None),
+                Reason::InvalidRequest,
+                "feeRateNegotiation.peersDepositTxFeeRateRange",
+            ),
+            (
+                R::BuyerAsTaker,
+                negotiation(None, None, Some(0)),
+                Reason::InvalidRequest,
+                "feeRateNegotiation.maxFeeRate",
+            ),
+        ];
+        for (role, negotiation, reason, field) in cases {
+            let status = maker
+                .init_trade(negotiating_init(role, negotiation))
+                .await
+                .expect_err("refused");
+            assert_eq!(
+                refused(status),
+                (reason, Outcome::NotAppliedPermanent, Some(field.to_owned())),
+                "{role:?} {field}"
+            );
+        }
+        let unknown = status(&maker, "t").await.expect_err("no trade");
+        assert_eq!(reason_of(&unknown), Reason::TradeNotFound);
+    }
+
+    #[test]
+    fn a_trade_without_fee_rate_negotiation_is_refused_on_mainnet_only() {
+        // INV-0003-02, -03: mainnet refuses trades today (`trades_allowed_on`); once it opens,
+        // the path without negotiation stays closed there.
+        let estimate = FeeRate::from_sat_per_kwu(1_000);
+        for network in [Network::Regtest, Network::Signet] {
+            assert!(
+                negotiate_fee_rates(Role::SellerAsMaker, None, estimate, network)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let err = negotiate_fee_rates(Role::SellerAsMaker, None, estimate, Network::Bitcoin)
+            .expect_err("refused");
+        assert_eq!(
+            refusal(&err),
+            (
+                Reason::InvalidRequest,
+                Outcome::NotAppliedPermanent,
+                Some("feeRateNegotiation".to_owned())
+            )
+        );
+        let negotiated = negotiate_fee_rates(
+            Role::BuyerAsTaker,
+            Some(&FeeRateNegotiation::default()),
+            estimate,
+            Network::Bitcoin,
+        );
+        assert!(negotiated.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_user_maximum_lowers_the_top_of_the_own_ranges() {
+        // ADR-0003 D1: a maximum below the estimate leaves a range of that one rate.
+        let taker = negotiating_daemon(0, 1_000).await;
+        let a = taker
+            .init_trade(negotiating_init(
+                crate::pb::musigrpc::Role::SellerAsTaker,
+                FeeRateNegotiation {
+                    max_fee_rate: Some(1_000),
+                    ..FeeRateNegotiation::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(a.deposit_tx_fee_rate_range, Some(bounds(960, 1_000)));
+        assert_eq!(a.prepared_tx_fee_rate_range, Some(bounds(800, 1_000)));
+        let taker = negotiating_daemon(0, 1_000).await;
+        let a = taker
+            .init_trade(negotiating_init(
+                crate::pb::musigrpc::Role::SellerAsTaker,
+                FeeRateNegotiation {
+                    max_fee_rate: Some(500),
+                    ..FeeRateNegotiation::default()
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(a.prepared_tx_fee_rate_range, Some(bounds(500, 500)));
+    }
+
+    #[tokio::test]
+    async fn a_trade_without_negotiation_takes_any_rate_within_the_bounds() {
+        // The path of clients that do not negotiate yet: nothing in the response, no check
+        // beyond the bounds, and the regtest estimate (the floor) plays no part.
+        let taker = negotiating_daemon(0, 1_000).await;
+        let maker = negotiating_daemon(1, 1_000).await;
+        let init = |role: crate::pb::musigrpc::Role| {
+            Request::new(PubKeySharesRequest {
+                trade_id: "t".to_owned(),
+                my_role: role.into(),
+                fee_rate_negotiation: None,
+            })
+        };
+        let a = taker
+            .init_trade(init(crate::pb::musigrpc::Role::BuyerAsTaker))
+            .await
+            .unwrap()
+            .into_inner();
+        let b = maker
+            .init_trade(init(crate::pb::musigrpc::Role::SellerAsMaker))
+            .await
+            .unwrap()
+            .into_inner();
+        for response in [&a, &b] {
+            assert_eq!(response.deposit_tx_fee_rate_range, None);
+            assert_eq!(response.prepared_tx_fee_rate_range, None);
+            assert_eq!(response.deposit_tx_fee_rate, None);
+            assert_eq!(response.prepared_tx_fee_rate, None);
+        }
+        maker
+            .get_nonce_shares(nonce_request(&a, 3_000, 2_500))
+            .await
+            .unwrap();
+        taker
+            .get_nonce_shares(nonce_request(&b, 3_000, 2_500))
+            .await
+            .unwrap();
+        let model = taker.trade_model("t").unwrap();
+        assert!(lock_trade_model(&model).unwrap().fee_agreement().is_none());
+    }
+
+    fn bump(tx_kind: TxKind, target_fee_rate: u64) -> Request<BumpFeeRequest> {
+        Request::new(BumpFeeRequest {
+            trade_id: "SellerAsTaker".to_owned(),
+            tx_kind: tx_kind.into(),
+            target_fee_rate,
+        })
+    }
+
+    fn queued(outbox: &MemoryOutbox) -> Vec<Submission> {
+        outbox.entries().into_iter().map(|e| e.submission).collect()
+    }
+
+    #[tokio::test]
+    async fn a_bump_replaces_the_queued_child_and_a_retry_or_a_lower_target_changes_nothing() {
+        // RW-25, RW-31: the package of a Warning Tx posted under a relay floor of 10,000 is
+        // dropped from the mempool, and rebuilt at 20,000 from the coin locked for its first
+        // child, which the new one replaces in the queue. The mock takes no replacement in its
+        // mempool; the fees that a node asks of one are the wallet's tests.
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        let first: Transaction =
+            consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(chain.evict(first.compute_txid()) && chain.evict(warning.compute_txid()));
+        let bumped = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(bumped.parent_tx, posted.warning_tx);
+        let child: Transaction =
+            consensus::deserialize(bumped.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert_ne!(child, first);
+        assert_eq!(
+            child.input[0].previous_output,
+            first.input[0].previous_output
+        );
+        assert_eq!(
+            child.input[1].previous_output,
+            first.input[1].previous_output
+        );
+        assert!(package_reaches(
+            &musig,
+            &warning,
+            &child,
+            SPARE,
+            kwu(20_000)
+        ));
+        let package = Submission::Package {
+            parent: warning,
+            child,
+        };
+        assert_eq!(queued(&outbox), vec![package.clone()]);
+        assert!(chain.submissions().contains(&package));
+        let wallet = Arc::clone(musig.trade_wallet().unwrap());
+        assert!(
+            wallet
+                .lock()
+                .await
+                .unwrap()
+                .is_utxo_locked(first.input[1].previous_output)
+        );
+
+        // The same request: its stored answer. A target the package pays: the package as queued.
+        for target in [20_000, 15_000, 10_000] {
+            let again = musig
+                .bump_fee(bump(TxKind::Warning, target))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(again, bumped, "{target}");
+            assert_eq!(queued(&outbox), vec![package.clone()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bump_whose_child_the_node_refuses_while_it_holds_the_parent_fails() {
+        // ADR-0005 D6: the Warning Tx pays the relay floor of 2,000, so the package the node
+        // refuses goes out as the parent alone, which the node holds already with the first
+        // child. The new child is not in: the bump is not taken, and stays queued.
+        let (mut musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(2_000)), SPARE).await;
+        musig.fee_estimator = estimator(Some(kwu(5_000)));
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let first: Transaction =
+            consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        // The mock keeps the first child and takes no replacement.
+        let err = musig
+            .bump_fee(bump(TxKind::Warning, 10_000))
+            .await
+            .expect_err("the child is not in");
+        let detail = error::detail(&err).expect("a detail");
+        assert_eq!(
+            (detail.reason(), detail.outcome()),
+            (Reason::BroadcastFailed, Outcome::MaybeApplied),
+            "{err}"
+        );
+        let queue = queued(&outbox);
+        let [Submission::Package { child, .. }] = &queue[..] else {
+            panic!("one package queued");
+        };
+        assert_ne!(child, &first);
+        assert_eq!(detail.txid, Some(child.compute_txid().to_string()));
+        // Once the node lets the first child go, a retry sends the queued one.
+        assert!(chain.evict(first.compute_txid()));
+        let again = musig
+            .bump_fee(bump(TxKind::Warning, 10_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again.cpfp_child_tx, Some(consensus::serialize(child)));
+        assert!(chain.in_mempool(child.compute_txid()));
+    }
+
+    #[tokio::test]
+    async fn a_bump_refused_by_a_node_without_package_relay_names_its_child() {
+        // ADR-0005 D6 without packages: the parent goes first and the node holds it with the
+        // first child, then refuses the new child as a conflict. The failure names that child,
+        // as on a node with package relay.
+        let (mut musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(2_000)), SPARE).await;
+        musig.fee_estimator = estimator(Some(kwu(5_000)));
+        chain.set_refuse_packages(true);
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let first: Transaction =
+            consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(chain.in_mempool(first.compute_txid()));
+        let err = musig
+            .bump_fee(bump(TxKind::Warning, 10_000))
+            .await
+            .expect_err("the child is not in");
+        let detail = error::detail(&err).expect("a detail");
+        assert_eq!(detail.reason(), Reason::BroadcastFailed, "{err}");
+        let queue = queued(&outbox);
+        let [Submission::Package { child, .. }] = &queue[..] else {
+            panic!("one package queued");
+        };
+        assert_ne!(child, &first);
+        assert_eq!(detail.txid, Some(child.compute_txid().to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_bump_whose_child_was_dropped_as_invalid_never_answers_success() {
+        // The node calls the package and then the parent alone invalid, so the engine keeps the
+        // parent queued alone. A retry finds the parent in the mempool; it must not answer the
+        // bump as done, with no child going out.
+        let (mut musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(2_000)), SPARE).await;
+        musig.fee_estimator = estimator(Some(kwu(5_000)));
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        chain.script_outcome(Some(chain::observe::BroadcastOutcome::Invalid(
+            "bad child".to_owned(),
+        )));
+        let dropped = |err: &Status| {
+            let detail = error::detail(err).expect("a detail");
+            assert_eq!(detail.reason(), Reason::IllegalState, "{err}");
+            detail.txid.clone().expect("the child's txid")
+        };
+        let first = musig
+            .bump_fee(bump(TxKind::Warning, 10_000))
+            .await
+            .expect_err("dropped");
+        let child_txid = dropped(&first);
+        assert_eq!(queued(&outbox), vec![Submission::Single(warning.clone())]);
+        assert_ne!(child_txid, warning.compute_txid().to_string());
+        chain.script_outcome(None);
+        assert!(chain.in_mempool(warning.compute_txid()));
+        let retry = musig
+            .bump_fee(bump(TxKind::Warning, 10_000))
+            .await
+            .expect_err("still dropped");
+        assert_eq!(dropped(&retry), child_txid);
+    }
+
+    #[tokio::test]
+    async fn a_bump_replayed_after_its_tx_left_the_queue_answers_only_for_a_block() {
+        // The engine lets a tx go once it is final in a block, and drops it once a competing
+        // spend is: only the first leaves the stored answer true.
+        for competing in [false, true] {
+            let outbox = Arc::new(MemoryOutbox::default());
+            let mut posting = Posting::new(
+                Some(kwu(10_000)),
+                SPARE,
+                WARNING_VALID,
+                Arc::clone(&outbox) as _,
+            )
+            .await;
+            let musig = posting.daemon();
+            let posted = musig
+                .publish_warning_tx(publish_warning())
+                .await
+                .unwrap()
+                .into_inner();
+            let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+            let first: Transaction =
+                consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+            assert!(
+                posting.chain.evict(first.compute_txid())
+                    && posting.chain.evict(warning.compute_txid())
+            );
+            let bumped = musig
+                .bump_fee(bump(TxKind::Warning, 20_000))
+                .await
+                .unwrap()
+                .into_inner();
+            let child: Transaction =
+                consensus::deserialize(bumped.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+            for tx in [&warning, &child] {
+                assert!(posting.chain.evict(tx.compute_txid()));
+            }
+            if competing {
+                posting.chain.mine_with(vec![posting.peer_warning.clone()]);
+            } else {
+                posting.chain.mine_with(vec![warning.clone(), child]);
+            }
+            posting
+                .chain
+                .mine_blocks(protocol::chain_watch::FINAL_DEPTH);
+            posting.driver.sync_once().await.unwrap();
+            assert_eq!(outbox.entries(), vec![], "competing: {competing}");
+            let replayed = musig.bump_fee(bump(TxKind::Warning, 20_000)).await;
+            if competing {
+                let err = replayed.expect_err("not in a block");
+                assert_eq!(reason_of(&err), Reason::IllegalState, "{err}");
+            } else {
+                assert_eq!(replayed.unwrap().into_inner(), bumped);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bump_the_backend_does_not_take_stays_queued_and_a_retry_sends_it() {
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        let first: Transaction =
+            consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(chain.evict(first.compute_txid()) && chain.evict(warning.compute_txid()));
+        chain.script_outcome(Some(chain::observe::BroadcastOutcome::Unknown(
+            "timeout".to_owned(),
+        )));
+        let err = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .expect_err("not taken");
+        let (reason, outcome, _) = refusal(&err);
+        assert_eq!(
+            (reason, outcome),
+            (Reason::BroadcastFailed, Outcome::MaybeApplied)
+        );
+        let queue = queued(&outbox);
+        let [Submission::Package { child, .. }] = &queue[..] else {
+            panic!("one package queued");
+        };
+        assert_ne!(child, &first);
+        chain.script_outcome(None);
+        let again = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again.cpfp_child_tx, Some(consensus::serialize(child)));
+        assert!(chain.in_mempool(warning.compute_txid()));
+        assert!(chain.in_mempool(child.compute_txid()));
+    }
+
+    #[tokio::test]
+    async fn two_bumps_in_a_row_each_replace_the_queue_and_an_earlier_retry_agrees_with_it() {
+        // RW-25: the second replacement pays what a replacement of the first one must, from the
+        // same coin, and a replay of the first target is answered with what is queued and sent.
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        let first: Transaction =
+            consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        // The mock takes no replacement, so each child leaves its mempool before the next.
+        assert!(chain.evict(first.compute_txid()) && chain.evict(warning.compute_txid()));
+        let second = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .unwrap()
+            .into_inner();
+        let second: Transaction =
+            consensus::deserialize(second.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(chain.evict(second.compute_txid()) && chain.evict(warning.compute_txid()));
+        let third_response = musig
+            .bump_fee(bump(TxKind::Warning, 30_000))
+            .await
+            .unwrap()
+            .into_inner();
+        let third: Transaction =
+            consensus::deserialize(third_response.cpfp_child_tx.as_deref().expect("a child"))
+                .unwrap();
+        assert_eq!(
+            third.input[1].previous_output,
+            first.input[1].previous_output
+        );
+        assert!(
+            third.output[0].value < second.output[0].value,
+            "a higher fee"
+        );
+        assert!(package_reaches(
+            &musig,
+            &warning,
+            &third,
+            SPARE,
+            kwu(30_000)
+        ));
+        let package = Submission::Package {
+            parent: warning,
+            child: third,
+        };
+        assert_eq!(queued(&outbox), vec![package.clone()]);
+
+        let replayed = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(replayed, third_response);
+        assert_eq!(queued(&outbox), vec![package.clone()]);
+        assert_eq!(chain.submissions().last(), Some(&package));
+    }
+
+    #[tokio::test]
+    async fn a_bump_rerun_without_its_step_answers_and_locks_from_the_queue() {
+        // A restart loses the steps, and a coin lock that failed after the queue stores none:
+        // the same request then runs again, finds its child queued, and locks that child's coin.
+        let (mut musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        let first: Transaction =
+            consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(chain.evict(first.compute_txid()) && chain.evict(warning.compute_txid()));
+        let bumped = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .unwrap()
+            .into_inner();
+        let child: Transaction =
+            consensus::deserialize(bumped.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        let coin = child.input[1].previous_output;
+        let queue = queued(&outbox);
+        let wallet = Arc::clone(musig.trade_wallet().unwrap());
+        wallet.lock().await.unwrap().unlock_utxo(coin).unwrap();
+        musig.steps = Arc::default();
+        let again = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again, bumped);
+        assert_eq!(queued(&outbox), queue);
+        assert!(wallet.lock().await.unwrap().is_utxo_locked(coin));
+    }
+
+    #[tokio::test]
+    async fn a_bump_the_wallet_cannot_fund_changes_nothing() {
+        // No spare coin: the Warning Tx, which pays the relay floor of 2,000, went out alone, and
+        // a child has nothing to spend besides the anchor.
+        let (musig, _chain, outbox) =
+            seller_to_post_a_warning(Some(kwu(2_000)), Amount::ZERO).await;
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(posted.cpfp_child_tx, None);
+        let wallet = Arc::clone(musig.trade_wallet().unwrap());
+        let locked = || async {
+            let mut locked = wallet.lock().await.unwrap().list_locked_utxos();
+            locked.sort();
+            locked
+        };
+        let (queued_before, locked_before) = (queued(&outbox), locked().await);
+        let err = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .expect_err("unfunded");
+        let (reason, outcome, _) = refusal(&err);
+        assert_eq!(
+            (reason, outcome),
+            (Reason::InsufficientFunds, Outcome::NotAppliedRetryable)
+        );
+        assert_eq!(queued(&outbox), queued_before);
+        assert_eq!(locked().await, locked_before);
+    }
+
+    #[tokio::test]
+    async fn a_warning_queued_alone_gets_its_first_child_from_a_bump() {
+        // At an estimate of the cap rate the child would pass the spend cap, so the Warning Tx,
+        // which pays the relay floor of 2,000, went out alone.
+        let (mut musig, _chain, outbox) =
+            seller_to_post_a_warning(Some(kwu(2_000)), Amount::ONE_BTC).await;
+        musig.fee_estimator = estimator(Some(fees::FEE_RATE_CAP));
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(posted.cpfp_child_tx, None);
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        // A target it pays alone: no child.
+        let alone = musig
+            .bump_fee(bump(TxKind::Warning, 2_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(alone.cpfp_child_tx, None);
+        assert_eq!(queued(&outbox), vec![Submission::Single(warning.clone())]);
+
+        let bumped = musig
+            .bump_fee(bump(TxKind::Warning, 10_000))
+            .await
+            .unwrap()
+            .into_inner();
+        let child: Transaction =
+            consensus::deserialize(bumped.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(package_reaches(
+            &musig,
+            &warning,
+            &child,
+            Amount::ONE_BTC,
+            kwu(10_000)
+        ));
+        assert_eq!(
+            queued(&outbox),
+            vec![Submission::Package {
+                parent: warning,
+                child
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bump_is_refused_before_any_change_for_a_bad_request_a_tx_not_posted_or_the_cap() {
+        let (musig, _chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        let refused = |kind, target| {
+            let musig = &musig;
+            async move {
+                refusal(
+                    &musig
+                        .bump_fee(bump(kind, target))
+                        .await
+                        .expect_err("refused"),
+                )
+            }
+        };
+        let invalid = |field: &str| {
+            (
+                Reason::InvalidRequest,
+                Outcome::NotAppliedPermanent,
+                Some(field.to_owned()),
+            )
+        };
+        assert_eq!(
+            refused(TxKind::Warning, 20_000).await.0,
+            Reason::IllegalState,
+            "not posted"
+        );
+        musig.publish_warning_tx(publish_warning()).await.unwrap();
+        let before = queued(&outbox);
+        assert_eq!(
+            refused(TxKind::Unspecified, 20_000).await,
+            invalid("txKind")
+        );
+        assert_eq!(
+            refused(TxKind::Warning, 249).await,
+            invalid("targetFeeRate")
+        );
+        assert_eq!(
+            refused(TxKind::Warning, 250_001).await,
+            invalid("targetFeeRate")
+        );
+        assert_eq!(
+            refused(TxKind::Redirect, 20_000).await.0,
+            Reason::IllegalState
+        );
+        // Below the relay floor of 10,000 no node takes the package: a new request is needed.
+        assert_eq!(
+            refused(TxKind::Warning, 9_999).await,
+            (
+                Reason::FeeTooLow,
+                Outcome::NotAppliedPermanent,
+                Some("targetFeeRate".to_owned())
+            )
+        );
+        // RW-31 and ADR-0009 D3: at the cap rate the package passes the spend cap. The cap and the
+        // target are fixed by the trade and the request, so the same request fails again. The cap
+        // is a quarter of what the Warning Tx spends; the wallet's tests pin the comparison.
+        let err = musig
+            .bump_fee(bump(TxKind::Warning, 250_000))
+            .await
+            .expect_err("past the cap");
+        assert_eq!(refusal(&err), invalid("targetFeeRate"));
+        let spent = lock_trade_model(&musig.trade_model("SellerAsTaker").unwrap())
+            .unwrap()
+            .my_warning_tx()
+            .unwrap()
+            .spent;
+        let cap = fees::bump_spend_cap(spent).to_sat();
+        assert!(
+            err.message().contains(&format!("spend cap of {cap} sat")),
+            "{err}"
+        );
+        assert_eq!(queued(&outbox), before);
+    }
+
+    #[tokio::test]
+    async fn a_bump_without_a_relay_floor_is_decided_by_the_broadcast() {
+        // Unlike PublishWarningTx, which needs a floor to decide whether the Warning Tx may go
+        // alone, BumpFee always sends a child: a backend without a floor tells by its answer.
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        let first: Transaction =
+            consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(chain.evict(first.compute_txid()) && chain.evict(warning.compute_txid()));
+        chain.set_relay_floor(None);
+        let bumped = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .unwrap()
+            .into_inner();
+        let child: Transaction =
+            consensus::deserialize(bumped.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert_eq!(
+            queued(&outbox),
+            vec![Submission::Package {
+                parent: warning,
+                child: child.clone()
+            }]
+        );
+        assert!(chain.in_mempool(child.compute_txid()));
+    }
+
+    #[tokio::test]
+    async fn equal_bumps_in_flight_make_one_child() {
+        // ADR-0009 D4: the second of two equal requests waits for the trade and replays the
+        // first one's step, so one child is built, queued and locked.
+        let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        let first: Transaction =
+            consensus::deserialize(posted.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert!(chain.evict(first.compute_txid()) && chain.evict(warning.compute_txid()));
+        let (one, other) = tokio::join!(
+            musig.bump_fee(bump(TxKind::Warning, 20_000)),
+            musig.bump_fee(bump(TxKind::Warning, 20_000))
+        );
+        let (one, other) = (one.unwrap().into_inner(), other.unwrap().into_inner());
+        assert_eq!(one, other);
+        let child: Transaction =
+            consensus::deserialize(one.cpfp_child_tx.as_deref().expect("a child")).unwrap();
+        assert_eq!(
+            queued(&outbox),
+            vec![Submission::Package {
+                parent: warning,
+                child: child.clone()
+            }]
+        );
+        let built: Vec<_> = chain
+            .submissions()
+            .into_iter()
+            .filter_map(|submission| match submission {
+                Submission::Package { child, .. } if child != first => Some(child),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !built.is_empty() && built.iter().all(|c| *c == child),
+            "{built:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bump_is_refused_before_any_change_once_the_peers_warning_spent_its_inputs() {
+        // Our package stays queued until the competing spend is final, and a child built for it
+        // now could never confirm: it would only lock wallet coins.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting = Posting::new(
+            Some(kwu(10_000)),
+            SPARE,
+            WARNING_VALID,
+            Arc::clone(&outbox) as _,
+        )
+        .await;
+        let musig = posting.daemon();
+        musig.publish_warning_tx(publish_warning()).await.unwrap();
+        posting.chain.mine_with(vec![posting.peer_warning.clone()]);
+        posting.driver.sync_once().await.unwrap();
+        let wallet = Arc::clone(musig.trade_wallet().unwrap());
+        let locked = || async {
+            let mut locked = wallet.lock().await.unwrap().list_locked_utxos();
+            locked.sort();
+            locked
+        };
+        let (queued_before, locked_before) = (queued(&outbox), locked().await);
+        let err = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .expect_err("refused");
+        assert_eq!(reason_of(&err), Reason::InputsSpent, "{err}");
+        assert_eq!(queued(&outbox), queued_before);
+        assert_eq!(locked().await, locked_before);
+    }
+
+    #[tokio::test]
+    async fn a_bump_of_a_warning_in_a_block_is_refused() {
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting = Posting::new(
+            Some(kwu(10_000)),
+            SPARE,
+            WARNING_VALID,
+            Arc::clone(&outbox) as _,
+        )
+        .await;
+        let musig = posting.daemon();
+        let posted = musig
+            .publish_warning_tx(publish_warning())
+            .await
+            .unwrap()
+            .into_inner();
+        let warning: Transaction = consensus::deserialize(&posted.warning_tx).unwrap();
+        posting.chain.mine_with(vec![warning]);
+        posting.driver.sync_once().await.unwrap();
+        let err = musig
+            .bump_fee(bump(TxKind::Warning, 20_000))
+            .await
+            .expect_err("in a block");
+        assert_eq!(reason_of(&err), Reason::TxAlreadyConfirmed, "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_pushed_fee_estimate_ages_from_when_it_was_observed() {
+        let musig = MusigImpl::default();
+        let rate = FeeRate::from_sat_per_kwu(2_000);
+        let max_age = fees::FEE_ESTIMATE_MAX_AGE.as_secs();
+        let now = unix_secs_now();
+        musig
+            .set_fee_rate_estimate(push_estimate(2_000, now - max_age - 60))
+            .await
+            .unwrap();
+        assert_eq!(estimate_of(&musig).await, FeeEstimate::Stale(rate));
+        musig
+            .set_fee_rate_estimate(push_estimate(2_000, 0))
+            .await
+            .unwrap();
+        assert_eq!(estimate_of(&musig).await, FeeEstimate::Stale(rate));
+        // A clock ahead of the daemon's: fresh, for no longer than from now.
+        musig
+            .set_fee_rate_estimate(push_estimate(2_000, u64::MAX))
+            .await
+            .unwrap();
+        assert_eq!(estimate_of(&musig).await, FeeEstimate::Fresh(rate));
+        let later = Instant::now() + fees::FEE_ESTIMATE_MAX_AGE + Duration::from_secs(1);
+        assert_eq!(
+            musig.fee_estimator.estimate(later).await,
+            FeeEstimate::Stale(rate)
+        );
+        musig
+            .set_fee_rate_estimate(push_estimate(2_000, now - 60))
+            .await
+            .unwrap();
+        assert_eq!(estimate_of(&musig).await, FeeEstimate::Fresh(rate));
     }
 
     /// The reason of `status`, which must carry the error model's detail.
@@ -3669,6 +5564,7 @@ mod tests {
             Request::new(PubKeySharesRequest {
                 trade_id: trade_id.to_owned(),
                 my_role: crate::pb::musigrpc::Role::SellerAsMaker.into(),
+                fee_rate_negotiation: None,
             })
         };
         let wallet = Arc::new(StoreWallet::new(TestWallet::funded(9)));
@@ -3693,6 +5589,7 @@ mod tests {
             .init_trade(Request::new(PubKeySharesRequest {
                 trade_id: "setup".to_owned(),
                 my_role: crate::pb::musigrpc::Role::BuyerAsTaker.into(),
+                fee_rate_negotiation: None,
             }))
             .await
             .expect_err("another role");

@@ -17,6 +17,7 @@ use musig2::adaptor::AdaptorSignature;
 use musig2::secp::{MaybePoint, MaybeScalar, Point, Scalar};
 use musig2::{AggNonce, BinaryEncoding as _, KeyAggContext, PubNonce};
 use prost::Message as _;
+use protocol::fees::FeeRateRange;
 use protocol::multisig::{
     KeyCtx, KeyCtxParts, KeyPairParts, SigCtx, SigCtxParts, TweakedKeyCtxParts,
 };
@@ -32,8 +33,8 @@ use thiserror::Error;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{
-    ArbitrationTxs, ClaimTx, CustomPayoutTx, DepositTx, Keys, PenaltyTx, RedirectTx, Role, SwapTx,
-    TradeModel, WarningTx,
+    AgreedFeeRates, ArbitrationTxs, ClaimTx, CustomPayoutTx, DepositTx, FeeAgreement, Keys,
+    PenaltyTx, RedirectTx, Role, SwapTx, TradeModel, WarningTx,
 };
 use crate::pb::trade_store as pb;
 
@@ -83,6 +84,7 @@ impl TradeModel {
             error_state: self.error_state.as_ref().map(error_state_record),
             start_height: self.start_height,
             timing_policy: Some(timing_record(self.timing)),
+            fee_agreement: self.fee_agreement.as_ref().map(fee_agreement_record),
             keys: Some(pb::Keys {
                 buyer_payout_ctx: Some(key_ctx_record(&self.keys.buyer_payout_ctx)),
                 seller_payout_ctx: Some(key_ctx_record(&self.keys.seller_payout_ctx)),
@@ -187,8 +189,63 @@ impl TradeModel {
             },
             buyer_txs,
             seller_txs,
+            fee_agreement: record
+                .fee_agreement
+                .as_ref()
+                .map(fee_agreement_of)
+                .transpose()?,
         })
     }
+}
+
+fn fee_agreement_record(agreement: &FeeAgreement) -> pb::FeeAgreement {
+    let range = |range: FeeRateRange| pb::FeeRateRange {
+        min: range.min().to_sat_per_kwu(),
+        max: range.max().to_sat_per_kwu(),
+    };
+    pb::FeeAgreement {
+        deposit_range: Some(range(agreement.deposit_range)),
+        prepared_range: Some(range(agreement.prepared_range)),
+        deposit_rate: agreement.rates.map(|r| r.deposit.to_sat_per_kwu()),
+        prepared_rate: agreement.rates.map(|r| r.prepared.to_sat_per_kwu()),
+    }
+}
+
+/// A stored agreement, refused unless its ranges are well formed and its rates, if any, lie in
+/// them, as the steps that wrote it checked. The floor and the cap of this release are not
+/// applied: they may move before mainnet, and a trade agreed under others must still load, or it
+/// would not be watched. `GetNonceShares` checks each rate it takes against them.
+fn fee_agreement_of(record: &pb::FeeAgreement) -> Result<FeeAgreement> {
+    let field = RecordError::Field("fee agreement");
+    let range = |range: Option<&pb::FeeRateRange>| {
+        let range = range.ok_or(RecordError::Field("fee agreement"))?;
+        FeeRateRange::stored(
+            FeeRate::from_sat_per_kwu(range.min),
+            FeeRate::from_sat_per_kwu(range.max),
+        )
+        .map_err(|_| RecordError::Field("fee agreement"))
+    };
+    let deposit_range = range(record.deposit_range.as_ref())?;
+    let prepared_range = range(record.prepared_range.as_ref())?;
+    let rates = match (record.deposit_rate, record.prepared_rate) {
+        (None, None) => None,
+        (Some(deposit), Some(prepared)) => Some(AgreedFeeRates {
+            deposit: FeeRate::from_sat_per_kwu(deposit),
+            prepared: FeeRate::from_sat_per_kwu(prepared),
+        }),
+        _ => return Err(field),
+    };
+    let outside = rates.is_some_and(|rates| {
+        !deposit_range.contains(rates.deposit) || !prepared_range.contains(rates.prepared)
+    });
+    if outside {
+        return Err(RecordError::Inconsistent("fee agreement"));
+    }
+    Ok(FeeAgreement {
+        deposit_range,
+        prepared_range,
+        rates,
+    })
 }
 
 /// The lock values of a stored trade, read from its own builders, which hold the same three for
@@ -1191,6 +1248,117 @@ mod tests {
             );
             assert_eq!(copy.timelocks, model.timelocks, "{network}");
         }
+        Ok(())
+    }
+
+    fn agreement(rates: Option<(u64, u64)>) -> FeeAgreement {
+        let range = |min, max| {
+            FeeRateRange::new(
+                FeeRate::from_sat_per_kwu(min),
+                FeeRate::from_sat_per_kwu(max),
+            )
+            .unwrap()
+        };
+        FeeAgreement {
+            deposit_range: range(960, 1_800),
+            prepared_range: range(800, 1_500),
+            rates: rates.map(|(deposit, prepared)| AgreedFeeRates {
+                deposit: FeeRate::from_sat_per_kwu(deposit),
+                prepared: FeeRate::from_sat_per_kwu(prepared),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_fee_agreement_survives_a_record_round_trip() -> Result<()> {
+        // ADR-0003 Consequences for ADR-0004: the agreed rates persist with the trade, before
+        // and after they are agreed.
+        for rates in [None, Some((1_200, 1_000)), Some((960, 1_500))] {
+            let mut model = TradeModel::new("agreed".into(), Role::BuyerAsTaker, Network::Regtest);
+            model.set_fee_agreement(agreement(rates));
+            let copy = restored(&model)?;
+            assert_eq!(copy.fee_agreement(), Some(&agreement(rates)));
+            assert_eq!(*copy.encode_record(), *model.encode_record());
+        }
+        // A set-up trade with one keeps it beside everything else.
+        let mut trade = Trade::set_up(true)?;
+        trade
+            .seller
+            .model
+            .set_fee_agreement(agreement(Some((1_200, 1_000))));
+        restart(&mut trade)?;
+        assert_eq!(
+            trade.seller.model.fee_agreement(),
+            Some(&agreement(Some((1_200, 1_000))))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_without_a_fee_agreement_is_a_trade_without_negotiation() -> Result<()> {
+        // Records written before the field, and trades set up without negotiation.
+        let trade = Trade::set_up(true)?;
+        let mut record = trade.buyer.model.to_record();
+        assert!(record.fee_agreement.is_none());
+        record.fee_agreement = None;
+        let bytes = record.encode_to_vec();
+        let copy = TradeModel::decode_record(&bytes)?;
+        assert_eq!(copy.fee_agreement(), None);
+        assert_eq!(behaviour(&copy), behaviour(&trade.buyer.model));
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_with_a_damaged_fee_agreement_is_refused() {
+        let mut model = TradeModel::new("agreed".into(), Role::SellerAsMaker, Network::Regtest);
+        model.set_fee_agreement(agreement(Some((1_200, 1_000))));
+        let damaged = |damage: fn(&mut pb::FeeAgreement)| {
+            let mut record = model.to_record();
+            damage(record.fee_agreement.as_mut().expect("an agreement"));
+            TradeModel::from_record(&record)
+        };
+        let field = |result: Result<TradeModel, RecordError>| {
+            matches!(result, Err(RecordError::Field("fee agreement")))
+        };
+        assert!(field(damaged(|a| a.prepared_rate = None)), "one rate only");
+        assert!(field(damaged(|a| a.deposit_range = None)), "no range");
+        assert!(
+            field(damaged(|a| {
+                if let Some(range) = a.prepared_range.as_mut() {
+                    range.min = 2_000;
+                }
+            })),
+            "min above max"
+        );
+        assert!(matches!(
+            damaged(|a| a.deposit_rate = Some(1_801)),
+            Err(RecordError::Inconsistent("fee agreement"))
+        ));
+    }
+
+    #[test]
+    fn a_fee_agreement_made_under_other_bounds_still_loads() -> Result<()> {
+        // A release that moves the floor or the cap must not make a stored trade unloadable,
+        // and so unwatched: the agreement only has to be consistent in itself.
+        let mut model = TradeModel::new("agreed".into(), Role::SellerAsMaker, Network::Regtest);
+        model.set_fee_agreement(agreement(Some((1_200, 1_000))));
+        let mut record = model.to_record();
+        let stored = record.fee_agreement.as_mut().expect("an agreement");
+        stored.deposit_range = Some(pb::FeeRateRange {
+            min: 100,
+            max: 300_000,
+        });
+        stored.deposit_rate = Some(260_000);
+        let copy = TradeModel::from_record(&record)?;
+        let agreement = copy.fee_agreement().expect("an agreement");
+        assert_eq!(
+            agreement.deposit_range.max(),
+            FeeRate::from_sat_per_kwu(300_000)
+        );
+        assert_eq!(
+            agreement.rates.map(|rates| rates.deposit),
+            Some(FeeRate::from_sat_per_kwu(260_000))
+        );
         Ok(())
     }
 

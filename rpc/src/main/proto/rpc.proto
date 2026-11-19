@@ -29,18 +29,41 @@ service Musig {
   // the node's relay floor goes out alone when the wallet cannot fund a child or the child would
   // pass the spend cap. Retried with the same request, the step is answered from its stored
   // response, or from the queued entry, and submitted again; the child is not rebuilt at a new
-  // target (no BumpFee yet). Refused before any change to the trade: TX_NOT_YET_VALID until the
+  // target (BumpFee does that). Refused before any change to the trade: TX_NOT_YET_VALID until the
   // chain engine has seen the Deposit Tx confirmed and the Warning Tx's lock ended, INPUTS_SPENT
   // once it has seen another tx spend a deposit payout (the peer's Warning Tx, the Swap Tx, a
   // Custom Payout Tx), CHAIN_BACKEND_UNAVAILABLE while the node gives no relay floor,
-  // INSUFFICIENT_FUNDS when the wallet cannot fund a child that is needed, ILLEGAL_STATE when the
-  // child would pass the spend cap and the Warning Tx alone pays less than the relay floor (the
-  // fee market may allow it later), and FAILED_PRECONDITION without a chain engine
-  // (--chain-watch). After the change, a backend that does not take the tx gives
+  // INSUFFICIENT_FUNDS when the wallet cannot fund a child that is needed, FEES_TOO_HIGH
+  // (retryable) when the child would pass the spend cap and the Warning Tx alone pays less than
+  // the relay floor (the fee market may allow it later), and FAILED_PRECONDITION without a chain
+  // engine (--chain-watch). After the change, a backend that does not take the tx gives
   // BROADCAST_FAILED (maybe applied) with its txid: the trade is in its own Warning state and the
   // tx stays queued. A retry whose queued entry is gone because the Warning Tx is in a block
   // answers with it alone.
   rpc PublishWarningTx (PublishWarningTxRequest) returns (PublishWarningTxResponse);
+
+  // Rebuilds the CPFP child of our posted Warning Tx at a higher package rate, for a package
+  // stuck below the market or dropped from mempools (RW-25, RW-31, ADR-0003 D4 (b)). The new
+  // child spends the same anchor, takes the coins of the child it replaces first, and pays what a
+  // node asks of a BIP 125 replacement: that child's fee plus 1 sat/vB on its own size, at a
+  // higher rate. A Warning Tx queued alone gets its first child. A target the queued package pays
+  // already is answered with it, unchanged. The new package replaces the queued one and goes out
+  // at once; a retry is answered from its stored step and submits the queued entry again, and
+  // every answer carries the queued package, so a replay of an earlier, lower target gets the
+  // child of a later one. Refused before any change: INVALID_REQUEST for no txKind, for a target
+  // outside [250, 250000] sat/kwu, and for one whose package would pass the spend cap, a quarter
+  // of what the tx spends (ADR-0003 D4 (d); field targetFeeRate: the same request fails again, a
+  // lower target is needed), FEE_TOO_LOW for a target below the node's relay floor,
+  // ILLEGAL_STATE for a tx not posted (this daemon posts no Redirect Tx yet) or not queued,
+  // TX_ALREADY_CONFIRMED for one in a block, INPUTS_SPENT once another tx spent its inputs,
+  // INSUFFICIENT_FUNDS when the wallet cannot fund the child, FAILED_PRECONDITION without a chain
+  // engine (--chain-watch). After the change, BROADCAST_FAILED (maybe applied) when the backend
+  // does not take the new package, which stays queued: with the child's txid when the node took
+  // the parent alone, as it does when it refuses the replacement. ILLEGAL_STATE with the child's
+  // txid when the node called the child invalid and the daemon dropped it, the tx staying queued
+  // alone; a replay is ILLEGAL_STATE too then, and once the tx left the queue other than by
+  // confirming.
+  rpc BumpFee (BumpFeeRequest) returns (BumpFeeResponse);
 
   // The chain status of a trade as the daemon's chain engine sees it (ADR-0005 D5): a snapshot,
   // re-derived from the blocks at every sync, so a reorg shows as fewer confirmations or a spend
@@ -50,6 +73,18 @@ service Musig {
   // The trade as the daemon holds it (ADR-0004 D7), with no secret, for a client to compare with
   // its own view after either side restarted. NOT_FOUND for a trade the daemon never stored.
   rpc GetTradeStatus (GetTradeStatusRequest) returns (TradeStatus);
+
+  // The client's fee estimate (ADR-0003 D1), the source of the daemon's fee rate ranges and a
+  // lower bound of the PublishWarningTx target (a BumpFee target is the client's own). Not a
+  // trade step: the latest observation wins (while the held value is fresh, a push observed
+  // before it or one already stale is ignored, the later arrival wins a tie), and a retry is a
+  // new push. The estimate is fresh for 30 minutes from
+  // observedAtUnixSecs (a time ahead of the daemon's clock counts as now); a new trade
+  // (InitTrade) needs a fresh one, else FEE_ESTIMATE_STALE. A daemon with --chain-watch also asks
+  // its Bitcoin Core node when no fresh estimate is held, and a regtest daemon has a fixed one at
+  // the floor. INVALID_REQUEST for a rate outside [250, 250000] sat/kwu (1 sat/vB = 250 sat/kwu):
+  // the client clamps its source's value into it first, a source below 1 sat/vB included.
+  rpc SetFeeRateEstimate (SetFeeRateEstimateRequest) returns (SetFeeRateEstimateResponse);
 }
 
 // TODO: Same as 'trade.TradeRole' from Bisq2 protos (minus 'UNSPECIFIED' variant, which should probably be added):
@@ -76,6 +111,40 @@ message ContractualTxIds {
 message PubKeySharesRequest {
   string tradeId = 1;
   Role myRole = 2;
+  // 3 is kept for tradeProtocolVersion (ADR-0009 D5).
+  // Set to negotiate the trade's fee rates (ADR-0003 D2); absent, the trade takes the rates of
+  // GetNonceShares checked against the floor and the cap only, which mainnet refuses
+  // (INVALID_REQUEST).
+  FeeRateNegotiation feeRateNegotiation = 4;
+}
+
+// An inclusive range of fee rates in sat/kwu: bisq2's FeeRateRange of SetupTradeMessage_A,
+// field for field. Every value is in [250, 250000] and min <= max. bisq2 keeps sint64 in its peer
+// messages and checks a value is in that range before it maps it to uint64 here.
+message FeeRateBounds {
+  uint64 minSatPerKwu = 1;
+  uint64 maxSatPerKwu = 2;
+}
+
+// The fee rate negotiation of a new trade (ADR-0003 D2), from the daemon's fresh fee estimate
+// e (see SetFeeRateEstimate). The taker sends it without the peer's ranges and gets its own
+// ranges back, around the deposit estimate min(cap, ceil(1.2 e)) and around e, each
+// [floor(0.8 x), ceil(1.5 x)] within [250, min(250000, maxFeeRate)]; it sends them in
+// SetupTradeMessage_A. The maker passes the two ranges of A and gets back, for each, its own
+// estimate clamped into the range, accepted only if that rate also lies in its own range; it
+// sends them in SetupTradeMessage_B. Both then pass exactly these rates to GetNonceShares, whose
+// step refuses others with FEE_RATE_MISMATCH before any change: the taker's daemon any rate
+// outside the ranges it gave, the maker's any other than it accepted. InitTrade refuses, before
+// any key: a malformed peer range with INVALID_PEER_DATA, no common rate with
+// FEE_RATE_MISMATCH (the field names the range), and a request that does not fit its role with
+// INVALID_REQUEST.
+message FeeRateNegotiation {
+  // The taker's ranges from SetupTradeMessage_A: the maker sets both, the taker neither.
+  FeeRateBounds peersDepositTxFeeRateRange = 1;
+  FeeRateBounds peersPreparedTxFeeRateRange = 2;
+  // The user's maximum in sat/kwu (1 sat/vB = 250 sat/kwu, ADR-0003 D1), which lowers the top of
+  // the own ranges.
+  optional uint64 maxFeeRate = 3;
 }
 
 message PubKeySharesResponse {
@@ -83,6 +152,14 @@ message PubKeySharesResponse {
   bytes sellerOutputPubKeyShare = 2;
   bytes multisigScriptKey = 3;
   uint32 currentBlockHeight = 4;
+  // With feeRateNegotiation exactly one group is set: the ranges for a taker, the rates for a
+  // maker. Without it neither is.
+  // A taker's own ranges, with feeRateNegotiation: for SetupTradeMessage_A.
+  FeeRateBounds depositTxFeeRateRange = 5;
+  FeeRateBounds preparedTxFeeRateRange = 6;
+  // A maker's accepted rates in sat/kwu, with feeRateNegotiation: for SetupTradeMessage_B.
+  optional uint64 depositTxFeeRate = 7;
+  optional uint64 preparedTxFeeRate = 8;
 }
 
 message NonceSharesRequest {
@@ -277,4 +354,33 @@ message PublishWarningTxResponse {
   bytes warningTx = 1;
   // The child that lifts the Warning Tx to the bump target, if it needs one.
   optional bytes cpfpChildTx = 2;
+}
+
+// A tx of ours with an anchor for a CPFP child.
+enum TxKind {
+  TX_KIND_UNSPECIFIED = 0;
+  TX_KIND_WARNING = 1;
+  TX_KIND_REDIRECT = 2;
+}
+
+message BumpFeeRequest {
+  string tradeId = 1;
+  TxKind txKind = 2;
+  // The package rate to reach, in sat/kwu.
+  uint64 targetFeeRate = 3;
+}
+
+message BumpFeeResponse {
+  bytes parentTx = 1;
+  // The child the package goes out with; none for a tx that pays the target alone.
+  optional bytes cpfpChildTx = 2;
+}
+
+message SetFeeRateEstimateRequest {
+  uint64 satPerKwu = 1;
+  // When the client's source observed the estimate, in seconds since the Unix epoch.
+  uint64 observedAtUnixSecs = 2;
+}
+
+message SetFeeRateEstimateResponse {
 }

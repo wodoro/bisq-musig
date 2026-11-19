@@ -313,8 +313,12 @@ async fn a_package_whose_child_lost_its_coin_sends_its_parent_alone() {
         "below the floor only a rebuilt child helps"
     );
     let at_floor = Some(FeeRate::from_sat_per_vb_u32(2));
-    let outcome = submit_with_fallback(&*f.chain, &package, at_floor).await;
+    let Submitted {
+        outcome,
+        child_refused,
+    } = submit_detailed(&*f.chain, &package, at_floor).await;
     assert!(outcome.reached_network(), "{outcome:?}");
+    assert_eq!(child_refused, Some(BroadcastOutcome::MissingInputs));
     assert!(f.chain.in_mempool(parent.compute_txid()));
     assert!(!f.chain.in_mempool(child.compute_txid()));
     assert_eq!(
@@ -398,8 +402,33 @@ async fn without_package_relay_a_parent_below_the_floor_is_not_sent_alone() {
     );
     assert_eq!(
         f.chain.submissions(),
-        vec![Submission::Single(parent), Submission::Single(child)]
+        vec![
+            Submission::Single(parent.clone()),
+            Submission::Single(child)
+        ]
     );
+
+    // A replacement child the node refuses while it holds the parent: the parent is taken, the
+    // child is not, and that refusal is told apart, as for a refused package.
+    let replacement = tx(&[OutPoint::new(parent.compute_txid(), 1)], 72, false);
+    let Submitted {
+        outcome,
+        child_refused,
+    } = submit_detailed(
+        &*f.chain,
+        &Submission::Package {
+            parent,
+            child: replacement,
+        },
+        at_floor,
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        BroadcastOutcome::Conflict,
+        "as submit_with_fallback"
+    );
+    assert_eq!(child_refused, Some(BroadcastOutcome::Conflict));
 }
 
 #[tokio::test]

@@ -184,8 +184,40 @@ pub async fn submit_with_fallback(
     submission: &Submission,
     parent_fee_rate: Option<FeeRate>,
 ) -> BroadcastOutcome {
+    submit_detailed(broadcaster, submission, parent_fee_rate)
+        .await
+        .outcome
+}
+
+/// What a submission along the fallback chain got.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Submitted {
+    /// The outcome that stands for the submission, as [`submit_with_fallback`] answers it.
+    pub outcome: BroadcastOutcome,
+    /// The refusal of a package's child while its parent went out: the package refused and the
+    /// parent then sent alone, or, on a backend without package relay, the child refused after
+    /// its parent. Its child is not in, which matters to a fee bump, whose node may hold the
+    /// parent with an earlier child.
+    pub child_refused: Option<BroadcastOutcome>,
+}
+
+impl Submitted {
+    const fn of(outcome: BroadcastOutcome) -> Self {
+        Self {
+            outcome,
+            child_refused: None,
+        }
+    }
+}
+
+/// [`submit_with_fallback`], telling also when a package's child was refused.
+pub async fn submit_detailed(
+    broadcaster: &dyn Broadcaster,
+    submission: &Submission,
+    parent_fee_rate: Option<FeeRate>,
+) -> Submitted {
     let Submission::Package { parent, child } = submission else {
-        return broadcaster.submit(submission).await;
+        return Submitted::of(broadcaster.submit(submission).await);
     };
     if broadcaster.supports_packages() {
         let outcome = broadcaster.submit(submission).await;
@@ -195,34 +227,40 @@ pub async fn submit_with_fallback(
             | BroadcastOutcome::Conflict
             | BroadcastOutcome::Invalid(_) => {
                 if below_floor(broadcaster, parent_fee_rate).await {
-                    return outcome;
+                    return Submitted::of(outcome);
                 }
                 let alone = broadcaster
                     .submit(&Submission::Single(parent.clone()))
                     .await;
                 return if alone.reached_network() {
-                    alone
+                    Submitted {
+                        outcome: alone,
+                        child_refused: Some(outcome),
+                    }
                 } else {
-                    outcome
+                    Submitted::of(outcome)
                 };
             }
-            _ => return outcome,
+            _ => return Submitted::of(outcome),
         }
     }
     if below_floor(broadcaster, parent_fee_rate).await {
-        return BroadcastOutcome::FeeTooLow;
+        return Submitted::of(BroadcastOutcome::FeeTooLow);
     }
     let parent_outcome = broadcaster
         .submit(&Submission::Single(parent.clone()))
         .await;
     if !parent_outcome.reached_network() {
-        return parent_outcome;
+        return Submitted::of(parent_outcome);
     }
     let child_outcome = broadcaster.submit(&Submission::Single(child.clone())).await;
     if child_outcome.reached_network() {
-        parent_outcome
+        Submitted::of(parent_outcome)
     } else {
-        child_outcome
+        Submitted {
+            outcome: child_outcome.clone(),
+            child_refused: Some(child_outcome),
+        }
     }
 }
 
@@ -639,17 +677,23 @@ impl ChainEngine {
     /// Warning Tx with its CPFP child goes this way, through the D6 fallback; closing txs go
     /// through `enqueue` and the trade wallet.
     pub async fn broadcast(&self, entry: OutboxEntry) -> Result<BroadcastOutcome, ChainApiError> {
+        Ok(self.broadcast_detailed(entry).await?.outcome)
+    }
+
+    /// [`Self::broadcast`], telling also when a package's child was refused (see
+    /// [`submit_detailed`]).
+    pub async fn broadcast_detailed(&self, entry: OutboxEntry) -> Result<Submitted, ChainApiError> {
         let txid = entry.txid();
         self.enqueue(&entry)?;
-        let outcome = submit_with_fallback(
+        let submitted = submit_detailed(
             &self.timed_broadcaster(),
             &entry.submission,
             entry.parent_fee_rate,
         )
         .await;
-        info!(trade_id = entry.trade_id, %txid, ?outcome, "Broadcast.");
-        self.drop_if_invalid(&entry, &outcome);
-        Ok(outcome)
+        info!(trade_id = entry.trade_id, %txid, ?submitted, "Broadcast.");
+        self.drop_if_invalid(&entry, &submitted.outcome);
+        Ok(submitted)
     }
 
     /// Drops an entry the network calls invalid: it can never be mined, so resubmitting it is

@@ -2,6 +2,7 @@
 //! output of that tx paying this wallet, such as the anchor of a Warning Tx or a Redirect Tx,
 //! spent with confirmed coins of the HD wallet to one fresh change output. The parent is handed
 //! in, as a wallet on compact block filters does not see an unconfirmed tx it did not build.
+//! A later child of the same output replaces the earlier one in a mempool (`BumpFee`).
 
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
@@ -40,6 +41,10 @@ pub enum CpfpError {
     NotSigned,
     #[error("parent and child would pay {fee} in fees, above their cap of {cap}")]
     OverSpendCap { fee: Amount, cap: Amount },
+    #[error("the child to replace already takes its package to the target")]
+    AlreadyAtTarget,
+    #[error("the child to replace does not spend the parent's output, or not only known coins")]
+    NotAReplacement,
 }
 
 /// Where the coins besides the parent's output come from.
@@ -73,6 +78,19 @@ pub struct CpfpRequest<'a> {
     /// The most parent and child may pay in fees together, so that a wrong fee source or relay
     /// floor costs a bounded amount (ADR-0003 D4 (d), `BUMP_SPEND_CAP_BPS`).
     pub max_package_fee: Amount,
+    /// An earlier child of the same output, which this one replaces in a mempool: it pays at
+    /// least the earlier one's fee plus the floor on its own size, and a higher rate than it
+    /// (BIP 125 rules 3, 4 and 6 for a version 2 parent such as the Warning Tx, and TRUC sibling
+    /// eviction for a version 3 one; ADR-0003 D4 (b)). Its coins may be spent again although the
+    /// caller locked them for it.
+    pub replaces: Option<&'a Transaction>,
+}
+
+/// The fee and the size of the child a new one replaces.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Replaced {
+    pub fee: Amount,
+    pub weight: Weight,
 }
 
 /// The signed weight of a child with `inputs` P2TR key-path inputs and one P2TR output, with
@@ -85,8 +103,13 @@ pub const fn child_weight(inputs: u64) -> Weight {
 /// The fee of a child of `weight` for `request`: the package at the target, less what the parent
 /// pays, and never less than the floor on the child's own size (ADR-0003 D4 (b)). Sizes are in
 /// vbytes rounded up per tx, as a node checks a package against its minimum: on weight units a
-/// package can fall a vbyte's fee short of the target.
-fn child_fee(request: &CpfpRequest<'_>, weight: Weight) -> Result<Amount, CpfpError> {
+/// package can fall a vbyte's fee short of the target. A child that replaces another pays what a
+/// node asks of a replacement on top (see [`CpfpRequest::replaces`]).
+fn child_fee(
+    request: &CpfpRequest<'_>,
+    weight: Weight,
+    replaced: Option<Replaced>,
+) -> Result<Amount, CpfpError> {
     let overflow = CpfpError::Unfunded {
         needed: Amount::MAX,
     };
@@ -96,11 +119,40 @@ fn child_fee(request: &CpfpRequest<'_>, weight: Weight) -> Result<Amount, CpfpEr
         .and_then(|parent_vsize| parent_vsize.checked_add(child_vsize))
         .and_then(|package_vsize| request.target.fee_vb(package_vsize))
         .ok_or_else(|| overflow.clone())?;
-    let floor_fee = CHILD_FEE_RATE_FLOOR.fee_vb(child_vsize).ok_or(overflow)?;
-    Ok(package_fee
+    let floor_fee = CHILD_FEE_RATE_FLOOR
+        .fee_vb(child_vsize)
+        .ok_or_else(|| overflow.clone())?;
+    let fee = package_fee
         .checked_sub(request.parent_fee)
         .unwrap_or(Amount::ZERO)
-        .max(floor_fee))
+        .max(floor_fee);
+    let Some(replaced) = replaced else {
+        return Ok(fee);
+    };
+    // The fee of the old child plus the incremental relay fee, which is the floor, on the new
+    // size, and one sat more than the old rate on the new size.
+    let increment = replaced.fee.checked_add(floor_fee);
+    let old_vsize = replaced.weight.to_vbytes_ceil().max(1);
+    let higher_rate = replaced
+        .fee
+        .to_sat()
+        .checked_mul(child_vsize)
+        .map(|scaled| Amount::from_sat(scaled / old_vsize + 1));
+    match (increment, higher_rate) {
+        (Some(increment), Some(higher_rate)) => Ok(fee.max(increment).max(higher_rate)),
+        _ => Err(overflow),
+    }
+}
+
+/// Whether `replaced` already takes the package of `request` to its target, so that no
+/// replacement is needed.
+fn at_target(request: &CpfpRequest<'_>, replaced: Replaced) -> bool {
+    u64::try_from(request.parent.vsize())
+        .ok()
+        .and_then(|parent_vsize| parent_vsize.checked_add(replaced.weight.to_vbytes_ceil()))
+        .and_then(|package_vsize| request.target.fee_vb(package_vsize))
+        .zip(request.parent_fee.checked_add(replaced.fee))
+        .is_some_and(|(needed, paid)| paid >= needed)
 }
 
 /// The change and the weight of a child that takes `chosen` besides the parent's output, or
@@ -109,12 +161,13 @@ fn plan_with(
     request: &CpfpRequest<'_>,
     own_value: Amount,
     chosen: &[LocalOutput],
+    replaced: Option<Replaced>,
 ) -> Result<Option<(Amount, Weight)>, CpfpError> {
     let weight = child_weight(1 + chosen.len() as u64);
     if request.parent.version == TRUC_VERSION && weight > MAX_TRUC_CHILD_WEIGHT {
         return Err(CpfpError::TooHeavy(weight));
     }
-    let fee = child_fee(request, weight)?;
+    let fee = child_fee(request, weight, replaced)?;
     let package_fee = request.parent_fee.checked_add(fee);
     if package_fee.is_none_or(|total| total > request.max_package_fee) {
         return Err(CpfpError::OverSpendCap {
@@ -137,21 +190,26 @@ fn plan_with(
 /// The coins a child takes besides the parent's output, its change and its weight, as
 /// [`CpfpFunding::WalletCoins`] says: none if the parent's output pays for the child, else the
 /// smallest coin that does it alone, so that no more value than needed waits on an unconfirmed
-/// tx, else the largest coins first until the change is at least dust. Pure, so the selection is
-/// testable alone.
+/// tx, else the largest coins first until the change is at least dust. With `replaced`, the
+/// child that [`CpfpRequest::replaces`], it pays a replacement's fee, and none is planned if that
+/// child takes the package to the target already. Pure, so the selection is testable alone.
 pub fn plan_child(
     request: &CpfpRequest<'_>,
     own_value: Amount,
     coins: &[LocalOutput],
+    replaced: Option<Replaced>,
 ) -> Result<(Vec<LocalOutput>, Amount, Weight), CpfpError> {
-    if let Some((change, weight)) = plan_with(request, own_value, &[])? {
+    if replaced.is_some_and(|replaced| at_target(request, replaced)) {
+        return Err(CpfpError::AlreadyAtTarget);
+    }
+    if let Some((change, weight)) = plan_with(request, own_value, &[], replaced)? {
         return Ok((vec![], change, weight));
     }
     let mut by_value: Vec<&LocalOutput> = coins.iter().collect();
     by_value.sort_by_key(|coin| coin.txout.value);
     for coin in &by_value {
         let one = std::slice::from_ref(*coin);
-        if let Some((change, weight)) = plan_with(request, own_value, one)? {
+        if let Some((change, weight)) = plan_with(request, own_value, one, replaced)? {
             return Ok((one.to_vec(), change, weight));
         }
     }
@@ -159,12 +217,12 @@ pub fn plan_child(
     let largest_first: Vec<LocalOutput> = by_value.into_iter().cloned().collect();
     for count in 2..=largest_first.len() {
         let chosen = &largest_first[..count];
-        if let Some((change, weight)) = plan_with(request, own_value, chosen)? {
+        if let Some((change, weight)) = plan_with(request, own_value, chosen, replaced)? {
             return Ok((chosen.to_vec(), change, weight));
         }
     }
     let weight = child_weight(1 + coins.len() as u64);
-    let needed = child_fee(request, weight)?
+    let needed = child_fee(request, weight, replaced)?
         .checked_add(P2TR_DUST)
         .and_then(|needed| {
             let value = coins
@@ -176,15 +234,55 @@ pub fn plan_child(
     Err(CpfpError::Unfunded { needed })
 }
 
+/// [`plan_child`], from the coins of the child that [`CpfpRequest::replaces`] first: they are
+/// locked for that child already, so a bump they fund locks no coin beyond them, and the set of
+/// locked coins stays the same across bumps (RP-04 releases none). The new child may leave one
+/// of them out, which then stays locked unused. Only when they cannot fund the replacement are
+/// all `coins` planned with, also past the spend cap: another coin may fund it with fewer inputs,
+/// so a lighter child with a lower fee.
+fn plan_replacement(
+    request: &CpfpRequest<'_>,
+    own_value: Amount,
+    coins: &[LocalOutput],
+    replaced: Option<Replaced>,
+) -> Result<(Vec<LocalOutput>, Amount, Weight), CpfpError> {
+    if let Some(child) = request.replaces {
+        let reused: Vec<LocalOutput> = coins
+            .iter()
+            .filter(|coin| {
+                child
+                    .input
+                    .iter()
+                    .any(|input| input.previous_output == coin.outpoint)
+            })
+            .cloned()
+            .collect();
+        match plan_child(request, own_value, &reused, replaced) {
+            Err(CpfpError::Unfunded { .. } | CpfpError::OverSpendCap { .. }) => {}
+            planned => return planned,
+        }
+    }
+    plan_child(request, own_value, coins, replaced)
+}
+
 /// The coins a child may take besides the parent's output: confirmed ones only, so that the
 /// parent is the child's one unconfirmed ancestor, as TRUC requires and ADR-0003 D6 asks of
 /// every child; for [`CpfpFunding::WalletCoins`] never a locked one, as trades lock their
-/// deposit inputs and reserves.
+/// deposit inputs and reserves, but for the coins of the child it replaces, locked for it.
 fn candidate_coins(
     wallet: &Wallet,
     funding: CpfpFunding,
     is_locked: &dyn Fn(OutPoint) -> bool,
+    replaces: Option<&Transaction>,
 ) -> Result<Vec<LocalOutput>, CpfpError> {
+    let replaced_spends = |outpoint: OutPoint| {
+        replaces.is_some_and(|child| {
+            child
+                .input
+                .iter()
+                .any(|input| input.previous_output == outpoint)
+        })
+    };
     let usable = |coin: &LocalOutput| {
         !coin.is_spent && matches!(coin.chain_position, ChainPosition::Confirmed { .. })
     };
@@ -198,7 +296,9 @@ fn candidate_coins(
         }
         CpfpFunding::WalletCoins => Ok(wallet
             .list_unspent()
-            .filter(|coin| usable(coin) && !is_locked(coin.outpoint))
+            .filter(|coin| {
+                usable(coin) && (!is_locked(coin.outpoint) || replaced_spends(coin.outpoint))
+            })
             .collect()),
     }
 }
@@ -226,6 +326,43 @@ fn own_output(wallet: &Wallet, request: &CpfpRequest<'_>) -> Result<LocalOutput,
     })
 }
 
+/// The fee and the size of the child `request` replaces: it must spend the parent's output and
+/// otherwise only coins whose values the wallet knows, as every child it built does.
+fn replaced_child(
+    wallet: &Wallet,
+    request: &CpfpRequest<'_>,
+    own: &LocalOutput,
+) -> Result<Option<Replaced>, CpfpError> {
+    let Some(child) = request.replaces else {
+        return Ok(None);
+    };
+    if child.input.first().map(|input| input.previous_output) != Some(own.outpoint) {
+        return Err(CpfpError::NotAReplacement);
+    }
+    let graph = wallet.tx_graph();
+    let value_in = child
+        .input
+        .iter()
+        .skip(1)
+        .try_fold(own.txout.value, |sum, input| {
+            graph
+                .get_txout(input.previous_output)
+                .and_then(|txout| sum.checked_add(txout.value))
+        });
+    let value_out = child
+        .output
+        .iter()
+        .try_fold(Amount::ZERO, |sum, txout| sum.checked_add(txout.value));
+    let fee = value_in
+        .zip(value_out)
+        .and_then(|(value_in, value_out)| value_in.checked_sub(value_out))
+        .ok_or(CpfpError::NotAReplacement)?;
+    Ok(Some(Replaced {
+        fee,
+        weight: child.weight(),
+    }))
+}
+
 /// Builds, signs and checks the child of `request`, its change to a fresh internal address of
 /// `wallet`. `is_locked` says which coins the caller's wallet keeps out of selection.
 pub fn build_cpfp_child(
@@ -237,8 +374,9 @@ pub fn build_cpfp_child(
         return Err(CpfpError::UnsupportedVersion(request.parent.version).into());
     }
     let own = own_output(wallet, request)?;
-    let coins = candidate_coins(wallet, request.funding, is_locked)?;
-    let (chosen, change, weight) = plan_child(request, own.txout.value, &coins)?;
+    let replaced = replaced_child(wallet, request, &own)?;
+    let coins = candidate_coins(wallet, request.funding, is_locked, request.replaces)?;
+    let (chosen, change, weight) = plan_replacement(request, own.txout.value, &coins, replaced)?;
     let inputs: Vec<LocalOutput> = std::iter::once(own).chain(chosen).collect();
     let change_script = wallet
         .reveal_next_address(KeychainKind::Internal)
@@ -354,6 +492,7 @@ mod tests {
             target: FeeRate::from_sat_per_kwu(target),
             funding,
             max_package_fee: Amount::MAX,
+            replaces: None,
         }
     }
 
@@ -392,7 +531,7 @@ mod tests {
             let fee = P2TR_DUST + coin.txout.value - child.output[0].value;
             assert_eq!(
                 fee,
-                child_fee(&request, child_weight(2)).unwrap(),
+                child_fee(&request, child_weight(2), None).unwrap(),
                 "the planned fee"
             );
             // At the target on the sizes a node rounds up to whole vbytes.
@@ -518,10 +657,10 @@ mod tests {
         };
         let req = request(&anchor_only, 2_500, CpfpFunding::WalletCoins);
         let coins: Vec<_> = (0..20).map(|i| coin(2_000, i)).collect();
-        let (chosen, change, weight) = plan_child(&req, P2TR_DUST, &coins).unwrap();
+        let (chosen, change, weight) = plan_child(&req, P2TR_DUST, &coins, None).unwrap();
         assert!(change >= P2TR_DUST);
         assert_eq!(weight, child_weight(1 + chosen.len() as u64));
-        let fee = child_fee(&req, weight).unwrap();
+        let fee = child_fee(&req, weight, None).unwrap();
         assert_eq!(
             P2TR_DUST + Amount::from_sat(2_000) * chosen.len() as u64 - fee,
             change
@@ -533,7 +672,7 @@ mod tests {
         let tiny: Vec<_> = (0..40).map(|i| coin(400, i)).collect();
         let high = request(&anchor_only, 250_000, CpfpFunding::WalletCoins);
         assert!(matches!(
-            plan_child(&high, P2TR_DUST, &tiny),
+            plan_child(&high, P2TR_DUST, &tiny, None),
             Err(CpfpError::TooHeavy(w)) if w > MAX_TRUC_CHILD_WEIGHT
         ));
         // The same coins for a version 2 parent run out instead.
@@ -543,7 +682,7 @@ mod tests {
         };
         let high = request(&v2, 250_000, CpfpFunding::WalletCoins);
         assert!(matches!(
-            plan_child(&high, P2TR_DUST, &tiny),
+            plan_child(&high, P2TR_DUST, &tiny, None),
             Err(CpfpError::Unfunded { .. })
         ));
     }
@@ -553,15 +692,15 @@ mod tests {
         // The parent's output is dust, so a coin of exactly the child's fee leaves dust change.
         let parent = parent(Version::TWO, &wallet().1);
         let req = request(&parent, 12_500, CpfpFunding::WalletCoins);
-        let one = child_fee(&req, child_weight(2)).unwrap().to_sat();
-        let two = child_fee(&req, child_weight(3)).unwrap().to_sat();
+        let one = child_fee(&req, child_weight(2), None).unwrap().to_sat();
+        let two = child_fee(&req, child_weight(3), None).unwrap().to_sat();
         let coins = [
             coin(one * 10, 0),
             coin(one - 1, 1),
             coin(one, 2),
             coin(one * 2, 3),
         ];
-        let (chosen, change, _) = plan_child(&req, P2TR_DUST, &coins).unwrap();
+        let (chosen, change, _) = plan_child(&req, P2TR_DUST, &coins, None).unwrap();
         assert_eq!(
             chosen,
             [coin(one, 2)],
@@ -573,7 +712,7 @@ mod tests {
         let (largest, second) = (one - 1, two - (one - 1));
         assert!(second < largest);
         let coins = [coin(1, 0), coin(second, 1), coin(largest, 2)];
-        let (chosen, change, weight) = plan_child(&req, P2TR_DUST, &coins).unwrap();
+        let (chosen, change, weight) = plan_child(&req, P2TR_DUST, &coins, None).unwrap();
         assert_eq!(chosen, [coin(largest, 2), coin(second, 1)]);
         assert_eq!(change, P2TR_DUST);
         assert_eq!(weight, child_weight(3));
@@ -584,20 +723,20 @@ mod tests {
         let (mut wallet, anchor) = wallet();
         let parent = parent(Version::TWO, &anchor);
         let req = request(&parent, 2_500, CpfpFunding::WalletCoins);
-        let (_, _, weight) = plan_child(&req, P2TR_DUST, &[coin(100_000, 0)]).unwrap();
-        let package_fee = req.parent_fee + child_fee(&req, weight).unwrap();
+        let (_, _, weight) = plan_child(&req, P2TR_DUST, &[coin(100_000, 0)], None).unwrap();
+        let package_fee = req.parent_fee + child_fee(&req, weight, None).unwrap();
         // At the cap it passes, one sat below it is refused before any coin is signed.
         let at_cap = CpfpRequest {
             max_package_fee: package_fee,
             ..req
         };
-        plan_child(&at_cap, P2TR_DUST, &[coin(100_000, 0)]).unwrap();
+        plan_child(&at_cap, P2TR_DUST, &[coin(100_000, 0)], None).unwrap();
         let below = CpfpRequest {
             max_package_fee: package_fee - Amount::ONE_SAT,
             ..req
         };
         assert_eq!(
-            plan_child(&below, P2TR_DUST, &[coin(100_000, 0)]),
+            plan_child(&below, P2TR_DUST, &[coin(100_000, 0)], None),
             Err(CpfpError::OverSpendCap {
                 fee: package_fee,
                 cap: package_fee - Amount::ONE_SAT
@@ -606,6 +745,179 @@ mod tests {
         assert!(matches!(
             build_cpfp_child(&mut wallet, &below, &|_| false),
             Err(WalletErrorKind::Cpfp(CpfpError::OverSpendCap { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_replacement_pays_the_old_fee_plus_the_floor_and_a_higher_rate() {
+        // RW-25, ADR-0003 D4 (b): BIP 125 rules 3, 4 and 6 on the new child's own size.
+        let parent = parent(Version::TWO, &wallet().1);
+        let req = request(&parent, 12_500, CpfpFunding::WalletCoins);
+        let weight = child_weight(2);
+        let first = child_fee(&req, weight, None).unwrap();
+        let floor = CHILD_FEE_RATE_FLOOR
+            .fee_vb(weight.to_vbytes_ceil())
+            .unwrap();
+        // A cheap old child: the target decides.
+        let cheap = Replaced {
+            fee: Amount::from_sat(200),
+            weight,
+        };
+        assert_eq!(child_fee(&req, weight, Some(cheap)).unwrap(), first);
+        // An old child that paid nearly as much: the increment decides.
+        let close = Replaced {
+            fee: first - Amount::from_sat(10),
+            weight,
+        };
+        assert_eq!(
+            child_fee(&req, weight, Some(close)).unwrap(),
+            close.fee + floor
+        );
+        // A small old child at a high rate, replaced by a heavier one: the rate decides.
+        let small = Replaced {
+            fee: Amount::from_sat(20_000),
+            weight: child_weight(1),
+        };
+        let heavy = child_weight(4);
+        let fee = child_fee(&req, heavy, Some(small)).unwrap();
+        let (old_vsize, new_vsize) = (child_weight(1).to_vbytes_ceil(), heavy.to_vbytes_ceil());
+        assert!(fee.to_sat() * old_vsize > small.fee.to_sat() * new_vsize);
+        assert!((fee - Amount::ONE_SAT).to_sat() * old_vsize <= small.fee.to_sat() * new_vsize);
+        assert!(fee >= small.fee + CHILD_FEE_RATE_FLOOR.fee_vb(new_vsize).unwrap());
+    }
+
+    #[test]
+    fn no_replacement_is_planned_for_a_child_that_reaches_the_target() {
+        let parent = parent(Version::TWO, &wallet().1);
+        let req = request(&parent, 12_500, CpfpFunding::WalletCoins);
+        let weight = child_weight(2);
+        let at = Replaced {
+            fee: child_fee(&req, weight, None).unwrap(),
+            weight,
+        };
+        assert_eq!(
+            plan_child(&req, P2TR_DUST, &[coin(100_000, 0)], Some(at)),
+            Err(CpfpError::AlreadyAtTarget)
+        );
+        let below = Replaced {
+            fee: at.fee - Amount::ONE_SAT,
+            ..at
+        };
+        let (_, change, weight) =
+            plan_child(&req, P2TR_DUST, &[coin(100_000, 0)], Some(below)).unwrap();
+        assert_eq!(
+            Amount::from_sat(100_000) + P2TR_DUST - change,
+            child_fee(&req, weight, Some(below)).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_replacement_takes_the_coins_of_the_child_it_replaces_first() {
+        // The smallest coin that funds the child alone would be the new one; the old child's
+        // coin, locked for it already, is taken instead. When it cannot fund the replacement,
+        // the other coins can.
+        let parent = parent(Version::TWO, &wallet().1);
+        let old_coin = coin(100_000, 1);
+        let new_coin = coin(60_000, 2);
+        let old_child = Transaction {
+            version: Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: [OutPoint::new(parent.compute_txid(), 1), old_coin.outpoint]
+                .into_iter()
+                .map(|previous_output| TxIn {
+                    previous_output,
+                    ..TxIn::default()
+                })
+                .collect(),
+            output: vec![],
+        };
+        let req = CpfpRequest {
+            replaces: Some(&old_child),
+            ..request(&parent, 12_500, CpfpFunding::WalletCoins)
+        };
+        let replaced = Replaced {
+            fee: Amount::from_sat(1_000),
+            weight: child_weight(2),
+        };
+        let coins = [old_coin.clone(), new_coin.clone()];
+        let (chosen, _, _) = plan_child(&req, P2TR_DUST, &coins, Some(replaced)).unwrap();
+        assert_eq!(chosen, vec![new_coin.clone()]);
+        let (chosen, _, _) = plan_replacement(&req, P2TR_DUST, &coins, Some(replaced)).unwrap();
+        assert_eq!(chosen, vec![old_coin]);
+
+        let poor = coin(1_000, 1);
+        let coins = [poor, new_coin.clone()];
+        let (chosen, _, _) = plan_replacement(&req, P2TR_DUST, &coins, Some(replaced)).unwrap();
+        assert_eq!(chosen, vec![new_coin]);
+    }
+
+    #[test]
+    fn a_child_with_a_coin_the_wallet_never_saw_is_no_replacement() {
+        // The fee of a replaced child is needed for the replacement's, and only a coin the
+        // wallet's graph knows has a value.
+        let (mut wallet, anchor) = wallet();
+        let parent = parent(Version::TWO, &anchor);
+        let first_request = request(&parent, 2_500, CpfpFunding::WalletCoins);
+        let mut first = build_cpfp_child(&mut wallet, &first_request, &|_| false).unwrap();
+        first.input[1].previous_output = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let replacing = CpfpRequest {
+            replaces: Some(&first),
+            ..request(&parent, 12_500, CpfpFunding::WalletCoins)
+        };
+        assert!(matches!(
+            build_cpfp_child(&mut wallet, &replacing, &|_| false),
+            Err(WalletErrorKind::Cpfp(CpfpError::NotAReplacement))
+        ));
+    }
+
+    #[test]
+    fn a_replacement_child_may_spend_the_coins_of_the_one_it_replaces() {
+        // The old child's coin is locked for it; the new child takes it again, at a higher fee,
+        // and conflicts with the old one on the parent's output.
+        let (mut wallet, anchor) = wallet();
+        let parent = parent(TRUC_VERSION, &anchor);
+        let first_request = request(&parent, 2_500, CpfpFunding::WalletCoins);
+        let first = build_cpfp_child(&mut wallet, &first_request, &|_| false).unwrap();
+        let coin = first.input[1].previous_output;
+        let locked = |outpoint| outpoint == coin;
+        let higher = request(&parent, 12_500, CpfpFunding::WalletCoins);
+        assert!(matches!(
+            build_cpfp_child(&mut wallet, &higher, &locked),
+            Err(WalletErrorKind::Cpfp(CpfpError::Unfunded { .. }))
+        ));
+        let replacing = CpfpRequest {
+            replaces: Some(&first),
+            ..higher.clone()
+        };
+        let second = build_cpfp_child(&mut wallet, &replacing, &locked).unwrap();
+        assert_eq!(
+            second.input[0].previous_output,
+            first.input[0].previous_output
+        );
+        assert_eq!(second.input[1].previous_output, coin);
+        assert!(
+            second.output[0].value < first.output[0].value,
+            "a higher fee"
+        );
+
+        // At the first target it is not replaced, and a tx of another output is no child of it.
+        let same = CpfpRequest {
+            replaces: Some(&first),
+            ..first_request.clone()
+        };
+        assert!(matches!(
+            build_cpfp_child(&mut wallet, &same, &locked),
+            Err(WalletErrorKind::Cpfp(CpfpError::AlreadyAtTarget))
+        ));
+        let mut other = first.clone();
+        other.input.swap(0, 1);
+        let foreign = CpfpRequest {
+            replaces: Some(&other),
+            ..higher
+        };
+        assert!(matches!(
+            build_cpfp_child(&mut wallet, &foreign, &locked),
+            Err(WalletErrorKind::Cpfp(CpfpError::NotAReplacement))
         ));
     }
 }

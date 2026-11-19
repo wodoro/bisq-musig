@@ -141,7 +141,7 @@ async fn core_rpc_chain_engine(
         .map_err(|e| Failure::other(format!("--chain-watch: {e}")))?
         .height;
     info!(base_height, "Chain engine on Bitcoin Core RPC.");
-    // The node also gives the fee estimate until the client pushes one (ADR-0003 D1, WP-10).
+    // The node also gives the fee estimate while the client pushed no fresh one (ADR-0003 D1).
     let estimator = Arc::new(FeeEstimator::for_network(network, Arc::clone(&core) as _));
     let engine = Arc::new(ChainEngine::new(
         Arc::clone(&core) as _,
@@ -250,8 +250,8 @@ async fn with_chain_watch(
                 core_rpc_chain_engine(rpc_client, cli.wallet_network, outbox).await?;
             (engine, Some(estimator))
         }
-        // No fee estimate source on compact block filters: the Warning Tx's target falls back
-        // to the relay floor and the presigned rate until a client pushes one (WP-10).
+        // No fee estimate source on compact block filters: the daemon has what the client
+        // pushes (`SetFeeRateEstimate`), and on regtest a fixed one.
         (ChainBackend::CompactFilters, Some(cbf)) => (cbf_chain_engine(cbf, outbox), None),
         (ChainBackend::CompactFilters, None) => {
             return Err(Failure::other(

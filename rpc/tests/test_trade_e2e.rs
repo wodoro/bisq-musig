@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, bail, ensure};
 use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
@@ -40,11 +40,12 @@ use rpc::pb::musigd::{GetInfoRequest, Readiness};
 use rpc::pb::musigrpc::musig_client::MusigClient;
 use rpc::pb::musigrpc::{
     CloseTradeRequest, CustomCloseTradeRequest, CustomPayoutPsbt, CustomPayoutPsbtRequest,
-    DepositPsbt, DepositTxSignatureRequest, GetTradeStatusRequest, NonceSharesMessage,
-    NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest, PubKeySharesRequest,
-    PubKeySharesResponse, PublishDepositTxRequest, ReceiverAddressAndAmount, Role,
-    SubscribeTradeChainStatusRequest, SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest,
-    TradeChainStatus, TradeOutputSpend, TradeStatus, TxConfirmationStatus,
+    DepositPsbt, DepositTxSignatureRequest, FeeRateNegotiation, GetTradeStatusRequest,
+    NonceSharesMessage, NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest,
+    PubKeySharesRequest, PubKeySharesResponse, PublishDepositTxRequest, ReceiverAddressAndAmount,
+    Role, SetFeeRateEstimateRequest, SubscribeTradeChainStatusRequest,
+    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, TradeChainStatus,
+    TradeOutputSpend, TradeStatus, TxConfirmationStatus,
 };
 use rpc::server::MusigImpl;
 use rpc::trade_wallet::TradeWallet as _;
@@ -66,7 +67,8 @@ const TRADE_AMOUNT: Amount = Amount::from_sat(1_000_000);
 const BUYERS_SECURITY_DEPOSIT: Amount = Amount::from_sat(150_000);
 const SELLERS_SECURITY_DEPOSIT: Amount = Amount::from_sat(160_000);
 const TRADE_FEE: Amount = Amount::from_sat(5_000);
-const DEPOSIT_TX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(1_000);
+/// Unlike the prepared rate, so that a deposit at the prepared rate, or the reverse, shows.
+const DEPOSIT_TX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(1_200);
 const PREPARED_TX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(1_000);
 const CLAIM_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(500);
 /// Kept back from each payout when spending it, so the claim needs no other input.
@@ -183,7 +185,65 @@ async fn serve_authenticated(
     Ok((InterceptedService::new(channel, auth), server))
 }
 
-/// One trader's daemon: the `Musig` and `wallet.Wallet` services sharing one `BMPWallet`.
+/// An `InitTrade` request of a trade without fee rate negotiation.
+fn init_request(trade_id: &str, role: Role) -> PubKeySharesRequest {
+    PubKeySharesRequest {
+        trade_id: trade_id.to_owned(),
+        my_role: role.into(),
+        fee_rate_negotiation: None,
+    }
+}
+
+/// Pushes the estimate a negotiated trade starts from: 1,000 sat/kwu, observed now. The taker's
+/// ranges are [960, 1,800] around the deposit estimate ceil(1.2 x 1,000) = 1,200 and [800, 1,500],
+/// in which the maker, on the same estimate, accepts `DEPOSIT_TX_FEE_RATE` and
+/// `PREPARED_TX_FEE_RATE` (RP-10, ADR-0003 D1, D2).
+async fn push_estimate(daemon: &mut Daemon) -> anyhow::Result<()> {
+    let observed_at_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    daemon
+        .musig
+        .set_fee_rate_estimate(SetFeeRateEstimateRequest {
+            sat_per_kwu: 1_000,
+            observed_at_unix_secs,
+        })
+        .await?;
+    Ok(())
+}
+
+/// The buyer's negotiating `InitTrade` as the taker, with no user maximum.
+fn taker_init(trade_id: &str) -> PubKeySharesRequest {
+    PubKeySharesRequest {
+        fee_rate_negotiation: Some(FeeRateNegotiation::default()),
+        ..init_request(trade_id, Role::BuyerAsTaker)
+    }
+}
+
+/// The seller's negotiating `InitTrade` as the maker, with the ranges of the taker's answer.
+fn maker_init(trade_id: &str, taker_keys: &PubKeySharesResponse) -> PubKeySharesRequest {
+    PubKeySharesRequest {
+        fee_rate_negotiation: Some(FeeRateNegotiation {
+            peers_deposit_tx_fee_rate_range: taker_keys.deposit_tx_fee_rate_range,
+            peers_prepared_tx_fee_rate_range: taker_keys.prepared_tx_fee_rate_range,
+            max_fee_rate: None,
+        }),
+        ..init_request(trade_id, Role::SellerAsMaker)
+    }
+}
+
+/// The maker accepted the rates that both `GetNonceShares` of the e2e trades carry.
+fn assert_agreed_rates(maker_keys: &PubKeySharesResponse) {
+    assert_eq!(
+        (
+            maker_keys.deposit_tx_fee_rate,
+            maker_keys.prepared_tx_fee_rate
+        ),
+        (
+            Some(DEPOSIT_TX_FEE_RATE.to_sat_per_kwu()),
+            Some(PREPARED_TX_FEE_RATE.to_sat_per_kwu())
+        ),
+    );
+}
+
 /// Asserts the reason of `err`, and that its code and outcome are the ones of the reason's class.
 #[track_caller]
 fn assert_reason(err: &tonic::Status, reason: Reason) {
@@ -194,6 +254,7 @@ fn assert_reason(err: &tonic::Status, reason: Reason) {
     assert_eq!(detail.outcome(), outcome, "got: {err}");
 }
 
+/// One trader's daemon: the `Musig` and `wallet.Wallet` services sharing one `BMPWallet`.
 struct Daemon {
     musig: MusigClient<AuthChannel>,
     wallet: WalletClient<AuthChannel>,
@@ -513,6 +574,32 @@ fn nonce_shares_request(
     }
 }
 
+/// The fee of the deposit, which pays `DEPOSIT_TX_FEE_RATE`, not the prepared txs' rate.
+fn assert_deposit_rate(env: &TestEnv, deposit_tx: &Transaction) -> anyhow::Result<Amount> {
+    let deposit_fee = tx_fee(env, deposit_tx)?;
+    // Each half rounds its share up by at most a few weight units.
+    assert!(
+        deposit_fee >= DEPOSIT_TX_FEE_RATE * deposit_tx.weight()
+            && deposit_fee <= DEPOSIT_TX_FEE_RATE * (deposit_tx.weight() + Weight::from_wu(8)),
+        "deposit fee {deposit_fee} does not match its weight {}",
+        deposit_tx.weight()
+    );
+    Ok(deposit_fee)
+}
+
+/// The fee of a presigned tx, such as the Swap Tx, which pays `PREPARED_TX_FEE_RATE`, not the
+/// deposit's rate.
+fn assert_prepared_rate(env: &TestEnv, tx: &Transaction) -> anyhow::Result<()> {
+    let fee = tx_fee(env, tx)?;
+    assert!(
+        fee >= PREPARED_TX_FEE_RATE * tx.weight()
+            && fee <= PREPARED_TX_FEE_RATE * (tx.weight() + Weight::from_wu(8)),
+        "fee {fee} does not match the prepared rate on weight {}",
+        tx.weight()
+    );
+    Ok(())
+}
+
 fn sum(amounts: impl IntoIterator<Item = Amount>) -> Amount {
     amounts.into_iter().fold(Amount::ZERO, |a, b| a + b)
 }
@@ -779,21 +866,16 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         );
     }
 
-    // --- InitTrade: key shares and the real chain height ---
-    let init = |role: Role| PubKeySharesRequest {
-        trade_id: TRADE_ID.to_owned(),
-        my_role: role.into(),
-    };
-    let seller_keys = seller
-        .musig
-        .init_trade(init(Role::SellerAsMaker))
-        .await?
-        .into_inner();
+    // --- SetFeeRateEstimate and InitTrade: fee rates, key shares and the real chain height ---
+    for daemon in [&mut seller, &mut buyer] {
+        push_estimate(daemon).await?;
+    }
+    let taker_init = taker_init(TRADE_ID);
     // INV-0009-08: equal InitTrade calls at the same time take one set of keys, which all of
     // them get.
     let concurrent = (0..3).map(|_| {
-        let mut musig = buyer.musig.clone();
-        async move { musig.init_trade(init(Role::BuyerAsTaker)).await }
+        let (mut musig, init) = (buyer.musig.clone(), taker_init.clone());
+        async move { musig.init_trade(init).await }
     });
     let mut answers = futures_util::future::try_join_all(concurrent)
         .await?
@@ -804,6 +886,13 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         answers.all(|answer| answer == buyer_keys),
         "concurrent equal InitTrade calls must answer the same"
     );
+    let maker_init = maker_init(TRADE_ID, &buyer_keys);
+    let seller_keys = seller
+        .musig
+        .init_trade(maker_init.clone())
+        .await?
+        .into_inner();
+    assert_agreed_rates(&seller_keys);
     let tip = u32::try_from(env.block_count()?)?;
     assert_eq!(
         seller_keys.current_block_height, tip,
@@ -817,7 +906,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
     // so takes no new key; the same id in another role is refused.
     let retried = seller
         .musig
-        .init_trade(init(Role::SellerAsMaker))
+        .init_trade(maker_init.clone())
         .await?
         .into_inner();
     assert_eq!(
@@ -826,7 +915,10 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
     );
     let err = seller
         .musig
-        .init_trade(init(Role::BuyerAsMaker))
+        .init_trade(PubKeySharesRequest {
+            my_role: Role::BuyerAsMaker.into(),
+            ..maker_init
+        })
         .await
         .expect_err("a trade id must not be reused");
     assert_reason(&err, Reason::TradeAlreadyExists);
@@ -1248,14 +1340,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
             "payouts are taproot outputs"
         );
     }
-    let deposit_fee = tx_fee(&env, &deposit_tx)?;
-    // Each half rounds its share up by at most a few weight units.
-    assert!(
-        deposit_fee >= DEPOSIT_TX_FEE_RATE * deposit_tx.weight()
-            && deposit_fee <= DEPOSIT_TX_FEE_RATE * (deposit_tx.weight() + Weight::from_wu(8)),
-        "deposit fee {deposit_fee} does not match its weight {}",
-        deposit_tx.weight()
-    );
+    let deposit_fee = assert_deposit_rate(&env, &deposit_tx)?;
 
     // Once spent, the reserved coins are no longer locked.
     for daemon in [&mut seller, &mut buyer] {
@@ -1463,6 +1548,7 @@ async fn trade_rpcs_without_an_open_wallet_fail_precondition() -> anyhow::Result
     let init = PubKeySharesRequest {
         trade_id: TRADE_ID.to_owned(),
         my_role: Role::BuyerAsTaker.into(),
+        fee_rate_negotiation: None,
     };
 
     // No trade wallet configured at all (musigd without --wallet-dir).
@@ -1537,6 +1623,7 @@ async fn trades_are_refused_on_mainnet_even_with_an_open_wallet() -> anyhow::Res
         .init_trade(PubKeySharesRequest {
             trade_id: TRADE_ID.to_owned(),
             my_role: Role::BuyerAsTaker.into(),
+            fee_rate_negotiation: None,
         })
         .await
         .expect_err("no trades on mainnet");
@@ -1707,6 +1794,7 @@ async fn swap_on_chain(
     env.bitcoin_core_rpc_client()?
         .get_mempool_entry(&swap_txid)
         .context("the seller's daemon broadcasts the Swap Tx")?;
+    assert_prepared_rate(env, &swap_tx)?;
     let swap_block = env.mine_block()?;
 
     let status = next_chain_status_with(&mut buyer_status, "the Swap Tx", |s| {
@@ -2028,21 +2116,17 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
         address: env.new_address()?.to_string(),
         amount: TRADE_FEE.to_sat(),
     };
-    let init = |trade_id: &str, role: Role| PubKeySharesRequest {
-        trade_id: trade_id.to_owned(),
-        my_role: role.into(),
-    };
 
     // --- A setup killed after GetNonceShares is aborted, and its coins are released ---
     let seller_keys = t
         .daemon(Seller)?
         .musig
-        .init_trade(init(SETUP_ID, Role::SellerAsMaker));
+        .init_trade(init_request(SETUP_ID, Role::SellerAsMaker));
     let seller_keys = seller_keys.await?.into_inner();
     let buyer_keys = t
         .daemon(Buyer)?
         .musig
-        .init_trade(init(SETUP_ID, Role::BuyerAsTaker));
+        .init_trade(init_request(SETUP_ID, Role::BuyerAsTaker));
     let buyer_keys = buyer_keys.await?.into_inner();
     for (side, peers_keys) in [(Seller, &buyer_keys), (Buyer, &seller_keys)] {
         let request = NonceSharesRequest {
@@ -2059,7 +2143,7 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
         assert_eq!((status.status.as_str(), status.state_seq), ("aborted", 0));
         let err = daemon
             .musig
-            .init_trade(init(SETUP_ID, Role::SellerAsMaker))
+            .init_trade(init_request(SETUP_ID, Role::SellerAsMaker))
             .await
             .expect_err("an aborted trade id is not reused");
         assert_reason(&err, Reason::SetupAborted);
@@ -2076,16 +2160,19 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
     }
 
     // --- The trade up to SignDepositTx, killed: it goes on from its store ---
+    // With negotiated rates (RP-10): the records keep the agreement, so every restart below
+    // loads it with the trade.
+    for side in [Seller, Buyer] {
+        push_estimate(t.daemon(side)?).await?;
+    }
+    let buyer_keys = t.daemon(Buyer)?.musig.init_trade(taker_init(TRADE_ID));
+    let buyer_keys = buyer_keys.await?.into_inner();
     let seller_keys = t
         .daemon(Seller)?
         .musig
-        .init_trade(init(TRADE_ID, Role::SellerAsMaker));
+        .init_trade(maker_init(TRADE_ID, &buyer_keys));
     let seller_keys = seller_keys.await?.into_inner();
-    let buyer_keys = t
-        .daemon(Buyer)?
-        .musig
-        .init_trade(init(TRADE_ID, Role::BuyerAsTaker));
-    let buyer_keys = buyer_keys.await?.into_inner();
+    assert_agreed_rates(&seller_keys);
     let seller_nonces = t
         .daemon(Seller)?
         .musig
@@ -2230,6 +2317,8 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
     }
     let deposit_tx: Transaction =
         consensus::deserialize(&rpc.get_raw_transaction_info(&deposit_txid, None)?.hex)?;
+    // The negotiated deposit rate, which the records kept across the kills.
+    assert_deposit_rate(&env, &deposit_tx)?;
     let payout = |value: Amount| {
         let vout = deposit_tx.output.iter().position(|o| o.value == value)?;
         Some(OutPoint::new(deposit_txid, u32::try_from(vout).ok()?))
@@ -2334,6 +2423,8 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
             async move { Ok(found.then_some(())) }
         })
         .await?;
+        // The prepared rate the restarted daemons agreed, as the deposit rate above.
+        assert_prepared_rate(&env, &swap_tx)?;
         t.kill(Seller);
         env.mine_blocks(2)?;
         let buyer = t.start(&env, Buyer).await?;

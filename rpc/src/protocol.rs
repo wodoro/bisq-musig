@@ -11,6 +11,7 @@ use bdk_wallet::bitcoin::{
 use musig2::secp::{MaybeScalar, Point, Scalar};
 use musig2::{PartialSignature, PubNonce};
 use protocol::chain_watch::{ESCROW_VOUT, Party, TradeTxids};
+use protocol::fees::FeeRateRange;
 use protocol::multisig::{KeyCtx, KeyPair, PointExt as _, SigCtx};
 use protocol::receiver::{REDIRECT_TX_EXTRA_OUTPUTS, Receiver, ReceiverList};
 use protocol::state::{ClosureType, TradeErrorState, TradeState};
@@ -88,6 +89,58 @@ pub struct TradeModel {
     custom_payout_tx: CustomPayoutTx,
     buyer_txs: ArbitrationTxs,
     seller_txs: ArbitrationTxs,
+    /// The negotiated fee rates, if the trade was set up with negotiation (ADR-0003 D2).
+    fee_agreement: Option<FeeAgreement>,
+}
+
+/// The fee rates the two traders negotiated (ADR-0003 D2): the taker's ranges, which the taker's
+/// daemon handed out and the maker's daemon received, and, once agreed, the rates inside them. A
+/// trade set up without negotiation has none, and its rates are only checked against the bounds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FeeAgreement {
+    pub deposit_range: FeeRateRange,
+    pub prepared_range: FeeRateRange,
+    pub rates: Option<AgreedFeeRates>,
+}
+
+/// The Deposit Tx rate and the prepared tx rate of a trade.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AgreedFeeRates {
+    pub deposit: FeeRate,
+    pub prepared: FeeRate,
+}
+
+impl FeeAgreement {
+    /// Refuses `rates` unless they equal the agreed ones or, while none are, lie in the ranges.
+    pub fn check(&self, rates: AgreedFeeRates) -> Result<()> {
+        let fits = |rate: FeeRate, range: &FeeRateRange, agreed: Option<FeeRate>| {
+            agreed.map_or_else(
+                || fees::check_accepted_rate(rate, range).is_ok(),
+                |agreed| agreed == rate,
+            )
+        };
+        if !fits(
+            rates.deposit,
+            &self.deposit_range,
+            self.rates.map(|r| r.deposit),
+        ) {
+            return Err(ProtocolErrorKind::FeeRateMismatch {
+                field: "depositTxFeeRate",
+                rate: rates.deposit,
+            });
+        }
+        if !fits(
+            rates.prepared,
+            &self.prepared_range,
+            self.rates.map(|r| r.prepared),
+        ) {
+            return Err(ProtocolErrorKind::FeeRateMismatch {
+                field: "preparedTxFeeRate",
+                rate: rates.prepared,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Default, Debug)]
@@ -277,6 +330,7 @@ impl TradeModel {
             custom_payout_tx: CustomPayoutTx::default(),
             buyer_txs: ArbitrationTxs::default(),
             seller_txs: ArbitrationTxs::default(),
+            fee_agreement: None,
         };
         for txs in [&mut trade_model.buyer_txs, &mut trade_model.seller_txs] {
             txs.warning.builder.set_lock_time(timelocks.warning_lock_time());
@@ -387,6 +441,33 @@ impl TradeModel {
         self.deposit_tx
             .builder
             .try_set_sellers_security_deposit(deposit)?;
+        Ok(())
+    }
+
+    /// Makes the trade one with negotiated fee rates, before any rate is set.
+    pub const fn set_fee_agreement(&mut self, agreement: FeeAgreement) {
+        self.fee_agreement = Some(agreement);
+    }
+
+    #[cfg(test)]
+    pub const fn fee_agreement(&self) -> Option<&FeeAgreement> {
+        self.fee_agreement.as_ref()
+    }
+
+    /// Refuses rates that do not fit the trade's fee agreement, if it has one (ADR-0003 D2):
+    /// called before any setter of a step that takes them.
+    pub fn check_fee_rates(&self, rates: AgreedFeeRates) -> Result<()> {
+        self.fee_agreement
+            .as_ref()
+            .map_or(Ok(()), |agreement| agreement.check(rates))
+    }
+
+    /// Records `rates` as the agreed ones, once they passed [`Self::check_fee_rates`].
+    pub fn agree_fee_rates(&mut self, rates: AgreedFeeRates) -> Result<()> {
+        self.check_fee_rates(rates)?;
+        if let Some(agreement) = self.fee_agreement.as_mut() {
+            agreement.rates = Some(rates);
+        }
         Ok(())
     }
 
@@ -1804,6 +1885,11 @@ pub enum ProtocolErrorKind {
     UnsupportedClosureType(ClosureType),
     #[error("the trade has an error state")]
     InErrorState,
+    #[error("{field} {rate} is not the fee rate the traders agreed on")]
+    FeeRateMismatch {
+        field: &'static str,
+        rate: FeeRate,
+    },
     #[error("the presigned txs would pay {fee} in fees, above their budget of {budget}")]
     FeeBudgetExceeded {
         fee: Amount,

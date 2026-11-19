@@ -19,9 +19,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{self, Reason};
 use crate::pb::musigrpc::{
-    CloseTradeRequest, CustomCloseTradeRequest, CustomPayoutPsbtRequest, DepositTxSignatureRequest,
-    NonceSharesRequest, PartialSignaturesRequest, PubKeySharesRequest, PublishWarningTxRequest,
-    SwapTxSignatureRequest,
+    BumpFeeRequest, CloseTradeRequest, CustomCloseTradeRequest, CustomPayoutPsbtRequest,
+    DepositTxSignatureRequest, NonceSharesRequest, PartialSignaturesRequest, PubKeySharesRequest,
+    PublishWarningTxRequest, SwapTxSignatureRequest,
 };
 
 /// A step of a trade, as the table of ADR-0009 D4 names it.
@@ -36,6 +36,7 @@ pub(crate) enum Step {
     SignCustomPayoutTx,
     CustomCloseTrade,
     PublishWarningTx,
+    BumpFee(i32, u64),
 }
 
 /// The three ways to close a trade; whether another may follow is the state machine's answer.
@@ -74,6 +75,14 @@ impl_whole_request_step!(DepositTxSignatureRequest, Step::SignDepositTx);
 impl_whole_request_step!(CustomPayoutPsbtRequest, Step::SignCustomPayoutTx);
 impl_whole_request_step!(CustomCloseTradeRequest, Step::CustomCloseTrade);
 impl_whole_request_step!(PublishWarningTxRequest, Step::PublishWarningTx);
+
+impl StepRequest for BumpFeeRequest {
+    /// One step per tx kind and target, so that a higher target is a new step, not a conflict.
+    fn step(&self) -> (Step, sha256::Hash) {
+        let step = Step::BumpFee(self.tx_kind, self.target_fee_rate);
+        (step, digest(self))
+    }
+}
 
 impl StepRequest for PartialSignaturesRequest {
     /// With `buyerReadyToRelease`, only the trade id and the flag are used (2693220).
@@ -348,6 +357,18 @@ mod tests {
             })
             .unwrap();
         assert_eq!(replayed, first);
+    }
+
+    #[test]
+    fn a_bump_is_one_step_per_tx_kind_and_target() {
+        let bump = |tx_kind: i32, target_fee_rate: u64| BumpFeeRequest {
+            trade_id: "t".to_owned(),
+            tx_kind,
+            target_fee_rate,
+        };
+        assert_eq!(bump(1, 2_000).step(), bump(1, 2_000).step());
+        assert_ne!(bump(1, 2_000).step().0, bump(1, 2_001).step().0);
+        assert_ne!(bump(1, 2_000).step().0, bump(2, 2_000).step().0);
     }
 
     #[test]

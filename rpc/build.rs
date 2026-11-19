@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+#[expect(clippy::too_many_lines, reason = "one builder chain")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         // Add Serde serialization for walletrpc request types...
@@ -29,7 +30,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .serde_serialized_types(&[
             "ReceiverAddressAndAmount", "PartialSignaturesRequest", "DepositTxSignatureRequest",
             "PublishDepositTxRequest", "SubscribeTxConfirmationStatusRequest", "ContractualTxIds",
-            "CustomPayoutPsbtRequest", "PublishWarningTxRequest"
+            "CustomPayoutPsbtRequest", "PublishWarningTxRequest", "SetFeeRateEstimateRequest",
+            "FeeRateBounds", "FeeRateNegotiation"
         ])
         .serde_serialized_type("PubKeySharesRequest", &[
             enum_field("myRole", "Role")
@@ -64,6 +66,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             base64("peersCustomPayoutPsbt")
         ])
         .serde_serialized_enum("Role")
+        .serde_serialized_type("BumpFeeRequest", &[
+            enum_field("txKind", "TxKind")
+        ])
+        .serde_serialized_enum("TxKind")
 
         // Add Serde serialization for musigrpc response types...
         .serde_serialized_type("PubKeySharesResponse", &[
@@ -74,7 +80,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hex("tx")
         ])
         .serde_serialized_types(&[
-            "SubscribeTradeChainStatusRequest", "GetTradeStatusRequest", "TradeStatus"
+            "SubscribeTradeChainStatusRequest", "GetTradeStatusRequest", "TradeStatus",
+            "SetFeeRateEstimateResponse"
         ])
         .serde_serialized_type("TradeChainStatus", &[
             rev_hex("depositTxId")
@@ -96,6 +103,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .serde_serialized_type("PublishWarningTxResponse", &[
             hex("warningTx"), opt_hex("cpfpChildTx")
+        ])
+        .serde_serialized_type("BumpFeeResponse", &[
+            hex("parentTx"), opt_hex("cpfpChildTx")
         ])
 
         // ...and for the bisq2-facing `wallet` (BMPWallet) types.

@@ -153,6 +153,17 @@ impl FeeRateRange {
         Ok(range)
     }
 
+    /// A range read back from a trade's own store: well formed, but not checked against the
+    /// floor and the cap of this release, which may have moved since the trade agreed it. Each
+    /// rate a step takes is checked against them on its own.
+    pub fn stored(min: FeeRate, max: FeeRate) -> Result<Self> {
+        if min > max {
+            Err(FeeError::MalformedRange("min above max"))
+        } else {
+            Ok(Self { min, max })
+        }
+    }
+
     pub const fn min(&self) -> FeeRate {
         self.min
     }
@@ -187,7 +198,6 @@ impl FeeRateRange {
 
 /// The own acceptable range around `estimate`: `[floor(e x 800/1000), ceil(e x 1500/1000)]`, each
 /// end clamped to `[FEE_RATE_FLOOR, min(FEE_RATE_CAP, user_max)]` (ADR-0003 Constants, D1, D2).
-// TODO(WP-10): no caller yet; the range and accepted-rate fields of the setup messages call it.
 pub fn own_range(estimate: FeeRate, user_max: Option<FeeRate>) -> FeeRateRange {
     let upper = user_max
         .map_or(FEE_RATE_CAP, |m| m.min(FEE_RATE_CAP))
@@ -200,7 +210,6 @@ pub fn own_range(estimate: FeeRate, user_max: Option<FeeRate>) -> FeeRateRange {
 }
 
 /// The deposit estimate of a prepared-tx estimate: `min(cap, ceil(e x 1200 / 1000))`.
-// TODO(WP-10): no caller yet; the range and accepted-rate fields of the setup messages call it.
 pub fn deposit_estimate(estimate: FeeRate) -> FeeRate {
     scaled(estimate, DEPOSIT_FEE_MARGIN_PERMILLE, 1000, true).min(FEE_RATE_CAP)
 }
@@ -208,7 +217,6 @@ pub fn deposit_estimate(estimate: FeeRate) -> FeeRate {
 /// The maker's answer to the taker's range for one tx kind: `clamp(e_m, range)`, accepted only if
 /// it also lies in the maker's own range around its estimate `e_m`; a malformed range is refused
 /// first (ADR-0003 D2).
-// TODO(WP-10): no caller yet; the range and accepted-rate fields of the setup messages call it.
 pub fn accept_peer_range(
     peer_range: &FeeRateRange,
     own_estimate: FeeRate,
@@ -224,7 +232,6 @@ pub fn accept_peer_range(
 }
 
 /// The taker's check of the rate the maker accepted: it must lie in the range the taker sent.
-// TODO(WP-10): no caller yet; the range and accepted-rate fields of the setup messages call it.
 pub fn check_accepted_rate(rate: FeeRate, sent_range: &FeeRateRange) -> Result<FeeRate> {
     if sent_range.contains(rate) {
         Ok(rate)
@@ -621,9 +628,10 @@ mod tests {
                             target,
                             funding: CpfpFunding::WalletCoins,
                             max_package_fee: Amount::MAX,
+                            replaces: None,
                         };
                         let (chosen, change, weight) =
-                            cpfp::plan_child(&request, own_value, &[]).unwrap();
+                            cpfp::plan_child(&request, own_value, &[], None).unwrap();
                         assert_eq!(chosen, [] as [bdk_wallet::LocalOutput; 0]);
                         assert_eq!(
                             own_value - change,

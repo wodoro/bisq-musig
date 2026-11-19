@@ -398,6 +398,7 @@ mod tests {
         let init = PubKeySharesRequest {
             trade_id: "t".to_owned(),
             my_role: 0,
+            fee_rate_negotiation: None,
         };
 
         for wrong in [None, Some(AuthToken::generate())] {

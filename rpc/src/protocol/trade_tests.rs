@@ -2574,7 +2574,9 @@ pub(crate) fn fill_mempool_above(
         .list_unspent(Some(1), None, None, None, None)?
         .into_iter();
     let data_output = serde_json::json!([{ "data": "00".repeat(99_000) }]);
-    for sat_per_vb in 5..200 {
+    // From above the minimum, so that a second fill raises it again.
+    let first = node_relay_floor(client)?.to_sat_per_vb_ceil().max(4) + 1;
+    for sat_per_vb in first..first + 195 {
         let floor = node_relay_floor(client)?;
         if floor > rate {
             return Ok(floor);
@@ -2751,6 +2753,7 @@ fn low_fee_warning_and_redirect_txs_are_bumped_by_cpfp_children_on_regtest() -> 
         target,
         funding: CpfpFunding::WalletCoins,
         max_package_fee: fees::bump_spend_cap(spent),
+        replaces: None,
     })?;
     assert_eq!(child.version, warning_tx.version);
     assert_eq!(child.input.len(), 2, "the anchor and the deposit change");
@@ -2804,6 +2807,7 @@ fn redirect_confirms_with_a_truc_child(
         target: node_relay_floor(client)?,
         funding: CpfpFunding::WalletCoins,
         max_package_fee: fees::bump_spend_cap(escrow),
+        replaces: None,
     })?;
     assert_eq!(child.version, protocol::transaction::TRUC_TX_VERSION);
     assert!(child.vsize() <= 1_000, "{}", child.vsize());

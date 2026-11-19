@@ -64,7 +64,8 @@ pub const fn class(reason: Reason) -> (Code, Outcome) {
         | R::TxNotYetValid
         | R::InsufficientFunds
         | R::FeeEstimateStale
-        | R::TradeUnreconciled => (Code::FailedPrecondition, NotAppliedRetryable),
+        | R::TradeUnreconciled
+        | R::FeesTooHigh => (Code::FailedPrecondition, NotAppliedRetryable),
         R::IllegalState
         | R::ConflictingReplay
         | R::SetupAborted
@@ -237,6 +238,7 @@ pub(crate) const fn protocol_reason(error: &ProtocolErrorKind) -> Reason {
         | P::IllegalStateTransition { .. }
         | P::InErrorState => Reason::IllegalState,
         P::ConflictingValue(_) => Reason::ConflictingReplay,
+        P::FeeRateMismatch { .. } => Reason::FeeRateMismatch,
         P::OutOfBounds(_) | P::AddressParse(_) => Reason::InvalidRequest,
         P::PayoutKeyMismatch
         | P::MissingSwapTxOutputsHash
@@ -339,10 +341,14 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         W::InvalidUTXO => Reason::InputsSpent,
         W::CreateTx(CreateTxError::CoinSelection(_))
         | W::Cpfp(wallet::cpfp::CpfpError::Unfunded { .. }) => Reason::InsufficientFunds,
-        // The fee market, not the request, stands in the way, and no reason of ADR-0009 D3 says
-        // so: the same inputs give the same refusal, hence permanent, and a client asks again
-        // only once the market moved (a retryable reason for it is a WP-10 follow-up).
-        W::Cpfp(wallet::cpfp::CpfpError::OverSpendCap { .. }) => Reason::IllegalState,
+        // The fee market, not the request, stands in the way: the same request can go through
+        // once it falls. `BumpFee`, whose target is the request's, maps its own cap hit.
+        W::Cpfp(wallet::cpfp::CpfpError::OverSpendCap { .. }) => Reason::FeesTooHigh,
+        // A child that needs no replacement, or a tx that is no child to replace: nothing was
+        // built, and the same request fails again.
+        W::Cpfp(
+            wallet::cpfp::CpfpError::AlreadyAtTarget | wallet::cpfp::CpfpError::NotAReplacement,
+        ) => Reason::IllegalState,
         W::NotTaprootAddress => Reason::InvalidRequest,
         W::MalformedPsbt | W::Signer(SignerError::MissingWitnessUtxo) => Reason::PeerPsbtInvalid,
         W::Persistence(_) => Reason::StoreFailure,
@@ -394,7 +400,12 @@ impl From<ProtocolErrorKind> for DaemonError {
         } else {
             error.to_string()
         };
-        Self::new(reason, description)
+        match error {
+            ProtocolErrorKind::FeeRateMismatch { field, .. } => {
+                Self::new(reason, description).with_field(field)
+            }
+            _ => Self::new(reason, description),
+        }
     }
 }
 
@@ -409,6 +420,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one row per class of the table")]
     fn the_reason_table_matches_adr_0009() {
         use Code as C;
         use Outcome as O;
@@ -436,6 +448,7 @@ mod tests {
                     R::InsufficientFunds,
                     R::FeeEstimateStale,
                     R::TradeUnreconciled,
+                    R::FeesTooHigh,
                 ],
                 C::FailedPrecondition,
                 O::NotAppliedRetryable,
@@ -645,6 +658,7 @@ mod tests {
         };
         use musig2::secp::{MaybeScalar, Scalar};
         use protocol::state::{ClosureType, TradeState};
+        use wallet::cpfp::CpfpError;
 
         use crate::protocol::{ProtocolErrorKind as P, Role};
 
@@ -673,6 +687,34 @@ mod tests {
             ),
             (P::ConflictingValue("fee rate"), Reason::ConflictingReplay),
             (P::OutOfBounds("fee rate"), Reason::InvalidRequest),
+            (
+                P::FeeRateMismatch {
+                    field: "depositTxFeeRate",
+                    rate: bdk_wallet::bitcoin::FeeRate::from_sat_per_kwu(1_000),
+                },
+                Reason::FeeRateMismatch,
+            ),
+            (
+                P::Wallet(W::Cpfp(CpfpError::Unfunded {
+                    needed: bdk_wallet::bitcoin::Amount::ONE_SAT,
+                })),
+                Reason::InsufficientFunds,
+            ),
+            (
+                P::Wallet(W::Cpfp(CpfpError::OverSpendCap {
+                    fee: bdk_wallet::bitcoin::Amount::ONE_SAT,
+                    cap: bdk_wallet::bitcoin::Amount::ZERO,
+                })),
+                Reason::FeesTooHigh,
+            ),
+            (
+                P::Wallet(W::Cpfp(CpfpError::AlreadyAtTarget)),
+                Reason::IllegalState,
+            ),
+            (
+                P::Wallet(W::Cpfp(CpfpError::NotAReplacement)),
+                Reason::IllegalState,
+            ),
             (P::AddressParse(no_address()), Reason::InvalidRequest),
             (P::PayoutKeyMismatch, Reason::InvalidPeerData),
             (P::MissingSwapTxOutputsHash, Reason::InvalidPeerData),

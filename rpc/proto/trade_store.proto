@@ -26,6 +26,8 @@ message TradeRecord {
   // When the trade acts on a Warning Tx (ADR-0002 D5). A record without it takes the profile of
   // its network. The lock values are not here: they are the lock_time of the builders.
   TimingPolicy timing_policy = 15;
+  // Absent for a trade set up without fee rate negotiation, and in records written before it.
+  FeeAgreement fee_agreement = 16;
 }
 
 // Block counts, each at most 65535.
@@ -34,6 +36,20 @@ message TimingPolicy {
   uint32 g_wait = 2;
   uint32 response_margin = 3;
   uint32 message_grace = 4;
+}
+
+// The negotiated fee rates (ADR-0003 D2), in sat/kwu: the taker's ranges, and the rates inside
+// them once agreed, both or neither.
+message FeeAgreement {
+  FeeRateRange deposit_range = 1;
+  FeeRateRange prepared_range = 2;
+  optional uint64 deposit_rate = 3;
+  optional uint64 prepared_rate = 4;
+}
+
+message FeeRateRange {
+  uint64 min = 1;
+  uint64 max = 2;
 }
 
 message ErrorState {

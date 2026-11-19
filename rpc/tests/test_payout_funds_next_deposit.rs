@@ -231,6 +231,7 @@ async fn a_cpfp_child_takes_only_unlocked_hd_coins_and_never_an_imported_one() -
         target: FeeRate::from_sat_per_kwu(10_000),
         funding: CpfpFunding::WalletCoins,
         max_package_fee: Amount::MAX_MONEY,
+        replaces: None,
     };
 
     wallet.lock_utxo(hd_coin)?;

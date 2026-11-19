@@ -160,4 +160,9 @@ enum Reason {
   REASON_STORE_FAILURE = 40;
   REASON_BROADCAST_FAILED = 41;
   REASON_RECORD_FAILED = 42;
+  // FAILED_PRECONDITION, retryable: the fees a tx and its child need pass their spend cap (a
+  // quarter of what the tx spends, ADR-0003 D4 (d)) while the tx alone pays less than the relay
+  // floor. The same request can succeed once the fee market falls: PublishWarningTx, whose target
+  // follows the market. BumpFee, whose target is the client's, answers INVALID_REQUEST instead.
+  REASON_FEES_TOO_HIGH = 43;
 }
