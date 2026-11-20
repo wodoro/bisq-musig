@@ -5,7 +5,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
+use anyhow::Context as _;
 use bdk_electrum::electrum_client::ElectrumApi as _;
 use bdk_wallet::bitcoin::constants::genesis_block;
 use bdk_wallet::bitcoin::hashes::{Hash as _, sha256};
@@ -18,12 +20,13 @@ use bdk_wallet::chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
 use bdk_wallet::miniscript::descriptor::TapTree;
 use bdk_wallet::{KeychainKind, Update, Wallet, serde_json};
 use musig2::secp::{Point, Scalar};
+use protocol::chain_watch::FINAL_DEPTH;
 use protocol::multisig::{MultisigErrorKind, PointExt as _};
 use protocol::receiver::Receiver;
 use protocol::state::{ClosureType, TradeErrorState, TradeState};
 use protocol::transaction::{
-    ClaimTxBuilder, RedirectTxBuilder, TransactionErrorKind, TransactionExt as _, WarningTxBuilder,
-    swap_tx_key_spend_sighash,
+    ClaimTxBuilder, DepositTxBuilder, RedirectTxBuilder, TransactionErrorKind, TransactionExt as _,
+    TxOutput, WarningTxBuilder, swap_tx_key_spend_sighash,
 };
 use testenv::TestEnv;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
@@ -229,6 +232,14 @@ impl ProtocolWalletApi for TestWallet {
         request: &wallet::cpfp::CpfpRequest<'_>,
     ) -> wallet::error::Result<Transaction> {
         self.wallet.build_cpfp_child(request)
+    }
+
+    fn build_reclaim_tx(
+        &mut self,
+        coins: &[OutPoint],
+        fee_rate: FeeRate,
+    ) -> wallet::error::Result<Transaction> {
+        self.wallet.build_reclaim_tx(coins, fee_rate)
     }
 }
 
@@ -2812,6 +2823,30 @@ fn a_deposit_signature_that_fails_after_the_hold_ends_the_hold() -> Result<()> {
 }
 
 #[test]
+fn a_repeated_deposit_signature_after_the_release_takes_no_hold_again() -> Result<()> {
+    // A client retry of SignDepositTx under a new step id runs the signature again. Once the
+    // reserve is released, as the chain driver releases it, nothing ends a new hold in that run,
+    // so the retry must take none.
+    let mut trade = Trade::new(true)?;
+    trade.buyer.redirect_receiver_bound = Some(5);
+    let nonce_shares = trade.exchange_nonce_shares()?;
+    let [_, from_seller] = trade.exchange_partial_signatures(nonce_shares)?;
+    trade.buyer.sign_deposit_tx(from_seller.clone())?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    assert!(trade.buyer.model.release_redirect_reserve());
+    trade
+        .buyer
+        .wallet
+        .release_utxos(trade.buyer.model.trade_id())?;
+
+    trade.buyer.sign_deposit_tx(from_seller)?;
+    assert_eq!(trade.buyer.model.state(), TradeState::Deposit);
+    assert_eq!(trade.buyer.wallet.reserved_utxos(), vec![], "no hold again");
+    assert!(!trade.buyer.wallet.is_utxo_locked(reserve.outpoint));
+    Ok(())
+}
+
+#[test]
 fn our_warning_tx_pays_its_presigned_rate_from_its_two_inputs_and_has_its_anchor() -> Result<()> {
     let trade = Trade::set_up(true)?;
     for model in [&trade.buyer.model, &trade.seller.model] {
@@ -3111,6 +3146,68 @@ fn low_fee_warning_and_redirect_txs_are_bumped_by_cpfp_children_on_regtest() -> 
     Ok(())
 }
 
+#[test]
+fn a_swap_tx_below_the_mempool_minimum_confirms_with_a_child_of_its_own_output_on_regtest()
+-> Result<()> {
+    // ADR-0002 D4 with ADR-0003 D4 (f) on a Bitcoin Core node: the seller's Swap Tx, presigned
+    // at the floor and refused alone once the node's mempool minimum rose above it, confirms in a
+    // version 2 package with a child of its one output, which the seller's wallet owns as the
+    // address it gave at setup, at the target the bump policy computes. The chain driver asks
+    // for this child (`swap_child`: own output 0, the spend cap of SP); when it does is covered on
+    // the mock chain.
+    use protocol::fees::{self, BumpInput, FEE_RATE_FLOOR};
+    use wallet::cpfp::{CpfpFunding, CpfpRequest};
+
+    let mut config = testenv::Config::default();
+    config.bitcoind.args.extend([
+        "-maxmempool=5",
+        "-datacarriersize=100000",
+        "-minrelaytxfee=0.00001",
+    ]);
+    let mut env = TestEnv::new_with_conf(config)?;
+    env.mine_blocks(300)?;
+    let (mut trade, _) = trade_with_a_confirmed_deposit_at(&mut env, FEE_RATE_FLOOR)?;
+    trade.release_swap_partial_signature()?;
+    trade.seller.model.compute_signed_swap_tx()?;
+    let (swap_tx, sp_value) = {
+        let (tx, sp_value) = trade.seller.model.my_swap_tx()?;
+        (tx.clone(), sp_value)
+    };
+    let parent_fee = sp_value - swap_tx.output[0].value;
+    let presigned = parent_fee / swap_tx.weight();
+    assert!(presigned >= FEE_RATE_FLOOR && presigned < FeeRate::from_sat_per_kwu(300));
+    blocks_until_accepted(&mut env, &swap_tx)?;
+
+    let client = env.bitcoin_core_rpc_client()?;
+    let relay_floor = fill_mempool_above(&client, presigned)?;
+    let refused = mempool_accepts(&env, &swap_tx)?.expect_err("refused alone");
+    assert!(refused.contains("min fee not met"), "{refused}");
+    let target = fees::bump_target(
+        fees::bump_policy(Network::Regtest),
+        &BumpInput {
+            presigned,
+            estimate: Some(crate::fee_estimate::REGTEST_FEE_ESTIMATE),
+            relay_floor: Some(relay_floor),
+            previous_target: None,
+            blocks_to_deadline: None,
+            blocks_since_bump: 0,
+        },
+    );
+    assert_eq!(target, relay_floor);
+    let child = trade.seller.wallet.build_cpfp_child(&CpfpRequest {
+        parent: &swap_tx,
+        own_vout: 0,
+        parent_fee,
+        target,
+        funding: CpfpFunding::WalletCoins,
+        max_package_fee: fees::bump_spend_cap(sp_value),
+        replaces: None,
+    })?;
+    assert_swap_child(&swap_tx, sp_value, &child, target)?;
+    package_confirms(&env, &client, &swap_tx, &child)?;
+    Ok(())
+}
+
 /// The Redirect Tx of `trader`, the buyer, refused alone at the node's minimum, goes
 /// out with a version 3 child of its anchor from the buyer's wallet; returns the block both are
 /// in. `escrow` is the value of the Warning escrow it spends.
@@ -3328,7 +3425,6 @@ fn a_node_takes_a_claim_leaf_with_a_two_byte_csv_operand_exactly_at_its_lock() -
     use bdk_wallet::bitcoin::taproot::TaprootBuilder;
     use protocol::claim::ScriptPathClaim;
     use protocol::script_paths::claim_script;
-    use protocol::transaction::TxOutput;
 
     let lock = relative::LockTime::from_height(200);
     let mut env = TestEnv::new()?;
@@ -3635,7 +3731,6 @@ struct DriverWallet {
 #[tonic::async_trait]
 impl crate::trade_wallet::TradeWallet for DriverWallet {
     async fn lock(&self) -> Result<crate::trade_wallet::TradeWalletGuard<'_>> {
-        use std::sync::atomic::Ordering;
         let failures_left = self.lock_failures.load(Ordering::SeqCst);
         if failures_left > 0 {
             self.lock_failures
@@ -3657,8 +3752,7 @@ impl crate::trade_wallet::TradeWallet for DriverWallet {
     }
 
     async fn publish(&self, tx: &Transaction) -> Result<Txid> {
-        self.published
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.published.fetch_add(1, Ordering::SeqCst);
         Ok(tx.compute_txid())
     }
 
@@ -3682,6 +3776,11 @@ struct Driven {
 
 /// The chain driver of `trader`'s daemon, over a mock chain whose last block holds `deposit`.
 fn driven(trader: Trader, deposit: &Transaction, lock_failures: u32) -> Result<Driven> {
+    driven_on(trader, Some(deposit), lock_failures)
+}
+
+/// [`driven`], with the Deposit Tx in no block if `deposit` is `None`.
+fn driven_on(trader: Trader, deposit: Option<&Transaction>, lock_failures: u32) -> Result<Driven> {
     use crate::protocol::TradeModelStore as _;
     let chain = Arc::new(chain::mock::MockChain::new());
     let start_height = chain.tip().height;
@@ -3691,7 +3790,9 @@ fn driven(trader: Trader, deposit: &Transaction, lock_failures: u32) -> Result<D
         Arc::new(crate::chain_engine::MemoryOutbox::default()),
         start_height,
     ));
-    chain.mine_with(vec![deposit.clone()]);
+    if let Some(deposit) = deposit {
+        chain.mine_with(vec![deposit.clone()]);
+    }
     let trade_id = trader.model.trade_id.clone();
     engine.track(&trade_id, trader.model.tracked_trade(start_height)?);
     let trade_models = Arc::new(crate::protocol::TradeModelMemoryStore::default());
@@ -4000,7 +4101,7 @@ async fn a_redirect_below_the_relay_floor_goes_out_with_a_child_from_its_reserve
         state_of(&d.model),
         TradeState::TradeClosed(ClosureType::BuyersRedirect)
     );
-    d.chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH - 2);
+    d.chain.mine_blocks(FINAL_DEPTH - 2);
     d.driver.tick(&mut 0).await;
     assert_eq!(
         reserve_holds(&d),
@@ -4083,8 +4184,7 @@ async fn a_reserve_that_cannot_be_read_leaves_the_child_to_wallet_coins_and_stay
     let mut parts = trade.buyer.model.deposit_tx.builder.to_parts();
     let half = parts.buyers_half_psbt.as_mut().expect("the buyer's half");
     half.unsigned_tx.output[1].value += Amount::from_sat(5);
-    trade.buyer.model.deposit_tx.builder =
-        protocol::transaction::DepositTxBuilder::from_parts(parts);
+    trade.buyer.model.deposit_tx.builder = DepositTxBuilder::from_parts(parts);
     assert!(trade.buyer.model.redirect_reserve().is_err(), "unreadable");
     assert!(trade.buyer.model.redirect_reserve_held());
     let (warning_tx, redirect_tx, _) = sellers_warning_and_buyers_redirect(&trade)?;
@@ -4101,7 +4201,7 @@ async fn a_reserve_that_cannot_be_read_leaves_the_child_to_wallet_coins_and_stay
     assert!(inputs.contains(&coin), "a wallet coin");
     assert!(!inputs.contains(&reserve.outpoint), "not the reserve");
     d.chain.mine_with(vec![parent, child]);
-    d.chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH);
+    d.chain.mine_blocks(FINAL_DEPTH);
     d.driver.tick(&mut 0).await;
     d.driver.tick(&mut 0).await;
     assert_eq!(
@@ -4637,7 +4737,7 @@ async fn the_sellers_redirect_goes_out_with_a_child_from_the_sellers_reserve() -
         state_of(&d.model),
         TradeState::TradeClosed(ClosureType::SellersRedirect)
     );
-    d.chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH - 2);
+    d.chain.mine_blocks(FINAL_DEPTH - 2);
     d.driver.tick(&mut 0).await;
     assert_eq!(
         reserve_holds(&d),
@@ -4660,7 +4760,7 @@ async fn a_peer_warning_alone_never_releases_the_reserve() -> Result<()> {
     let deposit = deposit_of(&trade)?;
     let d = driven(trade.buyer, &deposit, 0)?;
     d.chain.mine_with(vec![warning_tx]);
-    for _ in 0..protocol::chain_watch::FINAL_DEPTH * 2 {
+    for _ in 0..FINAL_DEPTH * 2 {
         d.driver.tick(&mut 0).await;
         // Empty blocks: the Redirect Tx the driver sends stays unconfirmed.
         d.chain.mine_with(vec![]);
@@ -5514,7 +5614,7 @@ async fn a_reorged_peer_warning_sets_the_reorged_error_state() -> Result<()> {
     );
     // Mined again and final: the error state ends.
     d.chain.mine_with(vec![warning_tx]);
-    d.chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH);
+    d.chain.mine_blocks(FINAL_DEPTH);
     d.driver.tick(&mut 0).await;
     assert_eq!(d.model.lock().expect("not poisoned").error_state(), None);
     Ok(())
@@ -5557,9 +5657,7 @@ async fn the_coins_of_a_dropped_cpfp_child_are_released_after_a_busy_wallet() ->
     d.driver.engine.enqueue(&entry)?;
     d.driver.tick(&mut 0).await;
     d.driver.engine.forget(parent.compute_txid());
-    d.wallet
-        .lock_failures
-        .store(1, std::sync::atomic::Ordering::SeqCst);
+    d.wallet.lock_failures.store(1, Ordering::SeqCst);
     d.driver.tick(&mut 0).await;
     assert!(
         d.wallet.wallet.lock().await.is_utxo_locked(coin),
@@ -5775,5 +5873,1147 @@ async fn a_seller_that_released_late_answers_the_buyers_warning_with_its_redirec
             "force_closed={force_closed}"
         );
     }
+    Ok(())
+}
+
+/// The seller of a trade with a signed Swap Tx, after F released at `released_tip` tips after
+/// the deposit block (`None`: a release stored without `t_F`), on a driver whose chain tip is the
+/// deposit block. Returns the driver, `h_D` and the Swap Tx.
+fn released_seller(released_after: Option<u32>) -> Result<(Driven, u32, Transaction)> {
+    let mut trade = trade_with_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.seller, &deposit, 0)?;
+    let h_d = d.chain.tip().height;
+    if let Some(after) = released_after {
+        lock_model(&d).record_release_tip(h_d + after);
+    }
+    Ok((d, h_d, swap_tx))
+}
+
+fn lock_model(d: &Driven) -> std::sync::MutexGuard<'_, TradeModel> {
+    d.model.lock().expect("not poisoned")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seller_with_no_g_sends_the_swap_tx_g_wait_blocks_after_f_and_closes_forced() -> Result<()>
+{
+    // ADR-0002 D4 zone A on regtest (t_cut = h_D + 3, g_wait 1): F at h_D, so the Swap Tx is due
+    // at h_D + 1. It is queued, then the trade closes as `CloseTrade` closes it.
+    let (d, _, swap_tx) = released_seller(Some(0))?;
+    let txid = swap_tx.compute_txid();
+    d.driver.tick(&mut 0).await;
+    assert!(!sent_txids(&d.chain).contains(&txid), "not due at h_D");
+    assert_eq!(lock_model(&d).state(), TradeState::SellerReadyToRelease);
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![txid], "due at h_D + 1");
+    assert!(d.driver.engine.queued(txid).is_some(), "queued until final");
+    assert_eq!(
+        lock_model(&d).state(),
+        TradeState::TradeClosed(ClosureType::Forced)
+    );
+    assert!(
+        lock_model(&d).open_swap_obligation().is_none(),
+        "the obligation is met"
+    );
+    d.chain.mine_with(vec![swap_tx]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![txid], "sent once");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seller_that_released_at_the_cutoff_sends_the_swap_tx_at_once() -> Result<()> {
+    // Zone B: F at t_cut = h_D + 3, the Swap Tx is due in the same sync.
+    let (d, _, swap_tx) = released_seller(Some(3))?;
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![swap_tx.compute_txid()]);
+    assert!(is_closed(&d.model));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_the_due_swap_tx_waits_for_the_grace_and_a_record_without_t_f_for_the_cutoff()
+-> Result<()> {
+    // F at h_D, first sync at h_D + 2 (a restart): due at min(t_cut, max(h_D + 1, h_D + 2 + 1)).
+    let (d, _, swap_tx) = released_seller(Some(0))?;
+    d.chain.mine_blocks(2);
+    d.driver.tick(&mut 0).await;
+    assert!(sent_txids(&d.chain).is_empty(), "the grace after a start");
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![swap_tx.compute_txid()]);
+    // Without t_F the Swap Tx is due at the cutoff only.
+    let (d, _, swap_tx) = released_seller(None)?;
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(2);
+    d.driver.tick(&mut 0).await;
+    assert!(sent_txids(&d.chain).is_empty(), "before t_cut");
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![swap_tx.compute_txid()]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seller_holding_g_or_whose_payout_is_spent_sends_no_swap_tx() -> Result<()> {
+    // G came in (committed by `CloseTrade` before its close failed, say): no obligation.
+    let mut trade = trade_with_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let sellers_share = *trade.seller.model.my_private_key_share_for_peer_output()?;
+    Trade::close_with(&mut trade.buyer, sellers_share)?;
+    let buyers_share = *trade.buyer.model.my_private_key_share_for_peer_output()?;
+    trade
+        .seller
+        .model
+        .set_peer_private_key_share_for_my_output(buyers_share)?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.seller, &deposit, 0)?;
+    d.chain.mine_blocks(4);
+    d.driver.tick(&mut 0).await;
+    assert!(
+        sent_txids(&d.chain).is_empty(),
+        "{:?}",
+        sent_txids(&d.chain)
+    );
+    assert_eq!(lock_model(&d).state(), TradeState::SellerReadyToRelease);
+
+    // The buyer's Warning Tx in a block spent SP: the Swap Tx has no input left.
+    let mut trade = trade_with_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let swap_txid = trade
+        .seller
+        .model
+        .swap_tx
+        .builder
+        .signed_tx()?
+        .compute_txid();
+    let warning_tx = trade
+        .buyer
+        .model
+        .buyer_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.seller, &deposit, 0)?;
+    let h_d = d.chain.tip().height;
+    lock_model(&d).record_release_tip(h_d);
+    d.chain.mine_with(vec![warning_tx]);
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    assert!(!sent_txids(&d.chain).contains(&swap_txid));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_due_swap_tx_whose_close_was_not_committed_closes_the_trade() -> Result<()> {
+    // A crash between the outbox entry and the close: the next run closes without a new send.
+    let (d, _, swap_tx) = released_seller(Some(0))?;
+    let txid = swap_tx.compute_txid();
+    d.driver.engine.enqueue(&crate::chain_engine::OutboxEntry {
+        trade_id: d.trade_id.clone(),
+        submission: chain::observe::Submission::Single(swap_tx),
+        parent_fee_rate: None,
+        package_fee: None,
+    })?;
+    d.driver.tick(&mut 0).await;
+    assert!(is_closed(&d.model));
+    assert!(d.driver.engine.queued(txid).is_some());
+    Ok(())
+}
+
+/// The packages `chain` was sent, as parent and child.
+fn sent_packages(chain: &chain::mock::MockChain) -> Vec<(Transaction, Transaction)> {
+    chain
+        .submissions()
+        .into_iter()
+        .filter_map(|s| match s {
+            chain::observe::Submission::Package { parent, child } => Some((parent, child)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Asserts that `child` spends the one output of `swap_tx`, the seller's own address, alone,
+/// and that the two pay exactly `floor` on the vbytes a node counts (ADR-0003 D4 (f)).
+fn assert_swap_child(
+    swap_tx: &Transaction,
+    sp_value: Amount,
+    child: &Transaction,
+    floor: FeeRate,
+) -> Result<()> {
+    let own = OutPoint::new(swap_tx.compute_txid(), 0);
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(inputs, vec![own], "the Swap Tx's own output funds it");
+    assert_eq!(child.version, Version::TWO, "as its parent");
+    let parent_fee = sp_value - swap_tx.output[0].value;
+    let child_fee = swap_tx.output[0].value - child.output.iter().map(|o| o.value).sum();
+    let package_vsize = swap_tx.vsize() as u64 + wallet::cpfp::child_weight(1).to_vbytes_ceil();
+    assert_eq!(
+        parent_fee + child_fee,
+        floor.fee_vb(package_vsize).context("no overflow")?,
+        "the package pays exactly the floor"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_swap_tx_below_the_relay_floor_goes_out_with_a_child_of_its_own_output() -> Result<()>
+{
+    // ADR-0002 D4 with ADR-0003 D4 (f): the Swap Tx is presigned with no anchor, but its one
+    // output is the seller's own address, so the driver bumps it with a child of that output
+    // when the relay floor is above its presigned rate.
+    let (d, _, swap_tx) = released_seller(Some(0))?;
+    let sp_value = lock_model(&d).my_swap_tx()?.1;
+    let floor = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 3);
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    let packages = sent_packages(&d.chain);
+    let [(parent, child)] = packages.as_slice() else {
+        anyhow::bail!("one package: {:?}", d.chain.submissions());
+    };
+    assert_eq!(*parent, swap_tx);
+    assert_swap_child(&swap_tx, sp_value, child, floor)?;
+    assert!(is_closed(&d.model));
+    let entry = d
+        .driver
+        .engine
+        .queued(swap_tx.compute_txid())
+        .context("queued")?;
+    assert!(matches!(
+        entry.submission,
+        chain::observe::Submission::Package { .. }
+    ));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_packages(&d.chain).len(), 1, "one child");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_swap_tx_child_leaves_the_sellers_held_reserve_alone() -> Result<()> {
+    // ADR-0002 D4 with ADR-0003 D4 (e): the Swap Tx child and the Redirect child share the
+    // wallet's coin selection. The seller's reserve, a confirmed coin of its wallet, stays for
+    // its Redirect Tx (a buyer's Warning Tx can still beat the Swap Tx): the Swap Tx child
+    // spends its own output only. That output always funds it alone, as the spend cap keeps the
+    // child's fee below its value and `plan_child` adds coins only when the parent's output falls
+    // short; so this outcome holds even if the reserve were offered, and the driver's choice not
+    // to offer it (`ChildParent::Swap`) and the lock on held coins (`wallet::cpfp` tests) are
+    // the guards for a parent output that could fall short.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    trade.release_swap_partial_signature()?;
+    trade.seller.model.compute_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+    let deposit = deposit_of(&trade)?;
+    trade.seller.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade
+        .seller
+        .model
+        .redirect_reserve()?
+        .context("a reserve")?;
+    let d = driven(trade.seller, &deposit, 0)?;
+    lock_model(&d).record_release_tip(d.chain.tip().height);
+    let sp_value = lock_model(&d).my_swap_tx()?.1;
+    let floor = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 3);
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    let packages = sent_packages(&d.chain);
+    let [(parent, child)] = packages.as_slice() else {
+        anyhow::bail!("one package: {:?}", d.chain.submissions());
+    };
+    assert_eq!(*parent, swap_tx);
+    assert!(
+        child
+            .input
+            .iter()
+            .all(|i| i.previous_output != reserve.outpoint),
+        "not the reserve"
+    );
+    assert_swap_child(&swap_tx, sp_value, child, floor)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swap_tx_queued_alone_gets_a_child_at_the_next_block_once_the_floor_is_above_it()
+-> Result<()> {
+    // The Swap Tx went out alone, as the floor was below its rate (or `CloseTrade` sent it), and
+    // the floor then rose: from the next block it is sent with a child, once, and none follows
+    // once it is in a block.
+    let (d, _, swap_tx) = released_seller(Some(0))?;
+    let sp_value = lock_model(&d).my_swap_tx()?.1;
+    d.driver.tick(&mut 0).await;
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![swap_tx.compute_txid()]);
+    assert!(sent_packages(&d.chain).is_empty(), "no floor, no child");
+    assert!(is_closed(&d.model));
+    // The floor rises, and the node drops the Swap Tx from its mempool.
+    let floor = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 3);
+    d.chain.set_relay_floor(Some(floor));
+    assert!(d.chain.evict(swap_tx.compute_txid()));
+    d.driver.tick(&mut 0).await;
+    assert!(sent_packages(&d.chain).is_empty(), "once per block");
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    let packages = sent_packages(&d.chain);
+    let [(parent, child)] = packages.as_slice() else {
+        anyhow::bail!("one package: {:?}", d.chain.submissions());
+    };
+    assert_eq!(*parent, swap_tx);
+    assert_swap_child(&swap_tx, sp_value, child, floor)?;
+    d.chain.mine_with(vec![swap_tx.clone(), child.clone()]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_packages(&d.chain).len(), 1, "none once in a block");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_swap_tx_that_loses_to_the_buyers_warning_is_answered_with_the_redirect_tx()
+-> Result<()> {
+    // INV-0002-08 zone C on the mock chain: the driver sent the due Swap Tx and closed the trade
+    // `Forced`, and the buyer's Warning Tx took SP first, also after the Swap Tx was in a block
+    // that a reorg undid. The seller, without the buyer's escrow key, answers with its Redirect
+    // Tx after the grace, and the trade closes on it.
+    for reorged in [false, true] {
+        let mut trade = trade_with_signed_swap_tx()?;
+        trade.seller.model.set_seller_ready_to_release()?;
+        let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+        let warning_tx = trade
+            .buyer
+            .model
+            .buyer_txs
+            .warning
+            .builder
+            .signed_tx()?
+            .clone();
+        let redirect_tx = trade
+            .seller
+            .model
+            .seller_txs
+            .redirect
+            .builder
+            .signed_tx()?
+            .clone();
+        let deposit = deposit_of(&trade)?;
+        let d = driven(trade.seller, &deposit, 0)?;
+        let h_d = d.chain.tip().height;
+        lock_model(&d).record_release_tip(h_d);
+        d.driver.tick(&mut 0).await;
+        d.chain.mine();
+        d.driver.tick(&mut 0).await;
+        assert_eq!(
+            sent_txids(&d.chain),
+            vec![swap_tx.compute_txid()],
+            "{reorged}"
+        );
+        assert_eq!(
+            state_of(&d.model),
+            TradeState::TradeClosed(ClosureType::Forced),
+            "{reorged}"
+        );
+        if reorged {
+            d.chain.mine_with(vec![swap_tx.clone()]);
+            d.driver.tick(&mut 0).await;
+            d.chain.disconnect(1);
+            assert!(d.chain.evict(swap_tx.compute_txid()));
+        }
+        d.chain.mine_with(vec![warning_tx.clone()]);
+        d.driver.tick(&mut 0).await;
+        d.chain.mine_with(vec![]);
+        d.driver.tick(&mut 0).await;
+        assert!(
+            sent_txids(&d.chain).contains(&redirect_tx.compute_txid()),
+            "reorged={reorged}: {:?}",
+            sent_txids(&d.chain)
+        );
+        d.chain.mine_with(vec![redirect_tx]);
+        d.driver.tick(&mut 0).await;
+        assert_eq!(
+            state_of(&d.model),
+            TradeState::TradeClosed(ClosureType::SellersRedirect),
+            "reorged={reorged}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_mined_between_a_regtest_release_and_g_makes_the_swap_tx_due() -> Result<()> {
+    // Zone A on regtest has one block of slack: F at h_D + 2, as the cooperative flows release,
+    // is due at t_cut = h_D + 3. A block mined before G arrives sends the Swap Tx, which pays SP
+    // to the seller's own address less its presigned fee, so the seller loses nothing; the
+    // regtest flows therefore mine no block between F and G.
+    let (d, h_d, swap_tx) = released_seller(Some(2))?;
+    d.chain.mine_blocks(2);
+    d.driver.tick(&mut 0).await;
+    assert!(sent_txids(&d.chain).is_empty(), "not due at h_D + 2");
+    assert_eq!(
+        crate::chain_driver::swap_due_tip(
+            &lock_model(&d),
+            d.driver.engine.subscribe(&d.trade_id).borrow().as_ref()
+        ),
+        h_d + 3
+    );
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![swap_tx.compute_txid()]);
+    let (_, sp_value) = lock_model(&d).my_swap_tx()?;
+    let fee = sp_value - swap_tx.output[0].value;
+    assert_eq!(
+        fee,
+        FEE_RATE * swap_tx.weight(),
+        "SP less the presigned fee"
+    );
+    let own = d
+        .wallet
+        .wallet
+        .lock()
+        .await
+        .wallet
+        .is_mine(swap_tx.output[0].script_pubkey.clone());
+    assert!(own, "to the seller's own wallet");
+    Ok(())
+}
+
+/// The maker of a trade whose Deposit Tx both signed and nobody published, on a driver whose
+/// wallet lock fails `lock_failures` times first, with the deposit clock started at the chain
+/// tip as `SignDepositTx` starts it. Returns the driver, the Deposit Tx and the clock start.
+fn unpublished_deposit_maker(lock_failures: u32) -> Result<(Driven, Transaction, u32)> {
+    let trade = Trade::set_up(false)?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven_on(trade.seller, None, lock_failures)?;
+    let start = d.chain.tip().height;
+    lock_model(&d).set_deposit_clock_for_test(Some(start));
+    Ok((d, deposit, start))
+}
+
+/// The value of our coin `coin` of the Deposit Tx, from its PSBT.
+fn deposit_coin_value(model: &TradeModel, coin: OutPoint) -> Result<Amount> {
+    let psbt = model.deposit_psbt()?;
+    let index = psbt
+        .unsigned_tx
+        .input
+        .iter()
+        .position(|i| i.previous_output == coin)
+        .context("a deposit input")?;
+    Ok(psbt.inputs[index]
+        .witness_utxo
+        .as_ref()
+        .context("its output")?
+        .value)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deposit_in_no_block_by_the_timeout_has_our_locked_inputs_reclaimed_once() -> Result<()> {
+    // ADR-0005 D7, regtest timeout 3 blocks: from the deadline the reclaim spends exactly our
+    // deposit inputs, which stay locked throughout, at the Deposit Tx's fee plus the increment on
+    // its own size, so it replaces a Deposit Tx in a mempool (BIP 125). A busy wallet delays it
+    // by one sync.
+    let (d, _, start) = unpublished_deposit_maker(1)?;
+    let coins = lock_model(&d).my_deposit_inputs()?;
+    assert_eq!(lock_model(&d).deposit_deadline(), Some(start + 3));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(2);
+    d.driver.tick(&mut 0).await;
+    assert!(sent_txids(&d.chain).is_empty(), "before the deadline");
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert!(sent_txids(&d.chain).is_empty(), "the wallet was busy");
+    d.driver.tick(&mut 0).await;
+    let submissions = d.chain.submissions();
+    let [submission] = submissions.as_slice() else {
+        anyhow::bail!("one reclaim, got {submissions:?}");
+    };
+    let reclaim = submission.main_tx().clone();
+    let spent: Vec<OutPoint> = reclaim.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(spent, coins, "exactly our deposit inputs");
+    assert_eq!(reclaim.output.len(), 1);
+    let (value, deposit_fee) = {
+        let model = lock_model(&d);
+        let value = coins
+            .iter()
+            .map(|c| deposit_coin_value(&model, *c))
+            .sum::<Result<Amount>>()?;
+        (value, model.deposit_fee()?.1.context("the deposit's fee")?)
+    };
+    // The deposit's fee plus 1 sat/vB on the reclaim's size, as a rate rounded up to whole
+    // sat/kwu, which the reclaim then pays on its weight.
+    let n = coins.len() as u64;
+    let vsize = wallet::reclaim::reclaim_weight(n).to_vbytes_ceil();
+    let needed = deposit_fee.to_sat() + vsize;
+    let rate = FeeRate::from_sat_per_kwu((needed * 1000).div_ceil(vsize * 4));
+    let fee = wallet::reclaim::reclaim_fee(n, rate).context("a fee")?;
+    assert_eq!(
+        reclaim.output[0].value,
+        value - fee,
+        "it replaces a deposit that pays {deposit_fee}"
+    );
+    {
+        let wallet = d.wallet.wallet.lock().await;
+        assert!(
+            coins.iter().all(|c| wallet.is_utxo_locked(*c)),
+            "never unlocked"
+        );
+    }
+    // Queued, it is not built again; mined and final, nothing more is sent.
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![reclaim.clone()]);
+    d.chain.mine_blocks(6);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![reclaim.compute_txid()]);
+    assert_eq!(lock_model(&d).state(), TradeState::Deposit);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deposit_once_in_a_block_stops_its_clock_for_good() -> Result<()> {
+    // The peer may act on a deposit it saw confirmed, so a reorg that takes it out after the
+    // deadline brings no reclaim: the stopped clock is stored, and never starts again.
+    let (d, deposit, _) = unpublished_deposit_maker(0)?;
+    d.chain.mine_with(vec![deposit.clone()]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(lock_model(&d).deposit_deadline(), None);
+    d.chain.disconnect(1);
+    assert!(d.chain.evict(deposit.compute_txid()));
+    d.chain.mine_blocks(5);
+    d.driver.tick(&mut 0).await;
+    assert!(
+        sent_txids(&d.chain).is_empty(),
+        "{:?}",
+        sent_txids(&d.chain)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taker_whose_published_deposit_stays_out_of_blocks_reclaims_and_stops_resending_it()
+-> Result<()> {
+    // ADR-0005 D7 for the taker: the Deposit Tx it published sits queued, below the relay floor,
+    // which is no reclaim before the deadline; from the deadline its own inputs are reclaimed and
+    // the Deposit Tx is no longer resubmitted.
+    let trade = Trade::set_up(false)?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven_on(trade.buyer, None, 0)?;
+    let start = d.chain.tip().height;
+    lock_model(&d).set_deposit_clock_for_test(Some(start));
+    let deposit_txid = deposit.compute_txid();
+    // Its fee is too low for the mempool, so no block takes it.
+    d.chain.set_below_floor(deposit_txid);
+    d.driver.engine.enqueue(&crate::chain_engine::OutboxEntry {
+        trade_id: d.trade_id.clone(),
+        submission: chain::observe::Submission::Single(deposit),
+        parent_fee_rate: None,
+        package_fee: None,
+    })?;
+    let coins = lock_model(&d).my_deposit_inputs()?;
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(2);
+    d.driver.tick(&mut 0).await;
+    assert!(
+        sent_txids(&d.chain).iter().all(|t| *t == deposit_txid),
+        "before the deadline"
+    );
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    let reclaims: Vec<Transaction> = d
+        .chain
+        .submissions()
+        .iter()
+        .map(|s| s.main_tx().clone())
+        .filter(|tx| tx.compute_txid() != deposit_txid)
+        .collect();
+    let [reclaim] = reclaims.as_slice() else {
+        anyhow::bail!("one reclaim, got {reclaims:?}");
+    };
+    let spent: Vec<OutPoint> = reclaim.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(spent, coins, "exactly the taker's deposit inputs");
+    assert!(
+        d.driver.engine.queued(deposit_txid).is_none(),
+        "no longer resubmitted"
+    );
+    assert!(d.driver.engine.is_queued(reclaim.compute_txid()));
+    Ok(())
+}
+
+/// What the deposit timeout of `d`'s trader, whose Deposit Tx nobody published, does at its
+/// deadline on a clock started at the chain tip: the txs sent, the status and the reclaim
+/// deadline.
+async fn at_the_deposit_deadline(d: &Driven) -> (Vec<Txid>, &'static str, Option<u32>) {
+    lock_model(d).set_deposit_clock_for_test(Some(d.chain.tip().height));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    let deadline = lock_model(d).reclaim_deadline();
+    (sent_txids(&d.chain), deposit_timeout_of(d), deadline)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_buyers_early_e_does_not_stop_the_sellers_reclaim_but_a_release_of_its_own_does()
+-> Result<()> {
+    // A buyer that withholds the Deposit Tx can send its partial Swap Tx signature (message E) at
+    // once, and SignSwapTx takes it with no check of the deposit (BT-01). The seller, moved to
+    // BuyerReadyToRelease by E alone, still reclaims at the deadline. A trader that moved the
+    // trade on by its own step keeps its inputs for the Deposit Tx and reports no timeout: the
+    // buyer that sent E, and the seller that released F.
+    let mut trade = Trade::set_up(false)?;
+    trade.release_swap_partial_signature()?;
+    assert_eq!(trade.seller.model.state(), TradeState::BuyerReadyToRelease);
+    let (sent, status, deadline) =
+        at_the_deposit_deadline(&driven_on(trade.seller, None, 0)?).await;
+    assert_eq!(sent.len(), 1, "the seller reclaims after E alone: {sent:?}");
+    assert_eq!(status, "RECLAIMING");
+    assert!(deadline.is_some());
+    let (sent, status, deadline) = at_the_deposit_deadline(&driven_on(trade.buyer, None, 0)?).await;
+    assert!(sent.is_empty(), "the buyer that sent E: {sent:?}");
+    assert_eq!((status, deadline), ("", None), "the buyer that sent E");
+
+    let mut trade = Trade::set_up(false)?;
+    trade.release_swap_partial_signature()?;
+    trade.seller.model.compute_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let (sent, status, deadline) =
+        at_the_deposit_deadline(&driven_on(trade.seller, None, 0)?).await;
+    assert!(sent.is_empty(), "the seller that released F: {sent:?}");
+    assert_eq!((status, deadline), ("", None), "the seller that released F");
+    Ok(())
+}
+
+/// `TradeStatus.depositTimeout` of `d`'s trade as `GetTradeStatus` reports it.
+fn deposit_timeout_of(d: &Driven) -> &'static str {
+    let status = d.driver.engine.subscribe(&d.trade_id).borrow().clone();
+    let queued = d.driver.engine.queued_for(&d.trade_id);
+    crate::chain_driver::deposit_timeout(&lock_model(d), status.as_ref(), &queued)
+}
+
+/// The one reclaim that `d`'s driver sent at the deadline of a clock started at its tip.
+async fn queued_reclaim(d: &Driven) -> Result<Transaction> {
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    let submissions = d.chain.submissions();
+    let [submission] = submissions.as_slice() else {
+        anyhow::bail!("one reclaim, got {submissions:?}");
+    };
+    let reclaim = submission.main_tx().clone();
+    assert!(d.driver.engine.is_queued(reclaim.compute_txid()));
+    assert_eq!(deposit_timeout_of(d), "RECLAIMING");
+    Ok(reclaim)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_deposit_input_spent_before_the_clock_started_leaves_our_reclaim_as_it_was()
+-> Result<()> {
+    // INV-0005-26 (a): a peer that double-spent its own deposit input before our clock started
+    // leaves a Deposit Tx that can never confirm. Our reclaim reads only our own inputs, so it
+    // goes as when nobody published: once, of exactly our coins, and reported RECLAIMING.
+    let trade = Trade::set_up(false)?;
+    let peer_coin = *trade
+        .buyer
+        .model
+        .my_deposit_inputs()?
+        .first()
+        .context("a peer deposit input")?;
+    let d = driven_on(trade.seller, None, 0)?;
+    let coins = lock_model(&d).my_deposit_inputs()?;
+    let double_spend = Transaction {
+        version: Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: peer_coin,
+            ..TxIn::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::new(),
+        }],
+    };
+    d.chain.mine_with(vec![double_spend]);
+    lock_model(&d).set_deposit_clock_for_test(Some(d.chain.tip().height));
+    let reclaim = queued_reclaim(&d).await?;
+    let spent: Vec<OutPoint> = reclaim.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(spent, coins, "exactly our deposit inputs");
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![reclaim.compute_txid()], "once");
+    assert_eq!(
+        deposit_timeout_of(&d),
+        "RECLAIMING",
+        "in a block, not final"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deposit_that_confirms_after_the_reclaim_was_queued_ends_the_timeout_without_a_second_reclaim()
+-> Result<()> {
+    // INV-0005-26 (c): the reclaim waits in the outbox and the taker's Deposit Tx wins the
+    // block. The clock stops, the status is empty again, no reclaim is built again, and the
+    // queued one leaves the outbox at that block, not only once the Deposit Tx is final
+    // (INV-0005-28).
+    let (d, deposit, _) = unpublished_deposit_maker(0)?;
+    let reclaim = queued_reclaim(&d).await?.compute_txid();
+    d.chain.mine_with(vec![deposit]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(lock_model(&d).deposit_deadline(), None, "the clock stopped");
+    assert_eq!(deposit_timeout_of(&d), "");
+    assert!(
+        !d.driver.engine.is_queued(reclaim),
+        "withdrawn at the Deposit Tx's first block"
+    );
+    d.chain.mine_blocks(5);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(sent_txids(&d.chain), vec![reclaim], "no second reclaim");
+    assert_eq!(deposit_timeout_of(&d), "");
+    Ok(())
+}
+
+/// How often `chain` was sent `txid`, alone or as a package's parent.
+fn submissions_of(chain: &chain::mock::MockChain, txid: Txid) -> usize {
+    chain
+        .submissions()
+        .iter()
+        .filter(|s| s.main_tx().compute_txid() == txid)
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deposit_that_a_reorg_returns_to_the_mempool_is_not_replaced_by_a_withdrawn_reclaim()
+-> Result<()> {
+    // INV-0005-28: the peer may act on a Deposit Tx in a block. Our reclaim, queued before, is
+    // withdrawn at that block, so after a reorg that puts the Deposit Tx back in the mempool no
+    // resubmitted reclaim replaces it there, and none is built again.
+    let (d, deposit, _) = unpublished_deposit_maker(0)?;
+    let reclaim = queued_reclaim(&d).await?.compute_txid();
+    d.chain.mine_with(vec![deposit.clone()]);
+    d.driver.tick(&mut 0).await;
+    assert!(!d.driver.engine.is_queued(reclaim), "withdrawn");
+    let sent = submissions_of(&d.chain, reclaim);
+    d.chain.disconnect(1);
+    assert!(d.chain.in_mempool(deposit.compute_txid()));
+    for _ in 0..3 {
+        d.chain.mine_with(vec![]);
+        d.driver.tick(&mut 0).await;
+    }
+    assert_eq!(submissions_of(&d.chain, reclaim), sent, "never sent again");
+    assert_eq!(sent_txids(&d.chain), vec![reclaim], "none built again");
+    assert!(d.chain.in_mempool(deposit.compute_txid()));
+    assert_eq!(lock_model(&d).deposit_deadline(), None);
+    assert_eq!(deposit_timeout_of(&d), "");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaim_that_a_reorg_takes_out_before_it_is_final_is_never_reported_reclaimed()
+-> Result<()> {
+    // `RECLAIMED` waits for FINAL_DEPTH: a reclaim five blocks deep that a reorg replaces by the
+    // Deposit Tx ends the timeout as a deposit that confirmed.
+    let (d, deposit, _) = unpublished_deposit_maker(0)?;
+    let reclaim = queued_reclaim(&d).await?;
+    d.chain.mine_with(vec![reclaim.clone()]);
+    d.chain.mine_blocks(4);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(deposit_timeout_of(&d), "RECLAIMING", "five blocks deep");
+    d.chain.disconnect(5);
+    assert!(d.chain.evict(reclaim.compute_txid()));
+    d.chain.mine_with(vec![deposit]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(deposit_timeout_of(&d), "");
+    d.chain.mine_blocks(6);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(deposit_timeout_of(&d), "");
+    assert_eq!(lock_model(&d).deposit_deadline(), None);
+    assert_eq!(
+        sent_txids(&d.chain),
+        vec![reclaim.compute_txid()],
+        "built once"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_between_queueing_the_reclaim_and_forgetting_the_deposit_tx_forgets_it_next_time()
+-> Result<()> {
+    // The taker's run queued its reclaim and stopped before the Deposit Tx left the outbox: the
+    // next sync past the deadline forgets the Deposit Tx and builds no second reclaim.
+    let trade = Trade::set_up(false)?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven_on(trade.buyer, None, 0)?;
+    let start = d.chain.tip().height;
+    lock_model(&d).set_deposit_clock_for_test(Some(start));
+    let deposit_txid = deposit.compute_txid();
+    d.chain.set_below_floor(deposit_txid);
+    let coins = lock_model(&d).my_deposit_inputs()?;
+    let reclaim = d
+        .wallet
+        .wallet
+        .lock()
+        .await
+        .build_reclaim_tx(&coins, FeeRate::from_sat_per_vb_u32(5))?;
+    for tx in [deposit, reclaim.clone()] {
+        d.driver.engine.enqueue(&crate::chain_engine::OutboxEntry {
+            trade_id: d.trade_id.clone(),
+            submission: chain::observe::Submission::Single(tx),
+            parent_fee_rate: None,
+            package_fee: None,
+        })?;
+    }
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    assert!(
+        d.driver.engine.queued(deposit_txid).is_none(),
+        "no longer resubmitted"
+    );
+    assert!(d.driver.engine.is_queued(reclaim.compute_txid()));
+    let built: BTreeSet<Txid> = d
+        .chain
+        .submissions()
+        .iter()
+        .map(|s| s.main_tx().compute_txid())
+        .filter(|txid| *txid != deposit_txid)
+        .collect();
+    assert_eq!(
+        built,
+        BTreeSet::from([reclaim.compute_txid()]),
+        "no second reclaim"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_swap_due_tip_is_g_wait_after_f_or_the_cutoff_while_the_obligation_is_open()
+-> Result<()> {
+    let (d, h_d, _) = released_seller(Some(0))?;
+    let status = || d.driver.engine.subscribe(&d.trade_id).borrow().clone();
+    d.driver.tick(&mut 0).await;
+    let tip = |m: &TradeModel| crate::chain_driver::swap_due_tip(m, status().as_ref());
+    assert_eq!(tip(&lock_model(&d)), h_d + 1);
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(tip(&lock_model(&d)), 0, "sent and closed");
+    let (d, h_d, _) = released_seller(None)?;
+    d.driver.tick(&mut 0).await;
+    let status = d.driver.engine.subscribe(&d.trade_id).borrow().clone();
+    assert_eq!(
+        crate::chain_driver::swap_due_tip(&lock_model(&d), status.as_ref()),
+        h_d + 3,
+        "a release without t_F is due at the cutoff"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deposit_timeout_status_goes_from_reclaiming_to_reclaimed() -> Result<()> {
+    use crate::chain_driver::deposit_timeout;
+    let (d, _, _) = unpublished_deposit_maker(0)?;
+    let timeout = || {
+        let status = d.driver.engine.subscribe(&d.trade_id).borrow().clone();
+        let queued = d.driver.engine.queued_for(&d.trade_id);
+        deposit_timeout(&lock_model(&d), status.as_ref(), &queued)
+    };
+    d.driver.tick(&mut 0).await;
+    assert_eq!(timeout(), "");
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(timeout(), "RECLAIMING");
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(timeout(), "RECLAIMING", "in a block, not final");
+    d.chain.mine_blocks(5);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(timeout(), "RECLAIMED");
+    Ok(())
+}
+
+/// The maker of a trade with Redirect reserves whose Deposit Tx both signed and nobody published,
+/// as [`unpublished_deposit_maker`], and its reserve.
+fn unpublished_deposit_maker_with_reserve(buyer_is_maker: bool) -> Result<(Driven, TxOutput)> {
+    let trade = Trade::set_up_with_reserves(buyer_is_maker, 1)?;
+    let maker = if buyer_is_maker {
+        trade.buyer
+    } else {
+        trade.seller
+    };
+    let reserve = maker.model.redirect_reserve()?.context("a reserve")?;
+    let d = driven_on(maker, None, 0)?;
+    let start = d.chain.tip().height;
+    lock_model(&d).set_deposit_clock_for_test(Some(start));
+    Ok((d, reserve))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_deposit_keeps_its_reserve_held_until_the_reclaim_is_final() -> Result<()> {
+    // ADR-0003 D4 (e) with ADR-0005 D7: the reserve is an output of a Deposit Tx that never
+    // confirms. The reclaim spends our deposit inputs only, the reserve stays held while the
+    // timeout is RECLAIMING, and the sync that sees the reclaim final (RECLAIMED: the deposit can
+    // never confirm) ends the hold, so no lock is left on a coin that will never exist.
+    for buyer_is_maker in [true, false] {
+        let (d, reserve) = unpublished_deposit_maker_with_reserve(buyer_is_maker)?;
+        let held = vec![(reserve.outpoint, d.trade_id.clone())];
+        let released = || lock_model(&d).redirect_reserve_released();
+        assert_eq!(reserve_holds(&d), held, "{buyer_is_maker}");
+        let reclaim = queued_reclaim(&d).await?;
+        let spent: Vec<OutPoint> = reclaim.input.iter().map(|i| i.previous_output).collect();
+        assert_eq!(
+            spent,
+            lock_model(&d).my_deposit_inputs()?,
+            "{buyer_is_maker}"
+        );
+        assert!(!spent.contains(&reserve.outpoint), "{buyer_is_maker}");
+        assert_eq!(reserve_holds(&d), held, "{buyer_is_maker}: reclaiming");
+        d.chain.mine_with(vec![reclaim]);
+        d.chain.mine_blocks(FINAL_DEPTH - 2);
+        d.driver.tick(&mut 0).await;
+        assert_eq!(deposit_timeout_of(&d), "RECLAIMING", "{buyer_is_maker}");
+        assert_eq!(reserve_holds(&d), held, "{buyer_is_maker}: not final");
+        assert!(!released(), "{buyer_is_maker}");
+        d.chain.mine();
+        d.driver.tick(&mut 0).await;
+        assert_eq!(deposit_timeout_of(&d), "RECLAIMED", "{buyer_is_maker}");
+        assert!(released(), "{buyer_is_maker}");
+        assert_eq!(reserve_holds(&d), vec![], "{buyer_is_maker}: final");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_final_reclaim_stores_the_reserve_release_before_a_busy_wallet_ends_the_hold()
+-> Result<()> {
+    // INV-0003-11 release order across the join: the sync that sees the reclaim final commits the
+    // released flag even when the wallet is busy, and the next sync ends the hold.
+    let (d, reserve) = unpublished_deposit_maker_with_reserve(true)?;
+    let reclaim = queued_reclaim(&d).await?;
+    d.chain.mine_with(vec![reclaim]);
+    d.chain.mine_blocks(FINAL_DEPTH - 1);
+    d.wallet.lock_failures.store(1, Ordering::SeqCst);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(deposit_timeout_of(&d), "RECLAIMED");
+    assert!(lock_model(&d).redirect_reserve_released(), "stored first");
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())],
+        "the wallet was busy"
+    );
+    d.driver.tick(&mut 0).await;
+    assert_eq!(reserve_holds(&d), vec![], "at the next sync");
+    Ok(())
+}
+
+/// A tx of someone else's that spends `coin`, as a peer that double-spends its deposit input.
+fn foreign_spend_of(coin: OutPoint) -> Transaction {
+    Transaction {
+        version: Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: coin,
+            ..TxIn::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: ScriptBuf::new(),
+        }],
+    }
+}
+
+/// The first deposit input of `trader`, the coin its peer sees as the peer's.
+fn first_deposit_input(trader: &Trader) -> Result<OutPoint> {
+    trader
+        .model
+        .my_deposit_inputs()?
+        .first()
+        .copied()
+        .context("a deposit input")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_final_spend_of_a_peer_deposit_input_ends_the_reserve_hold_in_every_state() -> Result<()>
+{
+    // ADR-0003 D4 (e) (4): once another tx spends a deposit input at FINAL_DEPTH the Deposit Tx
+    // can never confirm, so its reserve never exists, whatever the trade's state. The hold ends
+    // so also for a trader with no reclaim: one that moved the trade on by its own E or F, which
+    // keeps its inputs for the Deposit Tx (ADR-0005 D7), and a record without a deposit clock.
+    // A maker whose own reclaim still waits in the mempool ends it too: the timeout reads
+    // RECLAIMING, as RECLAIMED is the special case of our own inputs.
+    let mut cases = vec![];
+    let trade = Trade::set_up_with_reserves(false, 1)?;
+    let coin = first_deposit_input(&trade.buyer)?;
+    cases.push((
+        "a reclaiming seller",
+        trade.seller,
+        coin,
+        true,
+        "RECLAIMING",
+    ));
+    let trade = Trade::set_up_with_reserves(false, 1)?;
+    let coin = first_deposit_input(&trade.buyer)?;
+    cases.push(("a seller without a clock", trade.seller, coin, false, ""));
+    let mut trade = Trade::set_up_with_reserves(false, 1)?;
+    trade.release_swap_partial_signature()?;
+    let coin = first_deposit_input(&trade.seller)?;
+    cases.push(("the buyer after its E", trade.buyer, coin, true, ""));
+    let mut trade = Trade::set_up_with_reserves(false, 1)?;
+    trade.release_swap_partial_signature()?;
+    trade.seller.model.compute_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let coin = first_deposit_input(&trade.buyer)?;
+    cases.push(("the seller after its F", trade.seller, coin, true, ""));
+    for (case, trader, peer_coin, clock, timeout) in cases {
+        let reserve = trader.model.redirect_reserve()?.context("a reserve")?;
+        let d = driven_on(trader, None, 0)?;
+        let start = d.chain.tip().height;
+        lock_model(&d).set_deposit_clock_for_test(clock.then_some(start));
+        let held = vec![(reserve.outpoint, d.trade_id.clone())];
+        d.chain.mine_with(vec![foreign_spend_of(peer_coin)]);
+        for _ in 1..FINAL_DEPTH {
+            d.driver.tick(&mut 0).await;
+            assert_eq!(reserve_holds(&d), held, "{case}: not final");
+            // Empty blocks: a reclaim stays in the mempool.
+            d.chain.mine_with(vec![]);
+        }
+        d.driver.tick(&mut 0).await;
+        assert!(lock_model(&d).redirect_reserve_released(), "{case}");
+        assert_eq!(reserve_holds(&d), vec![], "{case}: final");
+        assert_eq!(deposit_timeout_of(&d), timeout, "{case}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_taker_whose_queued_deposit_timed_out_ends_its_reserve_hold_once_its_reclaim_is_final()
+-> Result<()> {
+    // ADR-0005 D7 for the taker: its queued Deposit Tx, below the relay floor, is forgotten for
+    // the reclaim at the deadline. The reserve, an output of that Deposit Tx, stays held while
+    // the reclaim is not final, and its hold ends once it is.
+    let trade = Trade::set_up_with_reserves(false, 1)?;
+    let deposit = deposit_of(&trade)?;
+    let deposit_txid = deposit.compute_txid();
+    let reserve = trade.buyer.model.redirect_reserve()?.context("a reserve")?;
+    let d = driven_on(trade.buyer, None, 0)?;
+    let start = d.chain.tip().height;
+    lock_model(&d).set_deposit_clock_for_test(Some(start));
+    d.chain.set_below_floor(deposit_txid);
+    d.driver.engine.enqueue(&crate::chain_engine::OutboxEntry {
+        trade_id: d.trade_id.clone(),
+        submission: chain::observe::Submission::Single(deposit),
+        parent_fee_rate: None,
+        package_fee: None,
+    })?;
+    let held = vec![(reserve.outpoint, d.trade_id.clone())];
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    let reclaims: Vec<Transaction> = d
+        .chain
+        .submissions()
+        .iter()
+        .map(|s| s.main_tx().clone())
+        .filter(|tx| tx.compute_txid() != deposit_txid)
+        .collect();
+    let [reclaim] = reclaims.as_slice() else {
+        anyhow::bail!("one reclaim, got {reclaims:?}");
+    };
+    assert!(d.driver.engine.queued(deposit_txid).is_none(), "forgotten");
+    assert_eq!(deposit_timeout_of(&d), "RECLAIMING");
+    assert_eq!(reserve_holds(&d), held, "reclaiming");
+    d.chain.mine_with(vec![reclaim.clone()]);
+    d.chain.mine_blocks(FINAL_DEPTH - 2);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(reserve_holds(&d), held, "not final");
+    assert!(!lock_model(&d).redirect_reserve_released());
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(deposit_timeout_of(&d), "RECLAIMED");
+    assert!(lock_model(&d).redirect_reserve_released());
+    assert_eq!(reserve_holds(&d), vec![], "final");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaim_that_a_reorg_takes_out_before_it_is_final_leaves_the_reserve_held() -> Result<()>
+{
+    // INV-0003-11 across the join: a reclaim five blocks deep that a reorg replaces by the
+    // Deposit Tx releases nothing, and the reserve, now a real coin of the confirmed Deposit Tx,
+    // stays held for the Redirect Tx also once the Deposit Tx is final.
+    let trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.context("a reserve")?;
+    let d = driven_on(trade.buyer, None, 0)?;
+    let start = d.chain.tip().height;
+    lock_model(&d).set_deposit_clock_for_test(Some(start));
+    let held = vec![(reserve.outpoint, d.trade_id.clone())];
+    let reclaim = queued_reclaim(&d).await?;
+    d.chain.mine_with(vec![reclaim.clone()]);
+    d.chain.mine_blocks(FINAL_DEPTH - 2);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(deposit_timeout_of(&d), "RECLAIMING", "not final");
+    assert_eq!(reserve_holds(&d), held, "not final");
+    d.chain.disconnect(FINAL_DEPTH - 1);
+    assert!(d.chain.evict(reclaim.compute_txid()));
+    d.chain.mine_with(vec![deposit]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(deposit_timeout_of(&d), "");
+    assert_eq!(reserve_holds(&d), held, "the Deposit Tx won");
+    d.chain.mine_blocks(FINAL_DEPTH);
+    d.driver.tick(&mut 0).await;
+    assert!(!lock_model(&d).redirect_reserve_released());
+    assert_eq!(reserve_holds(&d), held, "the Deposit Tx is final");
+    Ok(())
+}
+
+#[test]
+fn a_peer_that_overstates_its_deposit_inputs_cannot_raise_the_fee_a_reclaim_outbids() -> Result<()>
+{
+    // The peer declares the amounts of its own deposit inputs. An honest Deposit Tx pays the
+    // agreed rate, which the bound covers; one whose declared inputs imply a higher fee is
+    // capped at the bound, so our reclaim never outbids more than an honest Deposit Tx pays.
+    let mut trade = Trade::set_up(false)?;
+    let model = &mut trade.seller.model;
+    let (rate, fee) = model.deposit_fee()?;
+    let mut psbt = model.deposit_psbt()?.clone();
+    let honest = psbt.fee()?;
+    assert_eq!(fee, Some(honest), "an honest deposit is not capped");
+    let bound = super::deposit_fee_bound(&psbt, rate).context("a bound")?;
+    assert!(
+        honest <= bound
+            && bound - honest
+                < rate
+                    .fee_wu(bdk_wallet::bitcoin::Weight::from_wu(1_000))
+                    .context("fee")?
+    );
+    let peers = model.my_deposit_inputs()?;
+    let index = psbt
+        .unsigned_tx
+        .input
+        .iter()
+        .position(|i| !peers.contains(&i.previous_output))
+        .context("a buyer's input")?;
+    let output = psbt.inputs[index]
+        .witness_utxo
+        .as_mut()
+        .context("its output")?;
+    output.value += Amount::from_btc(1.0)?;
+    assert_eq!(psbt.fee()?, honest + Amount::from_btc(1.0)?);
+    assert_eq!(
+        super::deposit_fee_bound(&psbt, rate),
+        Some(bound),
+        "amounts change no weight"
+    );
+    // The model whose merged PSBT carries the overstated amount outbids the bound, not them.
+    let mut parts = model.deposit_tx.builder.to_parts();
+    parts.psbt = Some(psbt);
+    model.deposit_tx.builder = DepositTxBuilder::from_parts(parts);
+    assert_eq!(model.deposit_fee()?, (rate, Some(bound)));
     Ok(())
 }

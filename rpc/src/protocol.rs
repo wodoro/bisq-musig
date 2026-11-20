@@ -98,6 +98,11 @@ pub struct TradeModel {
     redirect_receiver_bound: Option<u32>,
     /// Set once INV-0003-11 lets the reserve go, and committed before the wallet's hold ends.
     redirect_reserve_released: bool,
+    /// The start of the deposit timeout (ADR-0005 D7): the tip at which the Deposit Tx was
+    /// signed, until the chain driver sees it in a block. Never set again once cleared.
+    deposit_clock: Option<u32>,
+    /// `t_F` of ADR-0002 D4, the seller's only: the tip at which it released message F.
+    released_tip: Option<u32>,
 }
 
 /// The fee rates the two traders negotiated (ADR-0003 D2): the taker's ranges, which the taker's
@@ -295,6 +300,23 @@ macro_rules! access {
     };
 }
 
+/// The most a Deposit Tx of `psbt` pays at the agreed `rate` when each half pays its share, as
+/// the merge checks: the rate on its signed weight with the heaviest witness a deposit input may
+/// have (P2WPKH, 107 wu), plus a satoshi of rounding per half. The peer declares the amounts of its
+/// inputs and may overpay, so a reclaim that replaces the Deposit Tx outbids at most this, and a
+/// peer cannot make it burn our coins in fees.
+fn deposit_fee_bound(psbt: &Psbt, rate: FeeRate) -> Option<Amount> {
+    const SEGWIT_MARKER_AND_FLAG: Weight = Weight::from_wu(2);
+    const MAX_INPUT_WITNESS: Weight = Weight::from_wu(107);
+    let inputs = u64::try_from(psbt.unsigned_tx.input.len()).ok()?;
+    let weight = psbt
+        .unsigned_tx
+        .weight()
+        .checked_add(SEGWIT_MARKER_AND_FLAG)?
+        .checked_add(MAX_INPUT_WITNESS.checked_mul(inputs)?)?;
+    rate.fee_wu(weight)?.checked_add(Amount::from_sat(2))
+}
+
 impl TradeModel {
     pub fn new(trade_id: String, my_role: Role, network: Network) -> Self {
         Self::with_profile(trade_id, my_role, network, timelocks::profile(network))
@@ -340,6 +362,8 @@ impl TradeModel {
             fee_agreement: None,
             redirect_receiver_bound: None,
             redirect_reserve_released: false,
+            deposit_clock: None,
+            released_tip: None,
         };
         for txs in [&mut trade_model.buyer_txs, &mut trade_model.seller_txs] {
             txs.warning.builder.set_lock_time(timelocks.warning_lock_time());
@@ -399,6 +423,163 @@ impl TradeModel {
     /// Records the wallet tip at `InitTrade`, see [`Self::start_height`].
     pub const fn set_start_height(&mut self, height: u32) {
         self.start_height = height;
+    }
+
+    /// Our own coins among [`Self::deposit_inputs`], those of our half-deposit PSBT.
+    pub fn my_deposit_inputs(&self) -> Result<Vec<OutPoint>> {
+        let builder = &self.deposit_tx.builder;
+        let half = if self.am_buyer() {
+            builder.buyers_half_psbt()?
+        } else {
+            builder.sellers_half_psbt()?
+        };
+        Ok(half
+            .unsigned_tx
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .collect())
+    }
+
+    /// What [`Self::my_deposit_inputs`] are worth, from our half-deposit PSBT. Every own input
+    /// carries its `witness_utxo`, as the wallet signs it as a P2TR input, which commits to every
+    /// spent output (BIP 341): one without it is a malformed record, and the deposit timeout then
+    /// reclaims nothing and warns at each sync.
+    pub fn my_deposit_inputs_value(&self) -> Result<Amount> {
+        let builder = &self.deposit_tx.builder;
+        let half = if self.am_buyer() {
+            builder.buyers_half_psbt()?
+        } else {
+            builder.sellers_half_psbt()?
+        };
+        half.inputs.iter().try_fold(Amount::ZERO, |sum, input| {
+            let value = input
+                .witness_utxo
+                .as_ref()
+                .ok_or(ProtocolErrorKind::MalformedPreparedTx("own half deposit"))?
+                .value;
+            sum.checked_add(value)
+                .ok_or(ProtocolErrorKind::OutOfBounds("own deposit inputs"))
+        })
+    }
+
+    /// The agreed rate and the fee of the Deposit Tx, which a reclaim of its inputs must beat
+    /// to replace it (BIP 125), at most [`deposit_fee_bound`]. The fee is `None` if a PSBT input
+    /// lacks its output.
+    pub fn deposit_fee(&self) -> Result<(FeeRate, Option<Amount>)> {
+        let builder = &self.deposit_tx.builder;
+        let rate = *builder.fee_rate()?;
+        let psbt = builder.psbt()?;
+        let fee = psbt.fee().ok().zip(deposit_fee_bound(psbt, rate));
+        Ok((rate, fee.map(|(fee, bound)| fee.min(bound))))
+    }
+
+    /// Stops the deposit timeout for good, once the Deposit Tx was in a block: from then on the
+    /// peer may act on it, so its inputs are never reclaimed. Whether the clock ran.
+    pub const fn stop_deposit_clock(&mut self) -> bool {
+        self.deposit_clock.take().is_some()
+    }
+
+    /// The first tip at which the Deposit Tx timed out, while the clock runs.
+    pub const fn deposit_deadline(&self) -> Option<u32> {
+        match self.deposit_clock {
+            Some(start) => {
+                Some(start.saturating_add(timelocks::deposit_timeout_blocks(self.network)))
+            }
+            None => None,
+        }
+    }
+
+    /// [`Self::deposit_deadline`] while the timeout reclaims our inputs in the trade's state,
+    /// which is while we released nothing since the Deposit Tx was signed: in `Deposit`, or as a
+    /// seller in `BuyerReadyToRelease`, which only the buyer's partial Swap Tx signature (message
+    /// E) moves it to. A buyer that withholds the Deposit Tx may send E, and no step checks the
+    /// deposit's confirmation first (BT-01), so E alone must not end the timeout. A trade we moved
+    /// on ourselves (our own E or F, a Custom Payout, our Warning Tx) keeps its inputs for the
+    /// Deposit Tx.
+    pub fn reclaim_deadline(&self) -> Option<u32> {
+        let reclaims = match self.state {
+            TradeState::Deposit => true,
+            TradeState::BuyerReadyToRelease => !self.am_buyer(),
+            _ => false,
+        };
+        self.deposit_deadline().filter(|_| reclaims)
+    }
+
+    /// Sets the deposit clock as a signed trade's record would hold it.
+    #[cfg(test)]
+    pub(crate) const fn set_deposit_clock_for_test(&mut self, start: Option<u32>) {
+        self.deposit_clock = start;
+    }
+
+    /// Whether [`Self::start_deposit_clock`] would start the clock, so the step needs a tip.
+    pub const fn deposit_clock_due(&self) -> bool {
+        matches!(self.state, TradeState::Init)
+    }
+
+    /// Starts the deposit timeout at `tip` (ADR-0005 D7), in the step that signs the Deposit Tx:
+    /// only before it is signed, so a clock that stopped never runs again.
+    pub const fn start_deposit_clock(&mut self, tip: u32) {
+        if matches!(self.state, TradeState::Init) {
+            self.deposit_clock = Some(tip);
+        }
+    }
+
+    /// Records `t_F` at `tip` for the seller (ADR-0002 D4). Write-once: a retried release keeps
+    /// the first tip, so a retry never postpones the Swap Tx.
+    pub const fn record_release_tip(&mut self, tip: u32) {
+        if !self.am_buyer() && self.released_tip.is_none() {
+            self.released_tip = Some(tip);
+        }
+    }
+
+    /// `t_F`, see [`Self::record_release_tip`].
+    pub const fn released_tip(&self) -> Option<u32> {
+        self.released_tip
+    }
+
+    /// The seller's signed Swap Tx, whatever the trade's state, and the value of SP that it
+    /// spends: what a CPFP child of a queued Swap Tx is built from.
+    pub fn my_swap_tx(&self) -> Result<(&Transaction, Amount)> {
+        if self.am_buyer() {
+            return Err(ProtocolErrorKind::AccessDenied);
+        }
+        let builder = &self.swap_tx.builder;
+        Ok((builder.signed_tx()?, builder.input()?.prevout.value))
+    }
+
+    /// The seller's signed Swap Tx while its obligation is open (ADR-0002 D4): F was released and
+    /// no G received, so the chain driver sends it once [`timelocks::swap_due`].
+    pub fn open_swap_obligation(&self) -> Option<&Transaction> {
+        if self.am_buyer()
+            || self.state != TradeState::SellerReadyToRelease
+            || self.peer_private_key_share_for_my_output().is_some()
+        {
+            return None;
+        }
+        self.swap_tx.builder.signed_tx().ok()
+    }
+
+    /// The tip from which the open Swap Tx obligation is due with the Deposit Tx at
+    /// `deposit_height`, with no restart since F; `None` without an open obligation.
+    pub fn swap_due_tip(&self, deposit_height: u32) -> Option<u32> {
+        self.open_swap_obligation()?;
+        Some(timelocks::swap_due_tip(
+            &self.timelocks,
+            &self.timing,
+            deposit_height,
+            self.released_tip,
+            0,
+        ))
+    }
+
+    /// The seller's forced close as the chain driver sends its due Swap Tx, which it has queued
+    /// already: the close `CloseTrade` makes without a share. A G that comes in later is
+    /// committed by `CloseTrade` all the same, but the trade stays `Forced`.
+    pub fn close_on_swap_due(&mut self) -> Result<bool> {
+        self.open_swap_obligation()
+            .ok_or(ProtocolErrorKind::AccessDenied)?;
+        self.update_state(TradeState::TradeClosed(ClosureType::Forced))
     }
 
     pub const fn am_buyer(&self) -> bool {
@@ -568,6 +749,11 @@ impl TradeModel {
         let held = self.redirect_reserve_held();
         self.redirect_reserve_released |= held;
         held
+    }
+
+    /// Undoes [`Self::release_redirect_reserve`] whose commit failed.
+    pub const fn undo_redirect_reserve_release(&mut self) {
+        self.redirect_reserve_released = false;
     }
 
     pub fn redirection_amount_msat(&self) -> Result<u64> {
@@ -1234,8 +1420,12 @@ impl TradeModel {
         self.penalty_tx.input_sig_ctx.ensure_secret_nonce_used()?;
         // INV-0003-11: the reserve is held before our Deposit Tx signature, so from the moment
         // the deposit can confirm no other spend of the wallet can take it. A wallet that cannot
-        // hold it refuses the trade here, before the deposit is signed.
-        if let Some(reserve) = self.redirect_reserve()? {
+        // hold it refuses the trade here, before the deposit is signed. A retried signature after
+        // the release takes no hold again, as nothing would end it.
+        if let Some(reserve) = self
+            .redirect_reserve()?
+            .filter(|_| !self.redirect_reserve_released)
+        {
             wallet.reserve_utxos(&self.trade_id, &[reserve.outpoint])?;
         }
         // Now sign the Deposit Tx. It is CRITICAL that we don't share the PSBT or signed tx until
@@ -1793,17 +1983,14 @@ impl TradeModel {
         self.update_state(TradeState::BuyerReadyToRelease)
     }
 
+    /// The seller's release of F. A release past `t_cut` is allowed (zones B and C of ADR-0002
+    /// D4): the chain driver then sends the Swap Tx at once, as it does `g_wait` blocks after an
+    /// earlier release that no G followed ([`Self::open_swap_obligation`]). Such a late release
+    /// can lose the seller's funds: the Swap Tx then races the buyer's Warning Tx, and a Warning
+    /// Tx that wins is answered only with the seller's Redirect Tx (INV-0001-21 (b)), which pays
+    /// the escrow to the redirection receivers, not to the seller, as the seller holds no Penalty
+    /// Tx before G. bisq2 warns before such a release (mainnet release gate in `server.rs`).
     pub fn set_seller_ready_to_release(&mut self) -> Result<bool> {
-        // A late release, near or after the end of the buyer's Warning lock, lets an unresponsive
-        // buyer's Warning Tx beat the seller's Swap Tx while the seller holds no Penalty Tx. The
-        // seller then lacks the escrow key, so the chain driver answers that Warning Tx with the
-        // seller's presigned Redirect Tx (INV-0001-21 (b)), which burns the buyer's side but does
-        // not return the seller's funds.
-        // TODO(RP-07, ADR-0002 D4): a release past t_cut is allowed (zones B and C) with the Swap
-        //  Tx due at once, but the daemon derives no `swap_due` and sends no Swap Tx when it is
-        //  due (ADR-0005 D7): the window from F to G is the client's to keep short, and until
-        //  then a late release can lose the seller's funds.
-
         // Regardless of role, make sure we have the Swap Tx final signature before proceeding:
         self.swap_tx.builder.signed_tx()?;
         self.update_state(TradeState::SellerReadyToRelease)

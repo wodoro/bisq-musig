@@ -30,6 +30,10 @@ use crate::protocol::{
 };
 use crate::trade_wallet::TradeWallet;
 
+mod timeouts;
+
+pub(crate) use timeouts::{deposit_timeout, swap_due_tip};
+
 // The driver answers a peer's Warning Tx; `protocol::state` keeps the flag false while a gap of
 // INV-0001-21 is known, so a gap that opens again fails the build here.
 const _: () = assert!(
@@ -55,7 +59,8 @@ pub struct ChainDriver {
 }
 
 /// What the driver keeps between syncs within one run. None of it is needed after a restart:
-/// the obligations are in the chain, the trade store and the outbox.
+/// the obligations are in the chain, the trade store and the outbox. Each map holds at most one
+/// entry per trade tracked in the run and keeps it until the process ends.
 #[derive(Default)]
 pub(crate) struct DriverMemory(Mutex<Memory>);
 
@@ -72,6 +77,8 @@ struct Memory {
     /// The tip at which a trade's queued Redirect Tx, alone or in a package, was last looked at
     /// for a new child.
     redirect_child_at: BTreeMap<String, u32>,
+    /// The tip at which a trade's Swap Tx, queued alone, was last looked at for a child.
+    swap_child_at: BTreeMap<String, u32>,
     /// The tip at which a trade's Redirect Tx last got a CPFP child, the start of its interval.
     redirect_child_built_at: BTreeMap<String, u32>,
     /// The wallet coins of each queued CPFP child, by the txid of its entry.
@@ -194,31 +201,24 @@ impl ChainDriver {
         }
     }
 
-    /// The closures and answers that `status` calls for (ADR-0005 D7). Each is derived from the
-    /// chain and the model as they are now, so one that fails is taken again at the next sync,
-    /// also after a restart.
-    async fn act(&self, trade_id: &str, status: &TradeChainStatus, mut market: Market) {
+    /// The closures, answers and due txs that `status` calls for (ADR-0005 D7). Each is derived
+    /// from the chain and the model as they are now, so one that fails is taken again at the next
+    /// sync, also after a restart.
+    async fn act(&self, trade_id: &str, status: &TradeChainStatus, market: Market) {
         if let Some(swap) = swap_to_close_on(status) {
             self.close_on_swap(trade_id, &swap.tx).await;
         }
         let Some(model) = self.trade_models.get_trade_model(trade_id) else {
             return;
         };
-        // The floor of a resumed own Warning Tx, read with no trade locked.
-        if market.relay_floor.is_none()
-            && model
-                .lock()
-                .is_ok_and(|m| m.posted_my_warning_tx() && !payout_spent(status))
-        {
-            market.relay_floor = self.engine.relay_floor().await;
-        }
+        let market = self.market_of(trade_id, &model, status, market).await;
         let start_tip = *self
             .memory
             .lock()
             .start_tip
             .get_or_insert(status.tip_height);
         let degraded = self.durable.is_degraded(trade_id);
-        let (entry, reserve_released) = {
+        let (entry, reclaim, reserve_released) = {
             let Ok(mut model) = model.lock() else {
                 warn!(
                     trade_id,
@@ -243,15 +243,14 @@ impl ChainDriver {
                 degraded,
                 queued: &queued,
             };
-            let entry = match self.next_tx(&model, &facts) {
-                Ok(next) => next,
-                Err(e) => {
-                    warn!(trade_id, error = %e, "The trade's next tx cannot be built; retrying.");
-                    None
-                }
-            };
-            (entry, reserve_released)
+            let reclaim = timeouts::due_reclaim(&model, &facts);
+            let next = self.due_tx(&mut model, &facts);
+            (next, reclaim, reserve_released)
         };
+        // A reclaim is built with no trade locked, as the wallet is locked first.
+        if let Some(reclaim) = reclaim {
+            self.on_reclaim(trade_id, reclaim).await;
+        }
         if reserve_released {
             self.release_reserve_hold(trade_id).await;
         }
@@ -261,12 +260,12 @@ impl ChainDriver {
         trade_id.clone_into(&mut next.entry.trade_id);
         if let Some(child_for) = next.child.take() {
             let attached = self.attach_child(trade_id, &mut next, &child_for).await;
-            if attached {
+            if attached && matches!(child_for.parent, ChildParent::Redirect { .. }) {
                 self.memory
                     .lock()
                     .redirect_child_built_at
                     .insert(trade_id.to_owned(), status.tip_height);
-            } else if child_for.replaces.is_some() {
+            } else if child_for.replaces().is_some() {
                 // The queued package stays as it is: the parent alone would take its place.
                 return;
             }
@@ -303,8 +302,52 @@ impl ChainDriver {
         }
     }
 
+    /// The tx the trade sends at this sync: a due Swap Tx or a child for one queued alone, else
+    /// the answer of [`Self::next_tx`].
+    fn due_tx(&self, model: &mut TradeModel, facts: &Facts<'_>) -> Option<NextTx> {
+        let swap = self
+            .due_swap(model, facts)
+            .or_else(|| self.queued_swap_child(model, facts));
+        swap.or_else(|| match self.next_tx(model, facts) {
+            Ok(next) => next,
+            Err(e) => {
+                warn!(trade_id = model.trade_id(), error = %e, "The trade's next tx cannot be built; retrying.");
+                None
+            }
+        })
+    }
+
+    /// `market` with what the trade needs besides, read with no trade locked: the floor of a
+    /// resumed own Warning Tx, and the market of a due or queued Swap Tx, which may need a child.
+    async fn market_of(
+        &self,
+        trade_id: &str,
+        model: &Mutex<TradeModel>,
+        status: &TradeChainStatus,
+        mut market: Market,
+    ) -> Market {
+        if market.relay_floor.is_none()
+            && model
+                .lock()
+                .is_ok_and(|m| m.posted_my_warning_tx() && !payout_spent(status))
+        {
+            market.relay_floor = self.engine.relay_floor().await;
+        }
+        if market.estimate.is_none() && market.relay_floor.is_none() {
+            let queued = self.engine.queued_for(trade_id);
+            if model
+                .lock()
+                .is_ok_and(|m| timeouts::swap_wants_market(&m, status, &queued))
+            {
+                market = self.market().await;
+            }
+        }
+        market
+    }
+
     /// Moves the model by the confirmed spends of `status` and commits it: the peer's Warning
-    /// Tx, a closure on an escrow, and the error state of a reorg (ADR-0004 D6).
+    /// Tx, a closure on an escrow, the end of the deposit timeout, and the error state of a reorg
+    /// (ADR-0004 D6).
     fn record_facts(
         &self,
         model: &mut TradeModel,
@@ -325,6 +368,10 @@ impl ChainDriver {
                 (WatchedOutput::Escrow(_), class) => model.close_on_escrow_spend(class)?,
                 _ => false,
             };
+        }
+        // The deposit timeout ends for good with the Deposit Tx's first block (ADR-0005 D7).
+        if status.deposit.confirmations >= TRIGGER_DEPTH {
+            changed |= model.stop_deposit_clock();
         }
         let (reorged, seen) = self.check_reorg(model, status);
         if changed || reorged {
@@ -373,7 +420,12 @@ impl ChainDriver {
             return Ok(());
         }
         model.release_redirect_reserve();
-        self.durable.finish(model, Ok(()))?;
+        if let Err(e) = self.durable.finish(model, Ok(())) {
+            // A failed commit reloads the record, which puts the flag back unless the record no
+            // longer loads; the hold then must not end on a flag that is not stored.
+            model.undo_redirect_reserve_release();
+            return Err(e);
+        }
         info!(trade_id = model.trade_id(), coin = %reserve.outpoint, "The Redirect reserve is no longer needed.");
         Ok(())
     }
@@ -397,6 +449,7 @@ impl ChainDriver {
         match wallet.release_utxos(trade_id) {
             Ok(coins) => {
                 for coin in coins {
+                    // The regtest test of the deposit timeout waits for this text.
                     info!(trade_id, %coin, "Redirect reserve released.");
                 }
                 self.memory
@@ -726,15 +779,18 @@ impl ChainDriver {
                     })
                 })
                 .transpose()?;
+            let reserve_rate = fees::reserve_fee_rate(model.prepared_fee_rate()?);
+            let reserve = held_reserve(model).map(|outpoint| ReserveFunding {
+                outpoint,
+                rate: reserve_rate,
+                relay_floor: facts.relay_floor,
+            });
             next.child = Some(ChildFor {
                 own_vout: model.my_redirect_anchor_vout()?,
                 parent_fee,
                 target,
                 max_package_fee: fees::bump_spend_cap(spent),
-                reserve: held_reserve(model),
-                reserve_rate: fees::reserve_fee_rate(model.prepared_fee_rate()?),
-                relay_floor: facts.relay_floor,
-                replaces,
+                parent: ChildParent::Redirect { reserve, replaces },
             });
         }
         Ok(Some(next))
@@ -762,15 +818,16 @@ impl ChainDriver {
         };
         let parent = next.entry.submission.main_tx().clone();
         let mut fundings = vec![];
-        if let Some(reserve) = child_for.reserve {
-            fundings.push((CpfpFunding::Reserve(reserve), child_for.target));
+        let reserve = child_for.reserve();
+        if let Some(reserve) = reserve {
+            fundings.push((CpfpFunding::Reserve(reserve.outpoint), child_for.target));
         }
         fundings.push((CpfpFunding::WalletCoins, child_for.target));
-        if let Some(reserve) = child_for.reserve {
-            let floor = child_for.relay_floor;
-            let sized = floor.map_or(child_for.reserve_rate, |f| child_for.reserve_rate.max(f));
+        if let Some(reserve) = reserve {
+            let floor = reserve.relay_floor;
+            let sized = floor.map_or(reserve.rate, |f| reserve.rate.max(f));
             for rate in [Some(sized), floor].into_iter().flatten() {
-                let funding = (CpfpFunding::Reserve(reserve), rate);
+                let funding = (CpfpFunding::Reserve(reserve.outpoint), rate);
                 if rate < child_for.target && fundings.last() != Some(&funding) {
                     fundings.push(funding);
                 }
@@ -786,7 +843,7 @@ impl ChainDriver {
                 target,
                 funding,
                 max_package_fee: child_for.max_package_fee,
-                replaces: child_for.replaces.as_ref().map(|old| &old.tx),
+                replaces: child_for.replaces().map(|old| &old.tx),
             };
             match wallet.build_cpfp_child(&request) {
                 Ok(child) => {
@@ -813,17 +870,18 @@ impl ChainDriver {
             .map(|i| i.previous_output)
             .filter(|o| o.txid != parent_txid)
             .collect();
-        let replaced = child_for.replaces.as_ref().map(|old| cpfp::Replaced {
+        let replaced = child_for.replaces().map(|old| cpfp::Replaced {
             fee: old.fee,
             weight: old.tx.weight(),
         });
         next.entry.package_fee = cpfp::package_fee(&request, &child, replaced).ok();
+        // Only a Redirect Tx has a reserve or a queued child to replace.
         next.what = match (request.funding, replaced) {
             (CpfpFunding::Reserve(_), None) => "Redirect Tx with a CPFP child from its reserve",
             (CpfpFunding::Reserve(_), Some(_)) => {
                 "Redirect Tx with a new CPFP child from its reserve"
             }
-            (_, None) => "Redirect Tx with a CPFP child",
+            (_, None) => child_for.what(),
             (_, Some(_)) => "Redirect Tx with a new CPFP child",
         };
         next.entry.submission = Submission::Package { parent, child };
@@ -1142,15 +1200,53 @@ struct ChildFor {
     parent_fee: Amount,
     target: FeeRate,
     max_package_fee: Amount,
-    /// The trade's held Redirect reserve, the first funding to try.
-    reserve: Option<OutPoint>,
+    parent: ChildParent,
+}
+
+/// The tx a CPFP child bumps, with what only a Redirect Tx child has.
+enum ChildParent {
+    Redirect {
+        /// The trade's held Redirect reserve, the first funding to try.
+        reserve: Option<ReserveFunding>,
+        /// The child of the queued package that this one replaces.
+        replaces: Option<QueuedChild>,
+    },
+    /// The seller's Swap Tx, whose child takes wallet coins only.
+    Swap,
+}
+
+/// A held Redirect reserve and the rates it funds a child at besides the target.
+struct ReserveFunding {
+    outpoint: OutPoint,
     /// The rate the reserve is sized for (ADR-0003 D4 (e)), which it funds when the target is
     /// past it.
-    reserve_rate: FeeRate,
+    rate: FeeRate,
     /// The rate the reserve funds when the spend cap keeps it below the reserve rate.
     relay_floor: Option<FeeRate>,
-    /// The child of the queued package that this one replaces.
-    replaces: Option<QueuedChild>,
+}
+
+impl ChildFor {
+    const fn reserve(&self) -> Option<&ReserveFunding> {
+        match &self.parent {
+            ChildParent::Redirect { reserve, .. } => reserve.as_ref(),
+            ChildParent::Swap => None,
+        }
+    }
+
+    const fn replaces(&self) -> Option<&QueuedChild> {
+        match &self.parent {
+            ChildParent::Redirect { replaces, .. } => replaces.as_ref(),
+            ChildParent::Swap => None,
+        }
+    }
+
+    /// What the package is, for the log.
+    const fn what(&self) -> &'static str {
+        match self.parent {
+            ChildParent::Redirect { .. } => "Redirect Tx with a CPFP child",
+            ChildParent::Swap => "Swap Tx with a CPFP child",
+        }
+    }
 }
 
 /// A queued CPFP child and its own fee, against which its replacement is priced.
@@ -1204,9 +1300,14 @@ const fn moves_state(class: SpendClass) -> bool {
 /// fits no class: it may be the peer's Warning Tx that the trade does not know, so it fails
 /// closed and the reserve stays held.
 ///
-/// TODO(WP-06c): a signed deposit that never confirms and is never conflicted releases nothing:
-/// the deposit timeout must end the hold (`release_redirect_reserve`), else it stays on an
-/// outpoint that may never exist.
+/// A signed deposit that never confirms ends by the last arm: the reclaim of the deposit timeout
+/// (ADR-0005 D7) spends our deposit inputs, and the peer may spend one of its own, so once such
+/// a spend is final the deposit can never confirm and its reserve output never exists. For our
+/// reclaim that is when `depositTimeout` reads RECLAIMED; a final spend of a peer input ends the
+/// hold while it may still read RECLAIMING. Before the spend is final the hold stays, as the
+/// Deposit Tx may still win and need the reserve. With no spend of a deposit input there is no
+/// end, as the Deposit Tx can still confirm: a trader that moved the trade on by its own step
+/// sends no reclaim, nor does a record without a deposit clock (a gate item of `server.rs`).
 fn reserve_release_due(holds_peers_escrow_key: bool, me: Party, status: &TradeChainStatus) -> bool {
     holds_peers_escrow_key
         || status

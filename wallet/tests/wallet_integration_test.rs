@@ -727,3 +727,57 @@ fn load_wallet_rejects_a_wrong_password() {
         "unexpected error: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn a_reclaim_spends_locked_hd_and_imported_coins_back_to_the_wallet() -> anyhow::Result<()> {
+    // ADR-0005 D7: the reclaim of a deposit's inputs, which stay locked, signs a coin of the HD
+    // keychains and one of an imported payout key, and returns both less exactly its fee.
+    use bdk_wallet::bitcoin::OutPoint;
+    use wallet::protocol_wallet_api::ProtocolWalletApi as _;
+    use wallet::reclaim::reclaim_fee;
+
+    let mut env = TestEnv::new()?;
+    let chain = env.new_testchain()?;
+    let mut wallet = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let prv_key = new_private_key();
+    wallet.import_private_key(prv_key, None)?;
+    let receiving_addr = wallet.next_unused_address(KeychainKind::External);
+    let (hd_amount, imported_amount) = (Amount::from_sat(100_000), Amount::from_sat(40_000));
+    env.fund_address(&receiving_addr, hd_amount)?;
+    env.fund_from_prv_key(&prv_key, imported_amount)?;
+    env.mine_block()?;
+    wallet.sync_all(&chain).await?;
+    let coins: Vec<OutPoint> = wallet
+        .list_utxos()
+        .iter()
+        .map(|utxo| OutPoint::new(utxo.tx_id, utxo.vout))
+        .collect();
+    assert_eq!(coins.len(), 2, "one HD and one imported coin");
+    for coin in &coins {
+        wallet.lock_utxo(*coin)?;
+    }
+
+    let rate = FeeRate::from_sat_per_vb_u32(5);
+    let tx = wallet.build_reclaim_tx(&coins, rate)?;
+    let spent: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(spent, coins, "exactly the locked coins");
+    let fee = reclaim_fee(2, rate).expect("a fee");
+    assert_eq!(tx.output.len(), 1);
+    assert_eq!(tx.output[0].value, hd_amount + imported_amount - fee);
+    env.broadcast(&tx)?;
+    env.mine_block()?;
+    wallet.sync_all(&chain).await?;
+    assert_eq!(wallet.balance(), hd_amount + imported_amount - fee);
+    let left = wallet.list_utxos();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        left[0].tx_id,
+        tx.compute_txid(),
+        "the reclaim's change is the wallet's"
+    );
+    Ok(())
+}

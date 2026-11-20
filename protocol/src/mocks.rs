@@ -209,6 +209,16 @@ impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWallet
             "MockTradeWallet builds no CPFP child: use a test wallet with coins".into(),
         ))
     }
+
+    fn build_reclaim_tx(
+        &mut self,
+        _coins: &[OutPoint],
+        _fee_rate: FeeRate,
+    ) -> wallet::error::Result<Transaction> {
+        Err(WalletErrorKind::Generic(
+            "MockTradeWallet builds no reclaim: use a test wallet with coins".into(),
+        ))
+    }
 }
 
 //noinspection SpellCheckingInspection

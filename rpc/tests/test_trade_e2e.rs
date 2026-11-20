@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::future::Future;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -55,7 +56,11 @@ use tokio::task::JoinHandle;
 use tonic::codegen::InterceptedService;
 use tonic::transport::Channel;
 use tonic::{Code, Streaming};
+use wallet::bmp_wallet::{BMPWallet, WalletApi as _};
 use wallet::chain_data_source::ChainDataSource;
+use wallet::password::Password;
+use wallet::persisted::DBStorage;
+use wallet::protocol_wallet_api::ProtocolWalletApi as _;
 
 const PASSWORD: &str = "Trade-Passw0rd";
 const TRADE_ID: &str = "e2e-trade-1";
@@ -98,6 +103,120 @@ fn wait_timeout() -> Duration {
         })),
         Err(_) => Duration::from_secs(60),
     })
+}
+
+/// How many [`wait_timeout`]s a whole test may take before [`watchdog`] stops the binary.
+const TEST_BOUND_WAITS: u32 = 10;
+
+/// Ends the test binary with the running test's name if the test, its drops included, has not
+/// ended after [`TEST_BOUND_WAITS`] times [`wait_timeout`]. A stuck test thread, as one blocked
+/// on a lock or an unbounded call, is not preempted by a tokio timeout, so the bound is a thread
+/// of its own; without it a hang held the shared build slot until the gate's timeout, naming no
+/// test. Before the exit, which runs no drop, it prints where each thread waits and kills the
+/// binary's child processes. Hold the returned guard first in the test, so it is dropped last.
+#[must_use]
+fn watchdog() -> std::sync::mpsc::Sender<()> {
+    // The test harness runs the test body on a thread named after the test, as it does for a
+    // `#[tokio::test]`, whose runtime blocks on that thread.
+    let name = std::thread::current()
+        .name()
+        .unwrap_or("an e2e test")
+        .to_owned();
+    let bound = wait_timeout() * TEST_BOUND_WAITS;
+    let (guard, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if ended.recv_timeout(bound) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            // Past the harness's output capture, which `eprintln!` in a test's threads goes to
+            // and which the exit would lose.
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "{name} did not end within {bound:?}: stopping the test binary"
+            );
+            let _ = writeln!(stderr, "{}", thread_waits());
+            kill_children();
+            std::process::exit(124);
+        }
+    });
+    guard
+}
+
+/// Each thread of this process with the kernel function it waits in (`/proc/self/task`), the
+/// evidence of a hang that the exit would lose.
+fn thread_waits() -> String {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return "no /proc/self/task".to_owned();
+    };
+    let mut lines: Vec<String> = tasks
+        .flatten()
+        .map(|task| {
+            let read = |file| std::fs::read_to_string(task.path().join(file)).unwrap_or_default();
+            format!(
+                "thread {} {}: waits in {}",
+                task.file_name().to_string_lossy(),
+                read("comm").trim(),
+                read("wchan").trim()
+            )
+        })
+        .collect();
+    lines.sort();
+    lines.join("\n")
+}
+
+/// The pids of this process's children (the nodes, electrs and musigd of every running test),
+/// from the parent pid in each `/proc/<pid>/stat`.
+fn child_pids() -> Vec<u32> {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            (parent_pid(&stat)? == me).then_some(pid)
+        })
+        .collect()
+}
+
+/// The parent pid of a `/proc/<pid>/stat` line: the second field after the command name, which
+/// is in parentheses and may hold any character.
+fn parent_pid(stat: &str) -> Option<u32> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// Kills [`child_pids`], which would outlive the exit with their ports and data directories, as
+/// no `Drop` of [`Musigd`] or of the test environment runs then. The shell's `kill`, as the
+/// standard library kills only the children it holds a handle of.
+fn kill_children() {
+    let pids: Vec<String> = child_pids().iter().map(u32::to_string).collect();
+    if !pids.is_empty() {
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -KILL {}", pids.join(" ")))
+            .status();
+    }
+}
+
+#[test]
+fn the_watchdog_finds_this_binarys_children_by_their_parent_pid() -> anyhow::Result<()> {
+    // Only the discovery: killing every child here would stop the nodes of the tests running
+    // beside this one.
+    assert_eq!(parent_pid("42 (a (b) c) S 7 42 42 0"), Some(7));
+    assert_eq!(parent_pid("42 (musigd) R"), None);
+    let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
+    let found = child_pids().contains(&child.id());
+    child.kill()?;
+    child.wait()?;
+    assert!(found, "a spawned child is found");
+    assert!(thread_waits().contains("waits in"), "{}", thread_waits());
+    Ok(())
 }
 
 /// A chain engine on the regtest node's RPC (ADR-0005 D3 (d)), scanning from the current tip.
@@ -799,6 +918,7 @@ async fn claim_payout(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cooperative_trade_over_grpc_with_real_wallets() -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     trade(ChainSource::Electrum, Ending::Cooperative).await
 }
 
@@ -808,6 +928,7 @@ async fn cooperative_trade_over_grpc_with_real_wallets() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_tx_on_chain_closes_the_buyers_trade_through_the_chain_engine() -> anyhow::Result<()>
 {
+    let _watchdog = watchdog();
     trade(ChainSource::Cbf, Ending::SwapOnChain).await
 }
 
@@ -815,6 +936,7 @@ async fn a_swap_tx_on_chain_closes_the_buyers_trade_through_the_chain_engine() -
 /// after the deposit confirmed, so this checks that the wallet still finds the payouts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cooperative_trade_over_grpc_with_real_wallets_on_cbf() -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     trade(ChainSource::Cbf, Ending::Cooperative).await
 }
 
@@ -823,6 +945,7 @@ async fn cooperative_trade_over_grpc_with_real_wallets_on_cbf() -> anyhow::Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_custom_payout_is_broadcast_on_close_and_recognised_by_the_chain_engine()
 -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     trade(ChainSource::Electrum, Ending::CustomPayout).await
 }
 
@@ -1255,6 +1378,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
 
     env.mine_block()?;
     let tip = u32::try_from(env.block_count()?)?;
+    let deposit_height = tip;
     for stream in [&mut buyer_stream, &mut seller_stream] {
         let confirmed = next_status_with(stream, 1).await?;
         assert_eq!(confirmed.num_confirmations, 1);
@@ -1415,6 +1539,31 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         })
         .await?
         .into_inner();
+    // Zone A of ADR-0002 D4: F before the cutoff, so a daemon with a chain engine would send the
+    // Swap Tx only g_wait blocks later. Zone A has one block of slack on regtest, so no block may
+    // be mined before the closes below: one would make the Swap Tx due.
+    let released_at = u32::try_from(env.block_count()?)?;
+    let regtest = protocol::timelocks::profile(Network::Regtest);
+    assert!(
+        released_at
+            < regtest
+                .timing
+                .swap_cutoff(&regtest.timelocks, deposit_height)
+    );
+    let status = trade_status(&mut seller, TRADE_ID).await?;
+    if with_engine {
+        assert_eq!(
+            status.swap_due_tip,
+            released_at + 1,
+            "g_wait blocks after F"
+        );
+    } else {
+        assert_eq!(
+            status.swap_due_tip, 0,
+            "no chain engine: the daemon sends no Swap Tx itself"
+        );
+        assert_eq!(status.deposit_deadline, 0, "nor reclaims a deposit");
+    }
     let close_request = |peers_prv_key_share: Option<Vec<u8>>| CloseTradeRequest {
         trade_id: TRADE_ID.to_owned(),
         my_output_peers_prv_key_share: peers_prv_key_share,
@@ -1563,6 +1712,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trade_rpcs_without_an_open_wallet_fail_precondition() -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     let init = PubKeySharesRequest {
         trade_id: TRADE_ID.to_owned(),
         my_role: Role::BuyerAsTaker.into(),
@@ -1625,6 +1775,7 @@ async fn trade_rpcs_without_an_open_wallet_fail_precondition() -> anyhow::Result
 /// enter a trade.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trades_are_refused_on_mainnet_even_with_an_open_wallet() -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     let dir = tempfile::tempdir()?;
     let service = Arc::new(BMPWalletServiceImpl::<CBFScanner>::new(
         dir.path(),
@@ -1881,6 +2032,7 @@ async fn swap_on_chain(
 /// and a halt that heals within the wait passes; the restart shape is the test after this one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cbf_wallet_follows_a_batch_of_101_blocks() -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     let mut env = TestEnv::new()?;
     let dir = tempfile::tempdir()?;
     let mut daemon = Daemon::start_on_chain(&env, ChainSource::Cbf, dir.path(), false).await?;
@@ -1916,6 +2068,7 @@ async fn a_cbf_wallet_follows_a_batch_of_101_blocks() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cbf_wallet_down_while_101_blocks_are_mined_syncs_them_after_a_restart()
 -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     let mut env = TestEnv::new()?;
     let mut t = Traders::new(EngineOn::CompactFilters)?;
     let address = t.start(&env, Side::Seller).await?.new_address().await?;
@@ -1950,6 +2103,7 @@ async fn a_cbf_wallet_down_while_101_blocks_are_mined_syncs_them_after_a_restart
 /// the chain engine watches it again, also for blocks mined while the daemon was down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trade_goes_on_across_kills_of_both_daemons() -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     trade_across_kills(Ending::Cooperative, EngineOn::CoreRpc).await
 }
 
@@ -1958,6 +2112,7 @@ async fn a_trade_goes_on_across_kills_of_both_daemons() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trade_goes_on_across_kills_of_both_daemons_on_compact_block_filters_only()
 -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     trade_across_kills(Ending::Cooperative, EngineOn::CompactFilters).await
 }
 
@@ -1966,6 +2121,7 @@ async fn a_trade_goes_on_across_kills_of_both_daemons_on_compact_block_filters_o
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_after_a_restart()
 -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     trade_across_kills(Ending::SwapOnChain, EngineOn::CoreRpc).await
 }
 
@@ -1974,6 +2130,7 @@ async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_after_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_on_compact_block_filters()
 -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     trade_across_kills(Ending::SwapOnChain, EngineOn::CompactFilters).await
 }
 
@@ -1982,6 +2139,7 @@ async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_on_com
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_on_filters_beside_core()
 -> anyhow::Result<()> {
+    let _watchdog = watchdog();
     trade_across_kills(Ending::SwapOnChain, EngineOn::CompactFiltersBesideCore).await
 }
 
@@ -2080,12 +2238,34 @@ impl Traders {
         self.daemon(side)
     }
 
-    /// Kills both daemons and starts them again: the status of `trade_id` on each is as before.
+    /// Kills both daemons and starts them again: the status of `trade_id` on each is as before,
+    /// once the daemon's chain view is back, from which `depositTimeout` and `swapDueTip` follow.
     async fn kill_and_restart_both(&mut self, env: &TestEnv, trade_id: &str) -> anyhow::Result<()> {
         for side in [Side::Seller, Side::Buyer] {
             let before = trade_status(self.daemon(side)?, trade_id).await?;
             self.kill(side);
-            let after = trade_status(self.start(env, side).await?, trade_id).await?;
+            let daemon = self.start(env, side).await?;
+            let start = Instant::now();
+            let mut after = trade_status(daemon, trade_id).await?;
+            // What the store holds is back at once.
+            let stored = |s: &TradeStatus| {
+                (
+                    s.status.clone(),
+                    s.state.clone(),
+                    s.error_state.clone(),
+                    s.state_seq,
+                    s.deposit_deadline,
+                )
+            };
+            assert_eq!(
+                stored(&after),
+                stored(&before),
+                "{side:?}: {trade_id} as stored"
+            );
+            while after != before && start.elapsed() < wait_timeout() {
+                tokio::time::sleep(WALLET_POLL_PERIOD).await;
+                after = trade_status(daemon, trade_id).await?;
+            }
             assert_eq!(after, before, "{side:?}: {trade_id} as before the kill");
         }
         Ok(())
@@ -2420,6 +2600,23 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
         .await?
         .into_inner();
     assert_eq!(again, seller_release, "a retried release after a kill");
+    // Zone A of ADR-0002 D4: F at h_D + 1, before the cutoff h_D + 3, so the Swap Tx is due at
+    // h_D + 2 only, and no block may come before G. The retried release kept t_F.
+    let released_at = u32::try_from(env.block_count()?)?;
+    let regtest = protocol::timelocks::profile(Network::Regtest);
+    let deposit_height = released_at - 1;
+    assert!(
+        released_at
+            < regtest
+                .timing
+                .swap_cutoff(&regtest.timelocks, deposit_height)
+    );
+    assert_eq!(
+        trade_status(t.daemon(Seller)?, TRADE_ID)
+            .await?
+            .swap_due_tip,
+        released_at + 1
+    );
 
     if ending == Ending::SwapOnChain {
         t.kill(Buyer);
@@ -2499,6 +2696,18 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
         let utxo = wait_for_utxo(daemon, payout).await?;
         assert_eq!(utxo.amount, value.to_sat(), "{side:?} payout after a kill");
     }
+    // The cooperative close met the seller's obligation: its daemon sent no Swap Tx.
+    tokio::time::sleep(DRIVER_TICKS).await;
+    assert!(
+        mempool_spend_of(&env, seller_payout)?.is_none(),
+        "no Swap Tx after a cooperative close"
+    );
+    assert_eq!(
+        trade_status(t.daemon(Seller)?, TRADE_ID)
+            .await?
+            .swap_due_tip,
+        0
+    );
     // INV-0003-11 (1): with the peer's key share, each chain driver releases its trader's
     // Redirect reserve at its next sync, and no coin of either wallet stays locked.
     for side in [Seller, Buyer] {
@@ -2610,6 +2819,41 @@ async fn trade_to_confirmed_deposit(
     env: &mut TestEnv,
     t: &mut Traders,
 ) -> anyhow::Result<ConfirmedDeposit> {
+    let signed = trade_to_signed_deposit(env, t).await?;
+    t.daemon(Side::Buyer)?
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(signed.seller_deposit_psbt),
+        })
+        .await?;
+    let deposit_txid: Txid = signed.txids.deposit_tx_id.parse()?;
+    wait_for_mempool(env, deposit_txid, "the Deposit Tx").await?;
+    env.mine_block()?;
+    Ok(ConfirmedDeposit {
+        txids: signed.txids,
+        redirection_receivers: signed.redirection_receivers,
+    })
+}
+
+/// What [`trade_to_signed_deposit`] leaves behind.
+struct SignedDeposit {
+    txids: rpc::pb::musigrpc::ContractualTxIds,
+    redirection_receivers: Vec<ReceiverAddressAndAmount>,
+    /// The maker's (the seller's) signed PSBT, with which the taker publishes the Deposit Tx.
+    seller_deposit_psbt: DepositPsbt,
+    /// The maker's deposit inputs.
+    seller_inputs: Vec<(OutPoint, Amount)>,
+    /// The tip at which both signed it, the start of the deposit timeout.
+    signed_at: u32,
+}
+
+/// Starts both daemons, funds them and runs a trade up to both signatures on its Deposit Tx,
+/// which nobody publishes.
+async fn trade_to_signed_deposit(
+    env: &mut TestEnv,
+    t: &mut Traders,
+) -> anyhow::Result<SignedDeposit> {
     use Side::{Buyer, Seller};
     for side in [Seller, Buyer] {
         let address = t.start(env, side).await?.new_address().await?;
@@ -2682,6 +2926,7 @@ async fn trade_to_confirmed_deposit(
         trade_id: TRADE_ID.to_owned(),
         peers_partial_signatures: Some(peers.clone()),
     };
+    let signed_at = u32::try_from(env.block_count()?)?;
     let seller_deposit_psbt = t
         .daemon(Seller)?
         .musig
@@ -2692,22 +2937,15 @@ async fn trade_to_confirmed_deposit(
         .musig
         .sign_deposit_tx(sign_request(&seller_sigs))
         .await?;
-    t.daemon(Buyer)?
-        .musig
-        .publish_deposit_tx(PublishDepositTxRequest {
-            trade_id: TRADE_ID.to_owned(),
-            peers_deposit_psbt: Some(seller_deposit_psbt),
-        })
-        .await?;
     let txids = seller_sigs
         .contractual_tx_ids
         .context("missing contractual txids")?;
-    let deposit_txid: Txid = txids.deposit_tx_id.parse()?;
-    wait_for_mempool(env, deposit_txid, "the Deposit Tx").await?;
-    env.mine_block()?;
-    Ok(ConfirmedDeposit {
+    Ok(SignedDeposit {
         txids,
         redirection_receivers,
+        seller_deposit_psbt,
+        seller_inputs: half_psbt_inputs(&seller_nonces)?,
+        signed_at,
     })
 }
 
@@ -2783,6 +3021,7 @@ async fn a_peer_warning_is_answered_by_the_redirect_tx_across_a_restart() -> any
     // Redirect Tx within the response deadline, and both trades close on it. The receivers get
     // exactly their amounts and the seller's escrow pays exactly the presigned fee.
     use Side::{Buyer, Seller};
+    let _watchdog = watchdog();
     let mut env = TestEnv::new()?;
     let mut t = Traders::new(EngineOn::CoreRpc)?;
     let deposit = trade_to_confirmed_deposit(&mut env, &mut t).await?;
@@ -3199,6 +3438,7 @@ async fn an_unanswered_warning_is_claimed_by_its_poster_across_a_restart() -> an
     // runs, sends its presigned key-path Claim Tx at the first tip it is valid from, and the
     // seller's wallet gets exactly the escrow less the presigned fee.
     use Side::{Buyer, Seller};
+    let _watchdog = watchdog();
     let mut env = TestEnv::new()?;
     let mut t = Traders::new(EngineOn::CoreRpc)?;
     trade_to_confirmed_deposit(&mut env, &mut t).await?;
@@ -3292,6 +3532,7 @@ async fn a_reorged_warning_sets_the_reorged_error_state_until_it_is_final_again(
     // block is invalidated, so the seller's trade is Reorged; the node puts the tx back in its
     // mempool, and once the block is back and the Warning Tx is final, the error state clears.
     use Side::{Buyer, Seller};
+    let _watchdog = watchdog();
     let mut env = TestEnv::new()?;
     let mut t = Traders::new(EngineOn::CoreRpc)?;
     trade_to_confirmed_deposit(&mut env, &mut t).await?;
@@ -3371,6 +3612,7 @@ async fn a_stale_warning_is_penalised_and_the_penalty_bumped_by_replacement() ->
     // rate, the node replaces the first, and the buyer's wallet gets exactly the escrow less the
     // bumped fee.
     use Side::{Buyer, Seller};
+    let _watchdog = watchdog();
     let mut env = TestEnv::new()?;
     let mut t = Traders::new(EngineOn::CoreRpc)?;
     trade_to_confirmed_deposit(&mut env, &mut t).await?;
@@ -3489,5 +3731,410 @@ async fn a_stale_warning_is_penalised_and_the_penalty_bumped_by_replacement() ->
             .to_sat(),
         "exactly the escrow less the bumped fee"
     );
+    Ok(())
+}
+
+/// Polls `GetTradeStatus` of [`TRADE_ID`] on `daemon` until `check` holds: the chain-derived
+/// fields follow the daemon's sync, which runs every second.
+async fn wait_for_trade_status(
+    daemon: &mut Daemon,
+    what: &str,
+    check: impl Fn(&TradeStatus) -> bool,
+) -> anyhow::Result<TradeStatus> {
+    wait_for(what, || {
+        let mut musig = daemon.musig.clone();
+        let check = &check;
+        async move {
+            let status = musig
+                .get_trade_status(GetTradeStatusRequest {
+                    trade_id: TRADE_ID.to_owned(),
+                })
+                .await?
+                .into_inner();
+            Ok(check(&status).then_some(status))
+        }
+    })
+    .await
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario, best read top to bottom"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_due_swap_tx_is_sent_and_confirmed_with_exact_amounts_across_a_restart()
+-> anyhow::Result<()> {
+    // ADR-0002 D4, ADR-0005 D7 end to end on regtest (t_cut = h_D + 3, g_wait 1, message_grace
+    // 1): the seller releases F at h_D and no G ever comes. Its daemon, killed and restarted a
+    // block later, waits out the grace after its start and sends the Swap Tx at h_D + 2, before
+    // the cutoff, closing Forced; the buyer's daemon closes on it. Each gets exactly its payout.
+    use Side::{Buyer, Seller};
+    let _watchdog = watchdog();
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let deposit = trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    let h_d = u32::try_from(env.block_count()?)?;
+    let deposit_txid: Txid = deposit.txids.deposit_tx_id.parse()?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let deposit_tx = rpc.get_raw_transaction(&deposit_txid, None)?;
+    let payout = |value: Amount| {
+        let vout = deposit_tx.output.iter().position(|o| o.value == value)?;
+        Some(OutPoint::new(deposit_txid, u32::try_from(vout).ok()?))
+    };
+    let buyer_payout = payout(TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).context("no buyer payout")?;
+    let seller_payout = payout(SELLERS_SECURITY_DEPOSIT).context("no seller payout")?;
+
+    // --- Messages E and F; G never comes ---
+    let buyer_release = t
+        .daemon(Buyer)?
+        .musig
+        .get_partial_signatures(PartialSignaturesRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_nonce_shares: None,
+            redirection_receivers: vec![],
+            buyer_ready_to_release: true,
+        })
+        .await?
+        .into_inner();
+    let seller = t.daemon(Seller)?;
+    seller
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: buyer_release
+                .swap_tx_input_partial_signature
+                .context("buyer must release swap sig")?,
+            seller_ready_to_release: false,
+        })
+        .await?;
+    seller
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: vec![],
+            seller_ready_to_release: true,
+        })
+        .await?;
+    let status = wait_for_trade_status(seller, "the due tip, g_wait blocks after F", |s| {
+        s.swap_due_tip != 0
+    })
+    .await?;
+    assert_eq!(status.state, "SellerReadyToRelease");
+    assert_eq!(status.swap_due_tip, h_d + 1);
+    assert!(
+        mempool_spend_of(&env, seller_payout)?.is_none(),
+        "not due at h_D"
+    );
+
+    // --- Killed, restarted a block later: the grace after the start holds the Swap Tx ---
+    t.kill(Seller);
+    env.mine_block()?;
+    let seller = t.start(&env, Seller).await?;
+    wait_for_trade_status(seller, "the restarted seller's chain view", |s| {
+        s.swap_due_tip == h_d + 1
+    })
+    .await?;
+    tokio::time::sleep(DRIVER_TICKS).await;
+    assert!(
+        mempool_spend_of(&env, seller_payout)?.is_none(),
+        "the grace after a start"
+    );
+    assert_eq!(
+        trade_status(t.daemon(Seller)?, TRADE_ID).await?.state,
+        "SellerReadyToRelease"
+    );
+    env.mine_block()?;
+    let swap_tx = wait_for("the due Swap Tx in the mempool", || {
+        let found = mempool_spend_of(&env, seller_payout);
+        async move { found }
+    })
+    .await?;
+    wait_for_state(&mut t, Seller, "TradeClosed:Forced").await?;
+    assert_prepared_rate(&env, &swap_tx)?;
+    let swap_value = SELLERS_SECURITY_DEPOSIT
+        - PREPARED_TX_FEE_RATE * protocol::transaction::SIGNED_FORWARDING_TX_WEIGHT;
+    assert_eq!(swap_tx.output.len(), 1);
+    assert_eq!(swap_tx.output[0].value, swap_value);
+
+    // --- Confirmed: each gets exactly its payout, and a restart changes nothing ---
+    env.mine_block()?;
+    let swap_out = OutPoint::new(swap_tx.compute_txid(), 0);
+    let utxo = wait_for_utxo(t.daemon(Seller)?, swap_out).await?;
+    assert_eq!(
+        utxo.amount,
+        swap_value.to_sat(),
+        "the seller's deposit, less the fee"
+    );
+    let utxo = wait_for_utxo(t.daemon(Buyer)?, buyer_payout).await?;
+    assert_eq!(
+        utxo.amount,
+        (TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).to_sat(),
+        "the buyer's daemon closed on the Swap Tx and imported its payout key"
+    );
+    wait_for_state(&mut t, Buyer, "TradeClosed:Forced").await?;
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    let status = trade_status(t.daemon(Seller)?, TRADE_ID).await?;
+    assert_eq!(status.state, "TradeClosed:Forced");
+    assert_eq!(status.swap_due_tip, 0, "no obligation is left");
+    Ok(())
+}
+
+/// Whether a musigd log in `dir` says that the wallet ended its hold of a Redirect reserve of
+/// the Deposit Tx `deposit` (`Redirect reserve released.`, with the coin as `txid:vout`).
+fn reserve_hold_ended(dir: &Path, deposit: Txid) -> anyhow::Result<bool> {
+    let txid = deposit.to_string();
+    for file in std::fs::read_dir(dir)? {
+        let path = file?.path();
+        if path.extension().is_some_and(|e| e == "log") {
+            let log = std::fs::read_to_string(&path)?;
+            if log
+                .lines()
+                .any(|line| line.contains("Redirect reserve released.") && line.contains(&txid))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The coin holds stored in the wallet of the musigd in `dir`, read while no daemon has it open.
+fn stored_reserve_holds(dir: &Path) -> anyhow::Result<Vec<(OutPoint, String)>> {
+    let wallet = BMPWallet::load_wallet(
+        DBStorage::File(dir.join("wallet")),
+        Network::Regtest,
+        &Password::check(PASSWORD)?,
+    )?;
+    Ok(wallet.reserved_utxos())
+}
+
+/// Stops the daemon of `side` and checks the holds stored in its wallet: the trade's one hold of
+/// its reserve in the Deposit Tx `deposit`, or none. Read before a restart, whose store open
+/// would end a hold that the chain driver left.
+fn kill_holding(t: &mut Traders, side: Side, deposit: Option<Txid>) -> anyhow::Result<()> {
+    t.kill(side);
+    let holds = stored_reserve_holds(t.dirs[side as usize].path())?;
+    let expected = match deposit {
+        Some(deposit) => matches!(
+            &holds[..],
+            [(held, owner)] if held.txid == deposit && owner == TRADE_ID
+        ),
+        None => holds.is_empty(),
+    };
+    ensure!(expected, "{side:?} holds {holds:?}");
+    Ok(())
+}
+
+/// Waits until both traders' logs say that the hold of their Redirect reserve of the Deposit Tx
+/// `deposit` ended, and checks that no deposit input of either wallet stays locked then (the
+/// reserve, a coin that never exists, is in no balance; the restarts check the stored holds).
+async fn wait_for_reserve_holds_to_end(t: &mut Traders, deposit: Txid) -> anyhow::Result<()> {
+    for side in [Side::Seller, Side::Buyer] {
+        let dir = t.dirs[side as usize].path().to_owned();
+        wait_for(&format!("{side:?}: the reserve's hold ended"), || {
+            let ended = reserve_hold_ended(&dir, deposit);
+            async move { Ok(ended?.then_some(())) }
+        })
+        .await?;
+        assert_eq!(t.daemon(side)?.balance().await?.locked, 0, "{side:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposit_the_taker_withholds_is_reclaimed_by_the_maker_after_the_timeout_across_a_restart()
+-> anyhow::Result<()> {
+    // ADR-0005 D7 end to end on regtest (timeout 3 blocks): both sign the Deposit Tx, and the
+    // taker never publishes it. The maker's daemon, down while the deadline passes, reclaims its
+    // locked input by a double spend once restarted, at the Deposit Tx's fee plus the increment,
+    // and reports it until the reclaim is final, also after another restart; the taker can no
+    // longer publish. Each trader's Redirect reserve, an output of the Deposit Tx that never
+    // exists, stays held until its reclaim is final, and then the wallet holds it no longer
+    // (ADR-0003 D4 (e)).
+    use Side::{Buyer, Seller};
+    let _watchdog = watchdog();
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let signed = trade_to_signed_deposit(&mut env, &mut t).await?;
+    let deadline = signed.signed_at + 3;
+    let deposit_txid: Txid = signed.txids.deposit_tx_id.parse()?;
+    let maker_dir = t.dirs[Seller as usize].path().to_owned();
+    for side in [Seller, Buyer] {
+        let status = trade_status(t.daemon(side)?, TRADE_ID).await?;
+        assert_eq!(status.state, "Deposit", "{side:?}");
+        assert_eq!(status.deposit_deadline, deadline, "{side:?}");
+        assert_eq!(status.deposit_timeout, "", "{side:?}");
+    }
+    let [(coin, value)] = signed.seller_inputs[..] else {
+        bail!(
+            "the maker funds the deposit with one coin: {:?}",
+            signed.seller_inputs
+        );
+    };
+    assert_eq!(value, FUNDING);
+    assert_eq!(t.daemon(Seller)?.balance().await?.locked, FUNDING.to_sat());
+
+    // --- The deadline passes while the maker is down; the taker can no longer publish ---
+    t.kill(Seller);
+    env.mine_blocks(3)?;
+    wait_for_trade_status(t.daemon(Buyer)?, "the taker past its deadline", |s| {
+        s.deposit_timeout == "RECLAIMING"
+    })
+    .await?;
+    let err = t
+        .daemon(Buyer)?
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(signed.seller_deposit_psbt.clone()),
+        })
+        .await
+        .expect_err("the deposit timed out");
+    assert_reason(&err, Reason::DepositTimedOut);
+    t.start(&env, Seller).await?;
+    let reclaim = wait_for("the maker's reclaim in the mempool", || {
+        let found = mempool_spend_of(&env, coin);
+        async move { found }
+    })
+    .await?;
+    let spent: Vec<OutPoint> = reclaim.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(spent, vec![coin], "exactly the maker's deposit input");
+    wait_for_trade_status(t.daemon(Seller)?, "the maker reclaiming", |s| {
+        s.deposit_timeout == "RECLAIMING"
+    })
+    .await?;
+    // The fee replaces the Deposit Tx in a mempool (BIP 125 rules 3 and 4): its fee plus 1
+    // sat/vB on the reclaim's size, as a rate rounded up to whole sat/kwu. One P2TR key-path
+    // input and one P2TR output weigh 444 wu, 111 vB, as signed.
+    assert_eq!(reclaim.weight(), Weight::from_wu(444));
+    let deposit_fee = Psbt::deserialize(&signed.seller_deposit_psbt.deposit_psbt)?.fee()?;
+    let vsize = 111;
+    let needed = deposit_fee.to_sat() + vsize;
+    let rate = FeeRate::from_sat_per_kwu((needed * 1000).div_ceil(vsize * 4));
+    let fee = wallet::reclaim::reclaim_fee(1, rate).context("a fee")?;
+    assert_eq!(reclaim.output.len(), 1);
+    assert_eq!(
+        reclaim.output[0].value,
+        value - fee,
+        "the maker's coin, less the fee"
+    );
+
+    // --- Confirmed across another restart, then final, and reported so after a restart ---
+    kill_holding(&mut t, Seller, Some(deposit_txid))?;
+    env.mine_block()?;
+    let seller = t.start(&env, Seller).await?;
+    let reclaim_out = OutPoint::new(reclaim.compute_txid(), 0);
+    let utxo = wait_for_utxo(seller, reclaim_out).await?;
+    assert_eq!(utxo.amount, (FUNDING - fee).to_sat());
+    wait_for_trade_status(seller, "a reclaim in a block, not final", |s| {
+        s.deposit_timeout == "RECLAIMING"
+    })
+    .await?;
+    ensure!(
+        !reserve_hold_ended(&maker_dir, deposit_txid)?,
+        "the maker's reserve is held while its reclaim is not final"
+    );
+    env.mine_blocks(5)?;
+    wait_for_trade_status(seller, "the reclaim final", |s| {
+        s.deposit_timeout == "RECLAIMED"
+    })
+    .await?;
+    wait_for_free_balance(seller, FUNDING - fee).await?;
+    // The taker, up past its own deadline, reclaimed its own deposit input as well.
+    wait_for_trade_status(t.daemon(Buyer)?, "the taker's reclaim final", |s| {
+        s.deposit_timeout == "RECLAIMED"
+    })
+    .await?;
+    wait_for_reserve_holds_to_end(&mut t, deposit_txid).await?;
+    for side in [Seller, Buyer] {
+        kill_holding(&mut t, side, None)?;
+        let daemon = t.start(&env, side).await?;
+        let status = wait_for_trade_status(daemon, "the reclaim final after a restart", |s| {
+            s.deposit_timeout == "RECLAIMED"
+        })
+        .await?;
+        assert_eq!(status.state, "Deposit", "{side:?}");
+        assert_eq!(status.deposit_deadline, deadline, "{side:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposit_tx_in_the_mempool_past_the_deadline_is_replaced_by_the_makers_reclaim()
+-> anyhow::Result<()> {
+    // ADR-0005 D7, INV-0005-26 (b) on Bitcoin Core: the taker publishes the Deposit Tx, and
+    // blocks that leave it out (generateblock with no tx) take the maker past its deadline. The
+    // maker's reclaim, at the Deposit Tx's fee plus the increment on its own size, replaces the
+    // Deposit Tx in the node's mempool (BIP 125) and confirms; the Deposit Tx never does. The
+    // taker is down from its publish on, so the replacement is the maker's alone.
+    use Side::{Buyer, Seller};
+    let _watchdog = watchdog();
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let signed = trade_to_signed_deposit(&mut env, &mut t).await?;
+    let [(coin, value)] = signed.seller_inputs[..] else {
+        bail!(
+            "the maker funds the deposit with one coin: {:?}",
+            signed.seller_inputs
+        );
+    };
+    let deposit_fee = Psbt::deserialize(&signed.seller_deposit_psbt.deposit_psbt)?.fee()?;
+    t.daemon(Buyer)?
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(signed.seller_deposit_psbt),
+        })
+        .await?;
+    let deposit_txid: Txid = signed.txids.deposit_tx_id.parse()?;
+    wait_for_mempool(&env, deposit_txid, "the Deposit Tx").await?;
+    t.kill(Buyer);
+
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let miner = env.new_address()?.to_string();
+    for _ in 0..3 {
+        rpc.call::<bdk_wallet::serde_json::Value>(
+            "generateblock",
+            &[miner.clone().into(), bdk_wallet::serde_json::json!([])],
+        )?;
+    }
+    assert_eq!(
+        u32::try_from(env.block_count()?)?,
+        signed.signed_at + 3,
+        "the maker's deadline"
+    );
+    let reclaim = wait_for("the maker's reclaim in the mempool", || {
+        let spend = mempool_spend_of(&env, coin);
+        async move { Ok(spend?.filter(|tx| tx.compute_txid() != deposit_txid)) }
+    })
+    .await?;
+    assert!(
+        rpc.get_mempool_entry(&deposit_txid).is_err(),
+        "the Deposit Tx was replaced"
+    );
+    let spent: Vec<OutPoint> = reclaim.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(spent, vec![coin], "exactly the maker's deposit input");
+    // One P2TR key-path input and one P2TR output: 111 vB.
+    let needed = deposit_fee.to_sat() + 111;
+    let rate = FeeRate::from_sat_per_kwu((needed * 1000).div_ceil(111 * 4));
+    let fee = wallet::reclaim::reclaim_fee(1, rate).context("a fee")?;
+    assert!(fee > deposit_fee, "{fee} against {deposit_fee}");
+
+    env.mine_block()?;
+    let seller = t.daemon(Seller)?;
+    let utxo = wait_for_utxo(seller, OutPoint::new(reclaim.compute_txid(), 0)).await?;
+    assert_eq!(
+        utxo.amount,
+        (value - fee).to_sat(),
+        "the maker's coin, less the fee"
+    );
+    assert!(
+        rpc.get_raw_transaction(&deposit_txid, None).is_err(),
+        "the Deposit Tx is in no block and no mempool"
+    );
+    wait_for_trade_status(seller, "the maker reclaiming", |s| {
+        s.deposit_timeout == "RECLAIMING"
+    })
+    .await?;
     Ok(())
 }

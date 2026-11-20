@@ -79,7 +79,8 @@ pub const fn class(reason: Reason) -> (Code, Outcome) {
         | R::BroadcastRejected
         | R::TradeWalletNotConfigured
         | R::TradesDisabledOnNetwork
-        | R::ProtocolVersionUnsupported => (Code::FailedPrecondition, NotAppliedPermanent),
+        | R::ProtocolVersionUnsupported
+        | R::DepositTimedOut => (Code::FailedPrecondition, NotAppliedPermanent),
         R::InvalidRequest
         | R::InvalidPeerData
         | R::PeerSignatureInvalid
@@ -376,6 +377,7 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         | W::ApplyUpdate(_)
         | W::ChainDataSource(_)
         | W::Cpfp(_)
+        | W::Reclaim(_)
         | W::Generic(_) => Reason::InternalError,
         _ => Reason::InternalError,
     }
@@ -473,6 +475,7 @@ mod tests {
                     R::TradeWalletNotConfigured,
                     R::TradesDisabledOnNetwork,
                     R::ProtocolVersionUnsupported,
+                    R::DepositTimedOut,
                 ],
                 C::FailedPrecondition,
                 O::NotAppliedPermanent,

@@ -43,6 +43,7 @@ use crate::protocol_wallet_api::{
     ProtocolWalletApi, WalletExt, finish_standard_psbt, internal_key_at_index,
     sign_selected_inputs_with,
 };
+use crate::reclaim;
 use crate::reservation::CoinReservations;
 use crate::utils::{derive_key_from_password, key_verifier};
 use crate::wallet_info::{PubAddressInfo, TxInfo, TxInputInfo, TxOutputInfo, UtxoInfo};
@@ -1757,6 +1758,36 @@ impl ProtocolWalletApi for BMPWallet {
         })?;
         self.persist()?;
         Ok(child)
+    }
+
+    /// From the HD wallet's coins and those of imported keys, such as an earlier trade's payout
+    /// that funded the deposit; the change address it reveals is persisted.
+    fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction> {
+        reclaim::check_coins(coins)?;
+        let mut inputs = Vec::with_capacity(coins.len());
+        for &coin in coins {
+            let input = match reclaim::hd_input(&self.wallet, coin)? {
+                Some(input) => input,
+                None => self
+                    .imported_unspent()
+                    .find(|(_, local)| local.outpoint == coin)
+                    .map(|(_, local)| psbt::Input {
+                        witness_utxo: Some(local.txout),
+                        ..psbt::Input::default()
+                    })
+                    .ok_or(reclaim::ReclaimError::NotOwned(coin))?,
+            };
+            inputs.push((coin, input));
+        }
+        let mut psbt = reclaim::reclaim_psbt(inputs, fee_rate, || {
+            self.wallet
+                .reveal_next_address(KeychainKind::Internal)
+                .script_pubkey()
+        })?;
+        // The signer of imported keys sets their internal key and merkle root itself.
+        <Self as WalletApi>::sign(self, &mut psbt, reclaim::sign_options())?;
+        self.persist()?;
+        reclaim::extract(psbt)
     }
 }
 

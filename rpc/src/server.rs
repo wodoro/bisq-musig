@@ -30,7 +30,7 @@ use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::bmp_wallet_service::{BroadcastRejected, status_from};
-use crate::chain_driver::ChainDriver;
+use crate::chain_driver::{ChainDriver, deposit_timeout, swap_due_tip};
 use crate::chain_engine::{ChainEngine, OutboxEntry, Submitted, TradeChainStatus};
 use crate::durable_trades::DurableTrades;
 use crate::error::{self, DaemonError, Outcome, Reason};
@@ -146,15 +146,12 @@ impl MusigImpl {
         track_trade(Arc::clone(engine), trade_model, trade_id.to_owned()).await
     }
 
-    /// The tip to track a trade from at `SignDepositTx`: `None` without an engine or if the trade
-    /// is tracked already, `CHAIN_BACKEND_UNAVAILABLE` if the chain backend gives no tip.
-    async fn tracking_tip(&self, trade_id: &str) -> Result<Option<u32>> {
+    /// The tip of a trade's clocks (ADR-0002 D4, ADR-0005 D7): the engine's, `CHAIN_BACKEND_
+    /// UNAVAILABLE` if the chain backend gives none, else the wallet's last synced tip, if any.
+    async fn clock_tip(&self) -> Result<Option<u32>> {
         let Some(engine) = &self.chain_engine else {
-            return Ok(None);
+            return Ok(self.trade_wallet.as_ref().and_then(|w| w.tip_height()));
         };
-        if engine.is_tracking(trade_id) {
-            return Ok(None);
-        }
         let tip = engine.tip_height().await.map_err(|e| {
             // The backend's text can name the node's URL (RW-22).
             error!(error = %e, "The chain backend gave no tip.");
@@ -164,6 +161,53 @@ impl MusigImpl {
             )
         })?;
         Ok(Some(tip))
+    }
+
+    /// [`Self::clock_tip`] if `needed` says the trade has a clock to start, read with no trade
+    /// locked; `None` otherwise, so a retry of a step whose clock is set needs no chain backend.
+    async fn clock_tip_if(
+        &self,
+        trade_id: &str,
+        needed: impl FnOnce(&TradeModel) -> bool + Send + 'static,
+    ) -> Result<Option<u32>> {
+        // An unknown trade fails in the step itself, with its own error.
+        let Ok(model) = self.trade_model(trade_id) else {
+            return self.clock_tip().await;
+        };
+        if run_blocking(move || Ok(needed(&*lock_trade_model(&model)?))).await? {
+            self.clock_tip().await
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `DEPOSIT_TIMED_OUT` from the deadline at which the chain driver reclaims
+    /// ([`TradeModel::reclaim_deadline`]) on (ADR-0005 D7), while the chain engine
+    /// sees the Deposit Tx in no block: the chain driver then reclaims our deposit inputs, so
+    /// this daemon no longer sends the Deposit Tx. Without an engine nothing reclaims them, and
+    /// before its first sync after a start the engine has no view to refuse on.
+    async fn refuse_if_deposit_timed_out(&self, trade_id: &str) -> Result<()> {
+        let Some(engine) = &self.chain_engine else {
+            return Ok(());
+        };
+        let in_no_block = engine
+            .subscribe(trade_id)
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.deposit.confirmations == 0);
+        if !in_no_block {
+            return Ok(());
+        }
+        let model = self.trade_model(trade_id)?;
+        let deadline =
+            run_blocking(move || Ok(lock_trade_model(&model)?.reclaim_deadline())).await?;
+        match (deadline, self.clock_tip().await?) {
+            (Some(deadline), Some(tip)) if tip >= deadline => Err(error::status(
+                Reason::DepositTimedOut,
+                format!("the deposit timed out at tip {deadline}; its inputs are reclaimed"),
+            )),
+            _ => Ok(()),
+        }
     }
 
     async fn track_trade_from(&self, trade_id: &str, tip: u32) -> Result<()> {
@@ -743,18 +787,33 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   the child the node kept, which no test drives as the mock chain has no RBF; the replacement's
 ///   bump clock lives in memory, so a restart starts the interval again; a reserve that the stored
 ///   deposit no longer shows, and a spend of BP or SP that fits no class, keep the reserve held
-///   with a log line only, and nothing tells the user; a signed deposit that never confirms keeps
-///   its reserve held, on an outpoint that may never exist, until the deposit timeout of WP-06c
-///   ends the hold; the child's output does not inherit the reservation; the reserve does not bump
-///   a stuck Deposit Tx (D4 (e) "Use", which the ADR calls fund-safe without it); and a daemon
-///   without a chain engine pays and holds no reserve, as nothing would spend or release it, while
-///   a hold taken under an engine stays until a daemon with one opens the store again;
-/// - the daemon derives `swap_due` and sends the seller's Swap Tx once it is due (ADR-0002 D4,
-///   ADR-0005 D7, RP-07): today a seller whose buyer never sends G after F, or who released past
-///   `t_cut`, waits for the client to force the close, and the buyer's Warning Tx can win;
-/// - a maker whose signed deposit the taker never broadcasts gets its inputs back by a double spend
-///   after the deposit timeout (ADR-0005 D7): no code reclaims them today, and the trade waits
-///   before its deposit with the maker's coins locked;
+///   with a log line only, and nothing tells the user; a signed Deposit Tx that never confirms and
+///   none of whose inputs another tx spends keeps the reserve held, on an outpoint that may never
+///   exist, with no automatic exit, beside the deposit inputs that stay locked for the same reason:
+///   the case of a trader that moved the trade on before the Deposit Tx confirmed (its own E or F,
+///   a Custom Payout, its own Warning Tx), which sends no reclaim (ADR-0005 D7), and of a trade
+///   signed without a deposit clock (a build with WP-06b but not WP-06c, never shipped); the
+///   release is stored for good, so a reorg deeper than `FINAL_DEPTH` that undoes the releasing
+///   spend and lets the Deposit Tx confirm leaves its reserve unheld; the child's output does not
+///   inherit the reservation; the reserve does not bump a stuck Deposit Tx (D4 (e) "Use", which the
+///   ADR calls fund-safe without it); and a daemon without a chain engine pays and holds no
+///   reserve, as nothing would spend or release it, while a hold taken under an engine stays until
+///   a daemon with one opens the store again;
+/// - the Swap Tx's CPFP child is bumped again as the market moves, by the chain driver or by
+///   `BumpFee` (which needs a Swap Tx kind, a proto addition for the bisq2 sync), or the
+///   maintainers accept the residual (ADR-0002 D4): today the driver builds the child once, at the
+///   target of the block it builds it in, and none without a relay floor, so a Swap Tx whose
+///   package falls behind a rising market within `swap_margin` can lose to the buyer's Warning Tx
+///   and leave the seller only the Redirect Tx; a regtest test checks the child on Bitcoin Core
+///   with the seller's wallet, the driver's sending of it is checked on the mock chain only;
+/// - the reclaim of a timed-out deposit is rebuilt at a rising rate within the spend cap, or the
+///   maintainers accept its residuals (ADR-0005 D7, open point 15): today it is built once, so a
+///   fee market that rises after the build, or a Deposit Tx the taker pins with descendants (BIP
+///   125 rule 3), keeps the maker's coins locked until mempools drop the Deposit Tx, at no cost to
+///   a taker whose pinned package never confirms; and with no mempool view the reclaim always pays
+///   what replaces the Deposit Tx, so a taker that signs and withholds it costs the maker about the
+///   Deposit Tx's fee per trade (a first reclaim at the market rate and a rebuild at the
+///   replace-rate on `Conflict` or `FeeTooLow` needs that same rebuild);
 /// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8, WP-10), without
 ///   which a buyer refuses every trade;
 /// - a trade negotiates its fee rates only when bisq2 sets `feeRateNegotiation` (ADR-0003 D2,
@@ -799,9 +858,11 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   step that signs or releases a key share is refused (ADR-0004 D3);
 /// - the trade flow shows users the presence the locks rest on (bisq2, WP-10): a trader is online,
 ///   with its node synced, within `C - 1 - response_margin` blocks of a peer's Warning Tx (about
-///   nine days on mainnet), or the peer's Claim Tx can take the escrow; and a seller who goes away
+///   nine days on mainnet), or the peer's Claim Tx can take the escrow; a seller who goes away
 ///   after releasing its key share (message F) past `h_D + W` can lose the escrow or keep only the
-///   Redirect Tx (ADR-0002).
+///   Redirect Tx (ADR-0002); and a seller who releases F at or after the cutoff (zones B and C of
+///   ADR-0002 D4) races the buyer's Warning Tx with its Swap Tx and can lose its funds the same
+///   way, so bisq2 warns before such a release.
 pub const fn trades_allowed_on(network: Network) -> bool {
     matches!(
         network,
@@ -1012,10 +1073,18 @@ impl musig_server::Musig for MusigImpl {
     ) -> Result<Response<DepositPsbt>> {
         let trade_id = request.get_ref().trade_id.clone();
         // The tip is read before the trade changes, so a chain backend without one fails the
-        // call with nothing done. The trade is tracked from it once signed, on both sides, before
-        // the client can publish the deposit (the side that does not publish never calls
-        // PublishDepositTx, and a later tip would miss the deposit's block).
-        let tracking_tip = self.tracking_tip(&trade_id).await?;
+        // call with nothing done. It starts the deposit timeout, and the trade is tracked from it
+        // once signed, on both sides, before the client can publish the deposit (the side that
+        // does not publish never calls PublishDepositTx, and a later tip would miss the
+        // deposit's block).
+        let untracked = self
+            .chain_engine
+            .as_ref()
+            .is_some_and(|engine| !engine.is_tracking(&trade_id));
+        let clock_tip = self
+            .clock_tip_if(&trade_id, move |m| untracked || m.deposit_clock_due())
+            .await?;
+        let tracking_tip = clock_tip.filter(|_| untracked);
         let response = self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             let peers_partial_signatures = request.peers_partial_signatures
                 .ok_or_else(|| missing_field("peersPartialSignatures"))?;
@@ -1029,6 +1098,9 @@ impl musig_server::Musig for MusigImpl {
             trade_model.set_peer_partial_signatures_on_my_txs(&peers_partial_signatures.try_proto_into()?)?;
             trade_model.aggregate_partial_signatures()?;
             trade_model.compute_my_signed_prepared_txs()?;
+            if let Some(tip) = clock_tip {
+                trade_model.start_deposit_clock(tip);
+            }
             trade_model.sign_deposit_psbt(wallet)?;
             let deposit_psbt = trade_model.deposit_psbt()?;
 
@@ -1057,6 +1129,7 @@ impl musig_server::Musig for MusigImpl {
             self.trades_ready().await?;
             let trade_model = self.trade_model(&request.trade_id)?;
             refuse_if_degraded(&self.durable, &request.trade_id)?;
+            self.refuse_if_deposit_timed_out(&request.trade_id).await?;
             let peers_deposit_psbt: Psbt = request
                 .peers_deposit_psbt
                 .ok_or_else(|| missing_field("peersDepositPsbt"))?
@@ -1140,7 +1213,15 @@ impl musig_server::Musig for MusigImpl {
             if let Some(trade_model) = self.trade_models.get_trade_model(&trade_id) {
                 // Off the async workers, as a step may hold the trade during wallet work.
                 let durable = Arc::clone(&self.durable);
+                let engine = self.chain_engine.clone();
                 return run_blocking(move || {
+                    let chain = engine
+                        .as_ref()
+                        .and_then(|e| e.subscribe(&trade_id).borrow().clone());
+                    let queued = engine
+                        .as_ref()
+                        .map(|e| e.queued_for(&trade_id))
+                        .unwrap_or_default();
                     let trade_model = lock_trade_model(&trade_model)?;
                     let state = trade_model.state();
                     let status = if state == TradeState::Init || !durable.is_stored(&trade_id) {
@@ -1158,6 +1239,14 @@ impl musig_server::Musig for MusigImpl {
                             .map_or("", TradeErrorState::stored_name)
                             .to_owned(),
                         state_seq: durable.state_seq(&trade_id),
+                        // Only a daemon with a chain engine reclaims.
+                        deposit_deadline: engine
+                            .as_ref()
+                            .and(trade_model.reclaim_deadline())
+                            .unwrap_or(0),
+                        deposit_timeout: deposit_timeout(&trade_model, chain.as_ref(), &queued)
+                            .to_owned(),
+                        swap_due_tip: swap_due_tip(&trade_model, chain.as_ref()),
                         trade_id,
                     })
                 })
@@ -1182,6 +1271,16 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<SwapTxSignatureRequest>,
     ) -> Result<Response<SwapTxSignatureResponse>> {
+        // t_F, read before the trade changes: the Swap Tx is due from it (ADR-0002 D4). A retry
+        // keeps the first, so it reads none.
+        let release_tip = if request.get_ref().seller_ready_to_release {
+            self.clock_tip_if(&request.get_ref().trade_id, |m| {
+                !m.am_buyer() && m.released_tip().is_none()
+            })
+            .await?
+        } else {
+            None
+        };
         self.handle_musig_request(request, move |request, trade_model| {
             if trade_model.am_buyer() {
                 return Err(error::status(Reason::IllegalState, "operation only available for seller"));
@@ -1189,6 +1288,9 @@ impl musig_server::Musig for MusigImpl {
             if request.seller_ready_to_release {
                 trade_model.compute_signed_swap_tx()?;
                 trade_model.set_seller_ready_to_release()?;
+                if let Some(tip) = release_tip {
+                    trade_model.record_release_tip(tip);
+                }
                 let prv_key_share = trade_model.my_private_key_share_for_peer_output()?;
 
                 Ok(SwapTxSignatureResponse { peer_output_prv_key_share: Some(prv_key_share.serialize().into()) })
@@ -2269,7 +2371,7 @@ mod tests {
 
     use super::*;
     use crate::bmp_wallet_service::{BroadcastFailed, RecordFailed};
-    use crate::chain_engine::{MemoryOutbox, Outbox as _};
+    use crate::chain_engine::{MemoryOutbox, Outbox as _, TradeOracle};
     use crate::pb::musigrpc::musig_server::Musig as _;
     use crate::protocol::Role;
     use crate::trade_wallet::TradeWalletGuard;
@@ -2827,6 +2929,51 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retried_release_needs_no_chain_tip_but_a_first_one_does() {
+        // t_F is write-once, so a seller retrying F while the chain backend has no tip still
+        // gets its key share; a first release reads the tip before the trade changes.
+        let trade = crate::protocol::trade_tests::trade_with_signed_swap_tx().unwrap();
+        let mut seller = trade.seller.model;
+        let trade_id = seller.trade_id().to_owned();
+        let musig = MusigImpl {
+            trade_models: Arc::default(),
+            steps: Arc::default(),
+            trade_wallet: None,
+            chain_engine: Some(Arc::new(ChainEngine::new(
+                Arc::new(NoChain),
+                Arc::new(chain::mock::MockChain::new()),
+                Arc::new(MemoryOutbox::default()),
+                0,
+            ))),
+            durable: Arc::default(),
+            fee_estimator: Arc::default(),
+        };
+        let release = || {
+            Request::new(SwapTxSignatureRequest {
+                trade_id: trade_id.clone(),
+                seller_ready_to_release: true,
+                ..SwapTxSignatureRequest::default()
+            })
+        };
+        let first = TradeModel::new(trade_id.clone(), Role::SellerAsMaker, Network::Regtest);
+        assert!(musig.trade_models.add_trade_model(first));
+        let err = musig
+            .sign_swap_tx(release())
+            .await
+            .expect_err("no tip, no first release");
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+        seller.set_seller_ready_to_release().unwrap();
+        seller.record_release_tip(7);
+        let musig = MusigImpl {
+            trade_models: Arc::default(),
+            ..musig
+        };
+        assert!(musig.trade_models.add_trade_model(seller));
+        let response = musig.sign_swap_tx(release()).await.expect("a retry");
+        assert!(response.get_ref().peer_output_prv_key_share.is_some());
+    }
+
     #[tokio::test]
     async fn a_trade_first_watched_after_its_deposit_confirmed_still_sees_the_deposit() {
         // SignDepositTx did not track the trade (a bug path): a later subscription tracks it
@@ -2872,6 +3019,96 @@ mod tests {
         driver.sync_once().await.unwrap();
         let status = engine.subscribe(&trade_id).borrow().clone().unwrap();
         assert_eq!(status.deposit.confirmations, 11);
+    }
+
+    /// A [`TradeOracle`] for trades with no Swap Tx on chain.
+    struct NoSwapTx;
+
+    impl TradeOracle for NoSwapTx {
+        fn holds_seller_payout_key(&self, _: &str) -> bool {
+            false
+        }
+
+        fn reveals_sellers_share(&self, _: &str, _: &Transaction) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_deposit_tx_is_refused_only_past_the_deadline_with_the_deposit_in_no_block() {
+        // ADR-0005 D7, decision 11 of WP-06c: DEPOSIT_TIMED_OUT needs the engine's view of the
+        // Deposit Tx in no block, not the deadline alone, so a retried PublishDepositTx of a
+        // deposit in a block goes on succeeding, here with the clock still set as no chain
+        // driver ran. Nothing is refused before the deadline, before the first sync, or without
+        // an engine, which reclaims nothing.
+        let trade = crate::protocol::trade_tests::Trade::set_up(false).unwrap();
+        let (buyer, mut seller) = (trade.buyer.model, trade.seller.model);
+        let deposit_tx = buyer
+            .signed_deposit_tx_with(seller.deposit_psbt().unwrap().clone())
+            .unwrap();
+        let trade_id = seller.trade_id().to_owned();
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let start = chain.tip().height;
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            Arc::clone(&chain) as _,
+            Arc::new(MemoryOutbox::default()),
+            start,
+        ));
+        seller.set_deposit_clock_for_test(Some(start));
+        engine.track(&trade_id, seller.tracked_trade(start).unwrap());
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(seller));
+        let musig = |engine: Option<Arc<ChainEngine>>| MusigImpl {
+            trade_models: Arc::clone(&trade_models),
+            steps: Arc::default(),
+            trade_wallet: None,
+            chain_engine: engine,
+            durable: Arc::default(),
+            fee_estimator: Arc::default(),
+        };
+        let with_engine = musig(Some(Arc::clone(&engine)));
+        let without_engine = musig(None);
+        assert!(
+            with_engine
+                .refuse_if_deposit_timed_out(&trade_id)
+                .await
+                .is_ok(),
+            "no view before the first sync"
+        );
+        engine.sync(&NoSwapTx).await.unwrap();
+        chain.mine_blocks(2);
+        engine.sync(&NoSwapTx).await.unwrap();
+        assert!(
+            with_engine
+                .refuse_if_deposit_timed_out(&trade_id)
+                .await
+                .is_ok(),
+            "a block before the deadline"
+        );
+        chain.mine();
+        engine.sync(&NoSwapTx).await.unwrap();
+        assert_eq!(chain.tip().height, start + 3, "the deadline");
+        let refused = with_engine
+            .refuse_if_deposit_timed_out(&trade_id)
+            .await
+            .unwrap_err();
+        assert_eq!(reason(&refused), Some(Reason::DepositTimedOut), "{refused}");
+        assert!(
+            without_engine
+                .refuse_if_deposit_timed_out(&trade_id)
+                .await
+                .is_ok()
+        );
+        chain.mine_with(vec![deposit_tx]);
+        engine.sync(&NoSwapTx).await.unwrap();
+        assert!(
+            with_engine
+                .refuse_if_deposit_timed_out(&trade_id)
+                .await
+                .is_ok(),
+            "a deposit in a block"
+        );
     }
 
     #[tokio::test]

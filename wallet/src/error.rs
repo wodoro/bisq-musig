@@ -63,6 +63,7 @@ pub enum WalletErrorKind {
     ChainDataSource(#[from] ChainDataSourceError),
     Generic(Box<dyn std::error::Error + Sync + Send + 'static>),
     Cpfp(#[from] crate::cpfp::CpfpError),
+    Reclaim(#[from] crate::reclaim::ReclaimError),
     #[error("coin {0} is held by another trade")]
     AlreadyReserved(OutPoint),
     #[error("this wallet cannot hold coins for a trade")]

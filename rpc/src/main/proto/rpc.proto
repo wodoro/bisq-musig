@@ -280,6 +280,27 @@ message TradeStatus {
   // The number of times the trade was committed to the store: it goes up with every stored
   // change and survives restarts. 0 while nothing is committed, and always without a store.
   uint64 stateSeq = 5;
+  // The deposit timeout (ADR-0005 D7): the first tip at which the daemon reclaims this trader's
+  // deposit inputs if the Deposit Tx was in no block until then. 0 before SignDepositTx, once the
+  // Deposit Tx was in a block (the timeout then never applies again), for a trade signed by an
+  // older daemon, on a daemon without a chain engine, which reclaims nothing, and once this
+  // trader moved the trade on by its own step (its own E or F, a Custom Payout, its Warning Tx).
+  // A seller moved to BuyerReadyToRelease by the buyer's E alone keeps its deadline.
+  uint32 depositDeadline = 6;
+  // Empty, "RECLAIMING" from the deadline, or once a tx other than the Deposit Tx spends or is
+  // queued to spend one of this trader's deposit inputs, until "RECLAIMED": such a spend is
+  // final (6 confirmations), the Deposit Tx can never confirm and the trade is over, in state
+  // Deposit. A Deposit Tx that confirms first ends it, back to empty. New values may be added,
+  // so a client fails the trade on the exact value "RECLAIMED" only and treats every other
+  // value as pending.
+  string depositTimeout = 7;
+  // The seller's open Swap Tx obligation (ADR-0002 D4): with F released, no G received and the
+  // Deposit Tx in a block, the tip from which the daemon sends the Swap Tx and closes the trade
+  // Forced on its own: g_wait blocks after F, at the cutoff at the latest. A restart can delay
+  // it by its message grace, never past the cutoff. 0 otherwise.
+  // depositTimeout and swapDueTip follow the daemon's view of the chain, which a daemon has from
+  // its first sync after a start: until then they read as without a Deposit Tx in a block.
+  uint32 swapDueTip = 8;
 }
 
 // Every message is a complete snapshot (ADR-0005 D5). It carries no raw tx and no key material.

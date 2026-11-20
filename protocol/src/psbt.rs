@@ -573,6 +573,13 @@ mod tests {
         ) -> wallet::error::Result<Transaction> {
             self.wallet.build_cpfp_child(request)
         }
+        fn build_reclaim_tx(
+            &mut self,
+            coins: &[OutPoint],
+            fee_rate: FeeRate,
+        ) -> wallet::error::Result<Transaction> {
+            self.wallet.build_reclaim_tx(coins, fee_rate)
+        }
     }
 
     #[test]

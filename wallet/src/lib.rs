@@ -8,6 +8,7 @@ pub mod error;
 pub mod password;
 pub mod persisted;
 pub mod protocol_wallet_api;
+pub mod reclaim;
 pub mod reservation;
 #[cfg(test)]
 pub mod test_utils;

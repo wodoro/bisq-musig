@@ -87,6 +87,8 @@ impl TradeModel {
             fee_agreement: self.fee_agreement.as_ref().map(fee_agreement_record),
             redirect_receiver_bound: self.redirect_receiver_bound,
             redirect_reserve_released: self.redirect_reserve_released,
+            deposit_clock_tip: self.deposit_clock,
+            seller_released_tip: self.released_tip,
             keys: Some(pb::Keys {
                 buyer_payout_ctx: Some(key_ctx_record(&self.keys.buyer_payout_ctx)),
                 seller_payout_ctx: Some(key_ctx_record(&self.keys.seller_payout_ctx)),
@@ -206,6 +208,8 @@ impl TradeModel {
                 })
                 .transpose()?,
             redirect_reserve_released: record.redirect_reserve_released,
+            deposit_clock: record.deposit_clock_tip,
+            released_tip: record.seller_released_tip.filter(|_| !am_buyer),
         })
     }
 }
@@ -1292,6 +1296,61 @@ mod tests {
         assert_eq!(
             trade.seller.model.fee_agreement(),
             Some(&agreement(Some((1_200, 1_000))))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_deposit_clock_and_the_release_tip_survive_a_record_round_trip() -> Result<()> {
+        // ADR-0005 D7 and ADR-0002 D4: both clocks are on-disk facts, so a restart neither
+        // restarts the deposit timeout nor postpones a due Swap Tx.
+        let mut model = TradeModel::new("clock".into(), Role::SellerAsMaker, Network::Regtest);
+        assert_eq!(model.to_record().deposit_clock_tip, None, "not signed yet");
+        model.start_deposit_clock(7);
+        let copy = restored(&model)?;
+        assert_eq!(copy.to_record().deposit_clock_tip, Some(7));
+        assert_eq!(*copy.encode_record(), *model.encode_record());
+
+        let mut trade = Trade::set_up(true)?;
+        trade.seller.model.record_release_tip(11);
+        trade.buyer.model.record_release_tip(11);
+        restart(&mut trade)?;
+        assert_eq!(trade.seller.model.to_record().seller_released_tip, Some(11));
+        assert_eq!(
+            trade.buyer.model.to_record().seller_released_tip,
+            None,
+            "the buyer releases no F"
+        );
+        // Write-once: a retried release keeps the first tip.
+        trade.seller.model.record_release_tip(20);
+        assert_eq!(trade.seller.model.to_record().seller_released_tip, Some(11));
+        // A record written before the fields has neither, and a buyer's record never a t_F.
+        let mut record = trade.seller.model.to_record();
+        record.deposit_clock_tip = None;
+        record.seller_released_tip = None;
+        let copy = TradeModel::decode_record(&record.encode_to_vec())?;
+        let copied = copy.to_record();
+        assert_eq!(
+            (copied.deposit_clock_tip, copied.seller_released_tip),
+            (None, None)
+        );
+        let mut record = trade.buyer.model.to_record();
+        record.seller_released_tip = Some(3);
+        let copy = TradeModel::decode_record(&record.encode_to_vec())?;
+        assert_eq!(copy.to_record().seller_released_tip, None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_deposit_clock_starts_only_before_the_deposit_is_signed() -> Result<()> {
+        let mut trade = Trade::set_up(true)?;
+        let model = &mut trade.seller.model;
+        assert_eq!(model.state(), TradeState::Deposit);
+        model.start_deposit_clock(5);
+        assert_eq!(
+            model.to_record().deposit_clock_tip,
+            None,
+            "a signed deposit starts no clock"
         );
         Ok(())
     }

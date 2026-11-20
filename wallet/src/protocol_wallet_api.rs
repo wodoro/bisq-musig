@@ -23,6 +23,7 @@ use crate::bmp_wallet::STOP_GAP;
 use crate::cpfp::{self, CpfpRequest};
 use crate::error::WalletErrorKind::MalformedPsbt;
 use crate::error::{Result, WalletErrorKind};
+use crate::reclaim;
 
 /// The Protocol Wallet API is used by the protocol to create and sign transactions.
 /// It's the part of functionality being exposed only to the protocol.
@@ -97,6 +98,11 @@ pub trait ProtocolWalletApi {
     /// a Warning Tx, so that the two confirm together at the request's target (ADR-0003 D4 (b)).
     /// The child is not broadcast nor recorded: it goes out with its parent as a package.
     fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction>;
+    /// Builds and signs the reclaim of `coins`: one tx that spends exactly these unspent coins
+    /// of this wallet, locked ones included, to a fresh change address at `fee_rate` (ADR-0005
+    /// D7, see [`crate::reclaim`]). It double-spends the Deposit Tx whose inputs they are. The tx
+    /// is not broadcast nor recorded; a coin this wallet cannot sign fails the whole call.
+    fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction>;
 }
 
 pub struct MemWallet {
@@ -277,6 +283,10 @@ impl ProtocolWalletApi for MemWallet {
     fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction> {
         self.wallet.build_cpfp_child(request)
     }
+
+    fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction> {
+        self.wallet.build_reclaim_tx(coins, fee_rate)
+    }
 }
 
 impl ProtocolWalletApi for Wallet {
@@ -357,6 +367,10 @@ impl ProtocolWalletApi for Wallet {
     fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction> {
         let locked: Vec<OutPoint> = self.list_locked_unspent().collect();
         cpfp::build_cpfp_child(self, request, &|outpoint| locked.contains(&outpoint))
+    }
+
+    fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction> {
+        reclaim::build_reclaim_tx(self, coins, fee_rate)
     }
 }
 

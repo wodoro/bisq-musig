@@ -34,6 +34,13 @@ message TradeRecord {
   optional uint32 redirect_receiver_bound = 17;
   // Set once the reserve may no longer be needed, before the wallet lets go of it.
   bool redirect_reserve_released = 18;
+  // The tip at which the Deposit Tx was signed, the start of the deposit timeout (ADR-0005 D7),
+  // until the daemon sees the Deposit Tx in a block; absent before signing and from then on.
+  optional uint32 deposit_clock_tip = 19;
+  // t_F of ADR-0002 D4: the tip at which the seller released its key share for the buyer's
+  // payout. Absent for the buyer and in records written before it; the Swap Tx is then due at
+  // the cutoff only.
+  optional uint32 seller_released_tip = 20;
 }
 
 // Block counts, each at most 65535.

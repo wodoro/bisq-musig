@@ -93,8 +93,10 @@ pub const REGTEST_TIMELOCKS: TimelockParams = TimelockParams {
     claim: 5,
 };
 
+/// `swap_margin` is 1, so `t_cut = h_D + 3`: the cooperative regtest flows release message F at
+/// `h_D + 2`, after 3 confirmations, in zone A, and no Swap Tx is due before G (ADR-0002 D4).
 pub const REGTEST_TIMING: TimingPolicy = TimingPolicy {
-    swap_margin: 2,
+    swap_margin: 1,
     g_wait: 1,
     response_margin: 2,
     message_grace: 1,
@@ -285,6 +287,88 @@ impl TimingPolicy {
         timelocks
             .first_claim_tip(warning_height)
             .saturating_sub(self.response_margin as u32)
+    }
+
+    /// `t_cut = h_D + W - 1 - swap_margin` (ADR-0002 D4): a Swap Tx sent at this tip has
+    /// `swap_margin` blocks before a Buyer's Warning Tx of a Deposit Tx confirmed at
+    /// `deposit_height` can be mined.
+    pub const fn swap_cutoff(&self, timelocks: &TimelockParams, deposit_height: u32) -> u32 {
+        timelocks
+            .first_warning_tip(deposit_height)
+            .saturating_sub(self.swap_margin as u32)
+    }
+}
+
+/// The facts [`swap_due`] decides on, all as of the current tip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SwapDueInput {
+    /// `h_D`, the height of the block holding the Deposit Tx in the best chain.
+    pub deposit_height: u32,
+    /// `t_F`, the tip at which the seller released its key share (message F). `None` for a
+    /// release stored without it, by an older binary: the Swap Tx is then due at `t_cut` only.
+    pub released_tip: Option<u32>,
+    /// `t_start`, the tip at which the daemon last started.
+    pub start_tip: u32,
+    /// bisq2 has passed every pending message of the trade to the daemon since the last start
+    /// (ADR-0005 D7 `AckObligations`; no such signal exists yet, so callers pass `false`).
+    pub messages_processed: bool,
+    pub tip: u32,
+}
+
+/// The first tip at which the seller's Swap Tx is due without the messages-processed signal
+/// (ADR-0002 D4): `min(t_cut, max(t_F + g_wait, t_start + message_grace))`. Without a restart
+/// since F this is `min(t_cut, t_F + g_wait)`, as `message_grace <= g_wait`; at or past `t_cut`
+/// (zones B and C) it is at most `t_F`, so the Swap Tx is due at once.
+pub const fn swap_due_tip(
+    timelocks: &TimelockParams,
+    timing: &TimingPolicy,
+    deposit_height: u32,
+    released_tip: Option<u32>,
+    start_tip: u32,
+) -> u32 {
+    let cutoff = timing.swap_cutoff(timelocks, deposit_height);
+    let Some(released) = released_tip else {
+        return cutoff;
+    };
+    let waited = released.saturating_add(timing.g_wait as u32);
+    let graced = start_tip.saturating_add(timing.message_grace as u32);
+    let due = if waited > graced { waited } else { graced };
+    if due < cutoff { due } else { cutoff }
+}
+
+/// `swap_due` of ADR-0002 D4, the single rule for when the seller's Swap Tx goes out while its
+/// obligation is open (F sent, no G): at `t_cut` at the latest, after `g_wait` blocks from F
+/// once the trade's pending messages were processed or the grace after a start ran out. The
+/// client's forced close is the third trigger and goes through `CloseTrade`, not here.
+pub const fn swap_due(
+    timelocks: &TimelockParams,
+    timing: &TimingPolicy,
+    input: &SwapDueInput,
+) -> bool {
+    let due_tip = swap_due_tip(
+        timelocks,
+        timing,
+        input.deposit_height,
+        input.released_tip,
+        input.start_tip,
+    );
+    let signalled = match input.released_tip {
+        Some(released) => {
+            input.messages_processed && input.tip >= released.saturating_add(timing.g_wait as u32)
+        }
+        None => false,
+    };
+    input.tip >= due_tip || signalled
+}
+
+/// `DEPOSIT_TIMEOUT_BLOCKS` (ADR-0002 D2): the blocks after the clock start of a Deposit Tx
+/// never seen confirmed from which the daemon reclaims its own inputs (ADR-0005 D7). Release-gated
+/// like the locks (ADR-0002 Open point 11).
+#[deny(clippy::wildcard_enum_match_arm)]
+pub const fn deposit_timeout_blocks(network: Network) -> u32 {
+    match network {
+        Network::Bitcoin | Network::Testnet | Network::Testnet4 | Network::Signet => 144,
+        Network::Regtest => 3,
     }
 }
 
@@ -590,6 +674,160 @@ mod tests {
         assert_eq!(MAINNET_TIMING.response_deadline(&mainnet, 800_000), 801_295);
         // No wrap on a garbage height.
         assert_eq!(mainnet.first_claim_tip(u32::MAX), u32::MAX - 1);
+    }
+
+    fn swap_is_due(network: Network, input: SwapDueInput) -> bool {
+        let NetworkProfile { timelocks, timing } = profile(network);
+        swap_due(&timelocks, &timing, &input)
+    }
+
+    /// The first tip in `from..` at which the Swap Tx is due, with nothing else changing.
+    fn first_due_tip(network: Network, input: SwapDueInput, from: u32) -> u32 {
+        (from..from + 5000)
+            .find(|&tip| swap_is_due(network, SwapDueInput { tip, ..input }))
+            .expect("due within 5000 blocks")
+    }
+
+    #[test]
+    fn the_swap_tx_is_due_after_the_wait_for_g_or_at_the_cutoff() {
+        // INV-0002-07, without a restart: due exactly from min(t_F + g_wait, t_cut) in zone A,
+        // and at t_F in zones B and C.
+        for network in [Network::Regtest, Network::Bitcoin] {
+            let NetworkProfile { timelocks, timing } = profile(network);
+            let h_d = 1000;
+            let w = u32::from(timelocks.warning);
+            let cutoff = timing.swap_cutoff(&timelocks, h_d);
+            assert_eq!(cutoff, h_d + w - 1 - u32::from(timing.swap_margin));
+            let g_wait = u32::from(timing.g_wait);
+            for released in [
+                h_d,
+                h_d + 1,
+                cutoff - 1,
+                cutoff,
+                h_d + w - 2,
+                h_d + w - 1,
+                h_d + w + 10,
+            ] {
+                let input = SwapDueInput {
+                    deposit_height: h_d,
+                    released_tip: Some(released),
+                    start_tip: h_d - 10,
+                    messages_processed: false,
+                    tip: released,
+                };
+                let expected = (released + g_wait).min(cutoff).max(released);
+                assert_eq!(
+                    first_due_tip(network, input, released),
+                    expected,
+                    "{network} t_F={released}"
+                );
+                if released >= cutoff {
+                    assert!(swap_is_due(network, input), "{network} zone B/C at t_F");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn after_a_restart_the_swap_tx_waits_for_the_signal_or_the_grace_but_never_past_the_cutoff() {
+        // INV-0002-07, after a restart with t_F + g_wait passed.
+        for network in [Network::Regtest, Network::Bitcoin] {
+            let NetworkProfile { timelocks, timing } = profile(network);
+            let h_d = 1000;
+            let cutoff = timing.swap_cutoff(&timelocks, h_d);
+            let grace = u32::from(timing.message_grace);
+            let released = h_d;
+            let start = released + u32::from(timing.g_wait);
+            let input = SwapDueInput {
+                deposit_height: h_d,
+                released_tip: Some(released),
+                start_tip: start,
+                messages_processed: false,
+                tip: start,
+            };
+            assert!(!swap_is_due(network, input), "{network}: the grace runs");
+            assert_eq!(
+                first_due_tip(network, input, start),
+                (start + grace).min(cutoff),
+                "{network}"
+            );
+            assert!(
+                swap_is_due(
+                    network,
+                    SwapDueInput {
+                        messages_processed: true,
+                        ..input
+                    }
+                ),
+                "{network}: the signal ends the grace"
+            );
+            // A start so late that the grace passes the cutoff: due at the cutoff regardless.
+            let late = SwapDueInput {
+                start_tip: cutoff,
+                tip: cutoff,
+                ..input
+            };
+            assert!(swap_is_due(network, late), "{network}");
+            // The signal never makes it due before t_F + g_wait.
+            let early = SwapDueInput {
+                start_tip: released,
+                tip: released + u32::from(timing.g_wait) - 1,
+                messages_processed: true,
+                ..input
+            };
+            assert!(!swap_is_due(network, early), "{network}");
+        }
+    }
+
+    #[test]
+    fn the_swap_tx_due_tip_follows_a_reorg_of_the_deposit() {
+        // INV-0002-07: h_D moved by one block in either direction.
+        for network in [Network::Regtest, Network::Bitcoin] {
+            let NetworkProfile { timelocks, timing } = profile(network);
+            for h_d in [999, 1000, 1001] {
+                let input = SwapDueInput {
+                    deposit_height: h_d,
+                    released_tip: None,
+                    start_tip: 0,
+                    messages_processed: true,
+                    tip: 0,
+                };
+                // A release stored without its tip is due at the cutoff only, signal or not.
+                assert_eq!(
+                    first_due_tip(network, input, 0),
+                    timing.swap_cutoff(&timelocks, h_d),
+                    "{network} h_D={h_d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_regtest_release_two_blocks_after_the_deposit_is_in_zone_a() {
+        // The cooperative regtest flows release message F at tip h_D + 2, after the deposit has
+        // 3 confirmations, and close at the same tip: zone A, so no Swap Tx is due before G.
+        let NetworkProfile { timelocks, timing } = profile(Network::Regtest);
+        let h_d = 1000;
+        assert_eq!(timing.swap_cutoff(&timelocks, h_d), h_d + 3);
+        let at_release = SwapDueInput {
+            deposit_height: h_d,
+            released_tip: Some(h_d + 2),
+            start_tip: h_d,
+            messages_processed: false,
+            tip: h_d + 2,
+        };
+        assert!(!swap_is_due(Network::Regtest, at_release));
+        // The mainnet cutoff is unchanged: h_D + 1295.
+        let NetworkProfile { timelocks, timing } = profile(Network::Bitcoin);
+        assert_eq!(timing.swap_cutoff(&timelocks, h_d), h_d + 1295);
+    }
+
+    #[test]
+    fn the_deposit_timeout_is_a_day_on_public_networks_and_three_blocks_on_regtest() {
+        for network in NETWORKS {
+            let expected = if network == Network::Regtest { 3 } else { 144 };
+            assert_eq!(deposit_timeout_blocks(network), expected, "{network}");
+        }
     }
 
     fn respond(network: Network, input: ResponseInput) -> Response {
