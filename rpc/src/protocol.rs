@@ -8,6 +8,7 @@ use bdk_wallet::bitcoin::{
     Address, Amount, BlockHash, FeeRate, Network, OutPoint, Psbt, Script, ScriptBuf, TapSighash,
     Transaction, Txid, Weight, XOnlyPublicKey,
 };
+use bdk_wallet::error::CreateTxError;
 use musig2::secp::{MaybeScalar, Point, Scalar};
 use musig2::{PartialSignature, PubNonce};
 use protocol::chain_watch::{ESCROW_VOUT, Party, SpendClass, TradeTxids};
@@ -92,6 +93,11 @@ pub struct TradeModel {
     seller_txs: ArbitrationTxs,
     /// The negotiated fee rates, if the trade was set up with negotiation (ADR-0003 D2).
     fee_agreement: Option<FeeAgreement>,
+    /// The receiver bound that sized our Redirect reserve (ADR-0003 D4 (e)); `None` for a trade
+    /// set up before it, which has no reserve.
+    redirect_receiver_bound: Option<u32>,
+    /// Set once INV-0003-11 lets the reserve go, and committed before the wallet's hold ends.
+    redirect_reserve_released: bool,
 }
 
 /// The fee rates the two traders negotiated (ADR-0003 D2): the taker's ranges, which the taker's
@@ -332,6 +338,8 @@ impl TradeModel {
             buyer_txs: ArbitrationTxs::default(),
             seller_txs: ArbitrationTxs::default(),
             fee_agreement: None,
+            redirect_receiver_bound: None,
+            redirect_reserve_released: false,
         };
         for txs in [&mut trade_model.buyer_txs, &mut trade_model.seller_txs] {
             txs.warning.builder.set_lock_time(timelocks.warning_lock_time());
@@ -507,6 +515,59 @@ impl TradeModel {
             .map(|r| r.require_network(network)).transpose()?
             .into_iter().collect())?;
         Ok(())
+    }
+
+    /// The most receivers our Redirect Tx may have, which sizes our Redirect reserve (ADR-0003
+    /// D4 (e)): 1 to [`fees::MAX_REDIRECT_RECEIVERS`], and the same again on a retry.
+    pub fn set_redirect_receiver_bound(&mut self, bound: u32) -> Result<()> {
+        if !(1..=fees::MAX_REDIRECT_RECEIVERS).contains(&bound) {
+            return Err(ProtocolErrorKind::OutOfBounds("redirectReceiverBound"));
+        }
+        if self.redirect_receiver_bound.is_some_and(|set| set != bound) {
+            return Err(ProtocolErrorKind::ConflictingValue("redirectReceiverBound"));
+        }
+        self.redirect_receiver_bound = Some(bound);
+        Ok(())
+    }
+
+    /// R of ADR-0003 D4 (e), if the trade has a reserve: enough for a child that lifts a Redirect
+    /// Tx with the bound's receivers to the reserve rate.
+    pub fn redirect_reserve_amount(&self) -> Result<Option<Amount>> {
+        self.redirect_receiver_bound
+            .map(|bound| {
+                fees::reserve_amount(self.prepared_tx_fee_rate()?, bound)
+                    .map_err(|_| ProtocolErrorKind::OutOfBounds("redirectReceiverBound"))
+            })
+            .transpose()
+    }
+
+    /// Our Redirect reserve in the Deposit Tx, if the trade has one.
+    pub fn redirect_reserve(&self) -> Result<Option<transaction::TxOutput>> {
+        if self.redirect_receiver_bound.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.deposit_tx.builder.redirect_reserve(self.am_buyer())?,
+        ))
+    }
+
+    /// Whether the wallet holds our Redirect reserve for the trade: from before our Deposit Tx
+    /// signature until INV-0003-11 lets it go.
+    pub fn redirect_reserve_held(&self) -> bool {
+        self.redirect_receiver_bound.is_some()
+            && !self.redirect_reserve_released
+            && self.state != TradeState::Init
+    }
+
+    pub const fn redirect_reserve_released(&self) -> bool {
+        self.redirect_reserve_released
+    }
+
+    /// Records that the reserve is no longer needed. Returns whether the model changed.
+    pub fn release_redirect_reserve(&mut self) -> bool {
+        let held = self.redirect_reserve_held();
+        self.redirect_reserve_released |= held;
+        held
     }
 
     pub fn redirection_amount_msat(&self) -> Result<u64> {
@@ -702,17 +763,31 @@ impl TradeModel {
 
     /// Selects our funding coins and locks them in `wallet`, which must stay borrowed throughout
     /// so that nothing else can select them in between.
+    ///
+    /// With a receiver bound, the half has our Redirect reserve; a wallet that cannot fund it is
+    /// refused here, before any nonce of the trade.
     pub fn init_my_half_deposit_psbt(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<()> {
-        if self.am_buyer() {
-            self.deposit_tx
-                .builder
-                .init_buyers_half_psbt(wallet, &mut rand::rng())?;
+        let reserve = self.redirect_reserve_amount()?;
+        let am_buyer = self.am_buyer();
+        let builder = &mut self.deposit_tx.builder;
+        let made = if am_buyer {
+            builder
+                .init_buyers_half_psbt(wallet, reserve, &mut rand::rng())
+                .map(drop)
         } else {
-            self.deposit_tx
-                .builder
-                .init_sellers_half_psbt(wallet, &mut rand::rng())?;
+            builder
+                .init_sellers_half_psbt(wallet, reserve, &mut rand::rng())
+                .map(drop)
+        };
+        match (made, reserve) {
+            (
+                Err(TransactionErrorKind::Wallet(WalletErrorKind::CreateTx(
+                    CreateTxError::CoinSelection(_),
+                ))),
+                Some(reserve),
+            ) => Err(ProtocolErrorKind::NoFundsForRedirectReserve { reserve }),
+            (made, _) => Ok(made?),
         }
-        Ok(())
     }
 
     pub fn my_half_deposit_psbt(&self) -> Result<&Psbt> {
@@ -910,6 +985,14 @@ impl TradeModel {
 
     pub fn check_redirect_tx_params(&self) -> Result<()> {
         let receivers = self.redirection_receivers()?;
+        if let Some(bound) = self.redirect_receiver_bound {
+            if usize::try_from(bound).is_ok_and(|bound| receivers.len() > bound) {
+                return Err(ProtocolErrorKind::TooManyRedirectReceivers {
+                    count: receivers.len(),
+                    bound,
+                });
+            }
+        }
         let fee_rate = self.prepared_tx_fee_rate()?;
         let available_msat = self.redirection_amount_msat()?;
         let used_msat =
@@ -1149,14 +1232,32 @@ impl TradeModel {
             ctx.ensure_secret_nonce_used()?;
         }
         self.penalty_tx.input_sig_ctx.ensure_secret_nonce_used()?;
+        // INV-0003-11: the reserve is held before our Deposit Tx signature, so from the moment
+        // the deposit can confirm no other spend of the wallet can take it. A wallet that cannot
+        // hold it refuses the trade here, before the deposit is signed.
+        if let Some(reserve) = self.redirect_reserve()? {
+            wallet.reserve_utxos(&self.trade_id, &[reserve.outpoint])?;
+        }
         // Now sign the Deposit Tx. It is CRITICAL that we don't share the PSBT or signed tx until
         // the trade state has successfully advanced past `Init` to `Deposit`.
-        if self.am_buyer() {
-            self.deposit_tx.builder.sign_buyer_inputs(wallet)?;
+        let am_buyer = self.am_buyer();
+        let builder = &mut self.deposit_tx.builder;
+        let signed = if am_buyer {
+            builder.sign_buyer_inputs(wallet).map(drop)
         } else {
-            self.deposit_tx.builder.sign_seller_inputs(wallet)?;
+            builder.sign_seller_inputs(wallet).map(drop)
+        };
+        let signed = signed
+            .map_err(ProtocolErrorKind::from)
+            .and_then(|()| self.update_state(TradeState::Deposit));
+        if signed.is_err() && self.state == TradeState::Init {
+            // Nothing signed has left the process, so the hold ends with this attempt. A commit
+            // of the step that fails afterwards leaves it to the next open of the store.
+            if let Err(e) = wallet.release_utxos(&self.trade_id) {
+                warn!(trade_id = self.trade_id, error = %e, "The Redirect reserve of a failed deposit signature stays held.");
+            }
         }
-        self.update_state(TradeState::Deposit)
+        signed
     }
 
     /// Peers who agree on wrongly wired signing contexts would produce prepared txs that are
@@ -2127,6 +2228,15 @@ pub enum ProtocolErrorKind {
     ExcessRedirectionFunds {
         available_msat: u64,
         used_msat: u64,
+    },
+    #[error("{count} redirection receivers, above the bound of {bound} the reserve is sized for")]
+    TooManyRedirectReceivers {
+        count: usize,
+        bound: u32,
+    },
+    #[error("the wallet cannot fund the deposit, its fee and the Redirect reserve of {reserve}")]
+    NoFundsForRedirectReserve {
+        reserve: Amount,
     },
     AddressParse(#[from] bdk_wallet::bitcoin::address::ParseError),
     Transaction(#[from] TransactionErrorKind),

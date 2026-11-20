@@ -43,6 +43,7 @@ use crate::protocol_wallet_api::{
     ProtocolWalletApi, WalletExt, finish_standard_psbt, internal_key_at_index,
     sign_selected_inputs_with,
 };
+use crate::reservation::CoinReservations;
 use crate::utils::{derive_key_from_password, key_verifier};
 use crate::wallet_info::{PubAddressInfo, TxInfo, TxInputInfo, TxOutputInfo, UtxoInfo};
 /// An external (non-HD) private key imported into the wallet, together with the Taproot output
@@ -200,6 +201,9 @@ pub struct BMPWallet {
     /// The reserved indices whose internal key went into a multisig key, mirrored in
     /// [`Self::RESERVED_KEYS_TABLE`]. They are never released.
     key_reservations: BTreeSet<u32>,
+    /// Coins held for trades by trade id (ADR-0003 D4 (e)), mirrored in
+    /// [`Self::COIN_RESERVATIONS_TABLE`]; each is also locked, so coin selection skips it.
+    coin_reservations: CoinReservations,
     /// Argon2 salt backing the current database key, mirrored on disk as `<db_path>.salt`.
     salt: Vec<u8>,
     /// SHA-256 fingerprint of the `SQLCipher` key currently in force. Retained so a caller-
@@ -227,6 +231,7 @@ impl BMPWallet {
     /// Same rows as [`Self::RESERVED_ADDRESSES_TABLE`], never released.
     pub(crate) const RESERVED_KEYS_TABLE: &'static str = "bmp_reserved_keys";
     pub(crate) const ADDRESS_CURSORS_TABLE: &'static str = "bmp_address_cursors";
+    pub(crate) const COIN_RESERVATIONS_TABLE: &'static str = "bmp_coin_reservations";
 
     const fn keychain_code(key_chain: KeychainKind) -> u8 {
         match key_chain {
@@ -265,6 +270,35 @@ impl BMPWallet {
             .map(|(index, _)| index)
             .collect();
         Ok((addresses, keys))
+    }
+
+    /// Creates the coin reservation table if needed and reads it.
+    fn load_coin_reservations(db: &mut Connection) -> Result<CoinReservations> {
+        Connection::init_coin_reservations(db, Self::COIN_RESERVATIONS_TABLE)?;
+        Ok(
+            Connection::load_coin_reservations(db, Self::COIN_RESERVATIONS_TABLE)?
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    /// Locks every held coin again, as a stop between a hold's row and its lock leaves the coin
+    /// selectable.
+    fn lock_reserved_coins(mut self) -> Result<Self> {
+        let unlocked: Vec<OutPoint> = self
+            .coin_reservations
+            .to_vec()
+            .into_iter()
+            .map(|(outpoint, _)| outpoint)
+            .filter(|outpoint| !self.is_outpoint_locked(*outpoint))
+            .collect();
+        if !unlocked.is_empty() {
+            for outpoint in unlocked {
+                self.lock_outpoint(outpoint);
+            }
+            self.persist()?;
+        }
+        Ok(self)
     }
 
     fn bip86_keys_from_seed_phrase(network: Network, mnemonic: &Mnemonic) -> Result<Bip86Keys> {
@@ -714,9 +748,10 @@ impl BMPWallet {
 
         let wallet = Self::create_wallet_from_seed(&mut db, network, mnemonic, lookahead)?;
         let (address_reservations, key_reservations) = Self::load_reservations(&mut db)?;
+        let coin_reservations = Self::load_coin_reservations(&mut db)?;
         let address_cursors = Self::load_address_cursors(&mut db)?;
 
-        Ok(Self {
+        Self {
             wallet,
             imported_keys: HashMap::new(),
             imported_wallets: Vec::new(),
@@ -725,9 +760,11 @@ impl BMPWallet {
             address_cursors,
             address_reservations,
             key_reservations,
+            coin_reservations,
             salt,
             key_verifier: key_verifier(&key),
-        })
+        }
+        .lock_reserved_coins()
     }
 
     /// The tip height of each imported key's sub-wallet.
@@ -1543,9 +1580,10 @@ impl BMPWallet {
             Self::load_imported_wallets(imported_keys.values(), &storage, network, &db_key)?
         };
         let (address_reservations, key_reservations) = Self::load_reservations(&mut db)?;
+        let coin_reservations = Self::load_coin_reservations(&mut db)?;
         let address_cursors = Self::load_address_cursors(&mut db)?;
 
-        Ok(Self {
+        Self {
             wallet,
             imported_keys,
             imported_wallets,
@@ -1554,9 +1592,11 @@ impl BMPWallet {
             address_cursors,
             address_reservations,
             key_reservations,
+            coin_reservations,
             salt,
             key_verifier: key_verifier(&key),
-        })
+        }
+        .lock_reserved_coins()
     }
 }
 
@@ -1650,7 +1690,12 @@ impl ProtocolWalletApi for BMPWallet {
         Ok(())
     }
 
+    /// A coin held for a trade stays locked: only [`Self::release_utxos`] of its owner ends that
+    /// lock, so "held implies locked" does not rest on every caller.
     fn unlock_utxo(&mut self, utxo: OutPoint) -> Result<()> {
+        if self.coin_reservations.owner_of(utxo).is_some() {
+            return Err(WalletErrorKind::AlreadyReserved(utxo));
+        }
         self.unlock_outpoint(utxo);
         self.persist()?;
         Ok(())
@@ -1658,6 +1703,47 @@ impl ProtocolWalletApi for BMPWallet {
 
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.is_outpoint_locked(utxo)
+    }
+
+    /// The rows first, then the locks: a stop in between leaves held coins that the next load
+    /// locks again. A coin already locked by another hold of the owner stays as it is.
+    fn reserve_utxos(&mut self, owner: &str, outpoints: &[OutPoint]) -> Result<()> {
+        let new = self.coin_reservations.new_holds(owner, outpoints)?;
+        if new.is_empty() {
+            return Ok(());
+        }
+        Connection::store_coin_reservations(
+            &mut self.db,
+            Self::COIN_RESERVATIONS_TABLE,
+            owner,
+            &new,
+        )?;
+        self.coin_reservations.insert(owner, &new);
+        for outpoint in new {
+            self.lock_outpoint(outpoint);
+        }
+        self.persist()?;
+        Ok(())
+    }
+
+    /// The rows first, then the locks: a stop in between leaves locks that no hold owns, which
+    /// the daemon's sweep of stray locks releases at its next start.
+    fn release_utxos(&mut self, owner: &str) -> Result<Vec<OutPoint>> {
+        let held = self.coin_reservations.held_by(owner);
+        if held.is_empty() {
+            return Ok(held);
+        }
+        Connection::delete_coin_reservations(&mut self.db, Self::COIN_RESERVATIONS_TABLE, owner)?;
+        self.coin_reservations.release(owner);
+        for outpoint in &held {
+            self.unlock_outpoint(*outpoint);
+        }
+        self.persist()?;
+        Ok(held)
+    }
+
+    fn reserved_utxos(&self) -> Vec<(OutPoint, String)> {
+        self.coin_reservations.to_vec()
     }
 
     /// From the HD wallet's coins only; the change address it reveals is persisted.

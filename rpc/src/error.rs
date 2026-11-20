@@ -246,9 +246,10 @@ pub(crate) const fn protocol_reason(error: &ProtocolErrorKind) -> Reason {
         | P::NonTaprootAddress
         | P::SharedOutputScript
         | P::MalformedPreparedTx(_) => Reason::InvalidPeerData,
-        P::InsufficientRedirectionFunds { .. } | P::ExcessRedirectionFunds { .. } => {
-            Reason::InvalidReceiverList
-        }
+        P::InsufficientRedirectionFunds { .. }
+        | P::ExcessRedirectionFunds { .. }
+        | P::TooManyRedirectReceivers { .. } => Reason::InvalidReceiverList,
+        P::NoFundsForRedirectReserve { .. } => Reason::InsufficientFunds,
         P::FeeBudgetExceeded { .. } => Reason::InvalidTradeParameters,
         P::MiswiredSigningContext | P::UnsupportedClosureType(_) => Reason::InternalError,
         P::Transaction(e) => transaction_reason(e),
@@ -349,6 +350,8 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         W::Cpfp(
             wallet::cpfp::CpfpError::AlreadyAtTarget | wallet::cpfp::CpfpError::NotAReplacement,
         ) => Reason::IllegalState,
+        // A coin of another trade: the request that asked for it cannot get it, whatever retries.
+        W::AlreadyReserved(_) => Reason::IllegalState,
         W::NotTaprootAddress => Reason::InvalidRequest,
         W::MalformedPsbt | W::Signer(SignerError::MissingWitnessUtxo) => Reason::PeerPsbtInvalid,
         W::Persistence(_) => Reason::StoreFailure,
@@ -356,6 +359,7 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         | W::KeyDerivation(_)
         | W::DuplicateKey
         | W::ImportUnsupported
+        | W::ReservationUnsupported
         | W::Signer(_)
         | W::Conversion(_)
         | W::CreateTx(_)
@@ -737,6 +741,16 @@ mod tests {
                 Reason::InvalidReceiverList,
             ),
             (
+                P::TooManyRedirectReceivers { count: 2, bound: 1 },
+                Reason::InvalidReceiverList,
+            ),
+            (
+                P::NoFundsForRedirectReserve {
+                    reserve: bdk_wallet::bitcoin::Amount::from_sat(24_725),
+                },
+                Reason::InsufficientFunds,
+            ),
+            (
                 P::FeeBudgetExceeded {
                     fee: bdk_wallet::bitcoin::Amount::from_sat(2),
                     budget: bdk_wallet::bitcoin::Amount::ONE_SAT,
@@ -881,6 +895,11 @@ mod tests {
             ),
             (P::Wallet(W::InvalidUTXO), Reason::InputsSpent),
             (P::Wallet(W::NotTaprootAddress), Reason::InvalidRequest),
+            (
+                P::Wallet(W::AlreadyReserved(bdk_wallet::bitcoin::OutPoint::null())),
+                Reason::IllegalState,
+            ),
+            (P::Wallet(W::ReservationUnsupported), Reason::InternalError),
             (P::Wallet(W::MalformedPsbt), Reason::PeerPsbtInvalid),
             (P::Wallet(W::Persistence(io().into())), Reason::StoreFailure),
             (P::Wallet(W::DuplicateKey), Reason::InternalError),

@@ -28,6 +28,12 @@ message TradeRecord {
   TimingPolicy timing_policy = 15;
   // Absent for a trade set up without fee rate negotiation, and in records written before it.
   FeeAgreement fee_agreement = 16;
+  // The receiver bound of NonceSharesRequest, which sized the trader's Redirect reserve (ADR-0003
+  // D4 (e)). Absent in records written before it: such a trade has no reserve. The reserve's
+  // outpoint is not stored, as it follows from the half PSBT and the Deposit PSBT.
+  optional uint32 redirect_receiver_bound = 17;
+  // Set once the reserve may no longer be needed, before the wallet lets go of it.
+  bool redirect_reserve_released = 18;
 }
 
 // Block counts, each at most 65535.

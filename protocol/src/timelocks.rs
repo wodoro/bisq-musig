@@ -16,8 +16,9 @@
 //!   messages first (the grace of [`choose_response`]) but never past
 //!   [`TimingPolicy::response_deadline`] (`h_W + C - 1 - response_margin`), which leaves
 //!   `response_margin` blocks for it to confirm, as long as it pays what the blocks then ask: it is
-//!   presigned, and until its CPFP child from a reserved coin is built (ADR-0003 D4 (e), RP-04) a
-//!   fee market above its rate can keep it out of them until the Claim Tx is valid.
+//!   presigned, so a fee market above its rate is met by its CPFP child from the trader's Redirect
+//!   reserve (ADR-0003 D4 (e)), which lifts it to the reserve rate, or else from wallet coins; a
+//!   market above what either funds can keep it out of them until the Claim Tx is valid.
 //! - The poster may broadcast its Claim Tx from tip [`TimelockParams::first_claim_tip`] (`h_W + C -
 //!   1`); it is mined at height `h_W + C` at the earliest.
 //! - So a Redirect Tx (or Penalty Tx) mined at a height up to `h_W + C - 1` wins: the escrow is

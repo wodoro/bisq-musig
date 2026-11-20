@@ -10,6 +10,7 @@ use bdk_wallet::miniscript::descriptor::TapTree;
 use musig2::secp::Scalar;
 use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
+use wallet::reservation::CoinReservations;
 
 use crate::psbt::Redact as _;
 use crate::transaction::{TransactionErrorKind, TxOutput};
@@ -25,6 +26,7 @@ struct MockTradeWallet<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Addres
     internal_key: Option<XOnlyPublicKey>,
     script_sigs: BTreeMap<XOnlyPublicKey, Vec<Signature>>,
     locked: BTreeSet<OutPoint>,
+    reserved: CoinReservations,
 }
 
 impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWalletApi
@@ -181,6 +183,24 @@ impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWallet
         self.locked.contains(&utxo)
     }
 
+    fn reserve_utxos(&mut self, owner: &str, outpoints: &[OutPoint]) -> wallet::error::Result<()> {
+        let new = self.reserved.reserve(owner, outpoints)?;
+        self.locked.extend(new);
+        Ok(())
+    }
+
+    fn release_utxos(&mut self, owner: &str) -> wallet::error::Result<Vec<OutPoint>> {
+        let released = self.reserved.release(owner);
+        for outpoint in &released {
+            self.locked.remove(outpoint);
+        }
+        Ok(released)
+    }
+
+    fn reserved_utxos(&self) -> Vec<(OutPoint, String)> {
+        self.reserved.to_vec()
+    }
+
     fn build_cpfp_child(
         &mut self,
         _request: &wallet::cpfp::CpfpRequest<'_>,
@@ -223,6 +243,7 @@ pub fn mock_buyer_trade_wallet() -> impl ProtocolWalletApi {
         internal_key,
         script_sigs,
         locked: BTreeSet::new(),
+        reserved: CoinReservations::default(),
     }
 }
 
@@ -262,6 +283,7 @@ pub fn mock_seller_trade_wallet() -> impl ProtocolWalletApi {
         internal_key,
         script_sigs,
         locked: BTreeSet::new(),
+        reserved: CoinReservations::default(),
     }
 }
 

@@ -1,5 +1,5 @@
-use bdk_wallet::bitcoin::Txid;
 use bdk_wallet::bitcoin::psbt::ExtractTxError;
+use bdk_wallet::bitcoin::{OutPoint, Txid};
 use thiserror::Error;
 
 use crate::persisted::PersistenceError;
@@ -63,6 +63,10 @@ pub enum WalletErrorKind {
     ChainDataSource(#[from] ChainDataSourceError),
     Generic(Box<dyn std::error::Error + Sync + Send + 'static>),
     Cpfp(#[from] crate::cpfp::CpfpError),
+    #[error("coin {0} is held by another trade")]
+    AlreadyReserved(OutPoint),
+    #[error("this wallet cannot hold coins for a trade")]
+    ReservationUnsupported,
     #[error("transaction {0} is not known to the wallet")]
     TransactionNotFound(Txid),
     #[error("transaction {0} is confirmed, so it cannot be rebroadcast or abandoned")]

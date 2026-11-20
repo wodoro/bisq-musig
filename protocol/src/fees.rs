@@ -45,6 +45,9 @@ pub const P2TR_OUTPUT_WEIGHT: Weight = Weight::from_wu(172);
 /// The signed weight of a Redirect Tx without receivers: one input, the anchor, the base. The
 /// one that `transaction`'s tests check against signed Redirect Txs.
 pub const REDIRECT_TX_BASE_WEIGHT: Weight = crate::transaction::SIGNED_REDIRECT_TX_BASE_WEIGHT;
+/// The most receivers whose Redirect Tx stays within the TRUC weight limit, `floor((40,000 - 444)
+/// / 172)` (ADR-0007 D6): the largest receiver bound a trade's reserve is sized for.
+pub const MAX_REDIRECT_RECEIVERS: u32 = 229;
 
 /// How often and how hard an unconfirmed tx is bumped (ADR-0003 D4 (d)).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -286,7 +289,6 @@ pub fn cpfp_child_fee(
 
 /// The rate at which the Redirect reserve is sized: `min(cap, max(RESERVE_MIN_FEE_RATE, 4 x
 /// prepared rate))` (ADR-0003 D4 (e)).
-// TODO(RP-04): no caller yet; the Redirect reserve's selection at setup calls it (WP-10).
 pub fn reserve_fee_rate(prepared_rate: FeeRate) -> FeeRate {
     scaled(prepared_rate, RESERVE_FEE_RATE_MULTIPLIER, 1, false)
         .max(RESERVE_MIN_FEE_RATE)
@@ -295,7 +297,6 @@ pub fn reserve_fee_rate(prepared_rate: FeeRate) -> FeeRate {
 
 /// The value of a trader's Redirect reserve, for at most `receiver_bound` receivers: enough for a
 /// child that lifts the largest Redirect Tx to [`reserve_fee_rate`] on its own (ADR-0003 D4 (e)).
-// TODO(RP-04): no caller yet; the Redirect reserve's selection at setup calls it (WP-10).
 pub fn reserve_amount(prepared_rate: FeeRate, receiver_bound: u32) -> Result<Amount> {
     let redirect_weight = P2TR_OUTPUT_WEIGHT
         .checked_mul(u64::from(receiver_bound))
@@ -686,9 +687,51 @@ mod tests {
         assert_eq!(reserve_fee_rate(prepared), RESERVE_MIN_FEE_RATE);
         assert_eq!(reserve_amount(prepared, 5), Ok(Amount::from_sat(24_725)));
         assert_eq!(reserve_amount(prepared, 20), Ok(Amount::from_sat(56_975)));
+        let redirect_weight = |n: u64| REDIRECT_TX_BASE_WEIGHT + P2TR_OUTPUT_WEIGHT * n;
+        let max = u64::from(MAX_REDIRECT_RECEIVERS);
+        assert!(redirect_weight(max) <= crate::transaction::MAX_TRUC_TX_WEIGHT);
+        assert!(redirect_weight(max + 1) > crate::transaction::MAX_TRUC_TX_WEIGHT);
         // Above the minimum the rate is four times the prepared rate, and never above the cap.
         assert_eq!(reserve_fee_rate(kwu(5_000)), kwu(20_000));
         assert_eq!(reserve_fee_rate(kwu(200_000)), FEE_RATE_CAP);
+    }
+
+    #[test]
+    fn the_reserve_over_every_bound_and_rates_on_both_sides_of_its_minimum() {
+        // INV-0003-10, as a table: n up to the ADR-0007 cap, prepared rates below, at and above
+        // the 4x minimum and at the cap. R is the reserve rate on the largest Redirect Tx and its
+        // child, rounded up, computed here on its own, never overflows, and grows with both.
+        let bounds = [1, 5, 20, MAX_REDIRECT_RECEIVERS];
+        let prepared = [
+            250,
+            2_500,
+            3_125,
+            5_000,
+            62_500,
+            FEE_RATE_CAP.to_sat_per_kwu(),
+        ];
+        let mut by_rate = vec![Amount::ZERO; bounds.len()];
+        for sat_per_kwu in prepared {
+            let rate = (sat_per_kwu * 4).clamp(12_500, 250_000);
+            assert_eq!(reserve_fee_rate(kwu(sat_per_kwu)), kwu(rate));
+            let mut by_bound = Amount::ZERO;
+            for (i, n) in bounds.into_iter().enumerate() {
+                let weight = REDIRECT_TX_BASE_WEIGHT.to_wu()
+                    + 172 * u64::from(n)
+                    + CPFP_CHILD_WEIGHT.to_wu();
+                let reserve = reserve_amount(kwu(sat_per_kwu), n).expect("no overflow");
+                assert_eq!(
+                    reserve,
+                    Amount::from_sat((rate * weight).div_ceil(1_000)),
+                    "n = {n} at {sat_per_kwu} sat/kwu"
+                );
+                assert!(reserve > by_bound && reserve >= by_rate[i]);
+                by_bound = reserve;
+                by_rate[i] = reserve;
+            }
+        }
+        // The largest R of all: the cap rate on 229 receivers.
+        assert_eq!(by_rate[3], Amount::from_sat(10_126_500));
     }
 
     fn input(previous: Option<u64>, to_deadline: Option<u32>, since_bump: u32) -> BumpInput {

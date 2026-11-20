@@ -765,11 +765,11 @@ impl DepositTx {
 
         let psbt = if ctx.am_buyer() {
             self.builder
-                .init_buyers_half_psbt(&mut *ctx.funds, &mut rand::rng())?
+                .init_buyers_half_psbt(&mut *ctx.funds, None, &mut rand::rng())?
                 .buyers_half_psbt()?
         } else {
             self.builder
-                .init_sellers_half_psbt(&mut *ctx.funds, &mut rand::rng())?
+                .init_sellers_half_psbt(&mut *ctx.funds, None, &mut rand::rng())?
                 .sellers_half_psbt()?
         };
         Ok(psbt.clone())

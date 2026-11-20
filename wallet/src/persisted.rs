@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose;
+use bdk_wallet::bitcoin::OutPoint;
 use bdk_wallet::bitcoin::hex::DisplayHex as _;
 use bdk_wallet::{ChangeSet, WalletPersister};
 use rand::RngCore as _;
+use rusqlite::types::Type;
 use rusqlite::{Connection, ErrorCode, named_params};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -442,6 +444,24 @@ pub trait BMPWalletPersister: WalletPersister {
 
     fn store_address_cursor(db: &mut Self::DB, table: &str, keychain: u8, index: u32)
     -> Result<()>;
+
+    /// Creates the table of coins held for trades unless it exists, so that wallets made before
+    /// it get it on load.
+    fn init_coin_reservations(db: &mut Self::DB, table: &str) -> Result<()>;
+
+    /// Every row as `(outpoint, owner)`.
+    fn load_coin_reservations(db: &mut Self::DB, table: &str) -> Result<Vec<(OutPoint, String)>>;
+
+    /// Adds a row for `owner` per outpoint, all in one transaction.
+    fn store_coin_reservations(
+        db: &mut Self::DB,
+        table: &str,
+        owner: &str,
+        outpoints: &[OutPoint],
+    ) -> Result<()>;
+
+    /// Deletes every row of `owner`.
+    fn delete_coin_reservations(db: &mut Self::DB, table: &str, owner: &str) -> Result<()>;
 }
 
 impl BMPWalletPersister for Connection {
@@ -619,6 +639,56 @@ impl BMPWalletPersister for Connection {
         db.execute(
             &format!("INSERT OR REPLACE INTO {table} (keychain, idx) VALUES (:keychain, :idx)"),
             named_params! { ":keychain": keychain, ":idx": index },
+        )?;
+        Ok(())
+    }
+
+    fn init_coin_reservations(db: &mut Self::DB, table: &str) -> Result<()> {
+        db.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {table} ( \
+                outpoint TEXT PRIMARY KEY NOT NULL, \
+                owner TEXT NOT NULL \
+            ) STRICT"
+        ))?;
+        Ok(())
+    }
+
+    fn load_coin_reservations(db: &mut Self::DB, table: &str) -> Result<Vec<(OutPoint, String)>> {
+        let mut statement = db.prepare(&format!("SELECT outpoint, owner FROM {table}"))?;
+        let rows = statement.query_map([], |row| {
+            let outpoint = row.get::<_, String>("outpoint")?.parse().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
+            })?;
+            Ok((outpoint, row.get::<_, String>("owner")?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn store_coin_reservations(
+        db: &mut Self::DB,
+        table: &str,
+        owner: &str,
+        outpoints: &[OutPoint],
+    ) -> Result<()> {
+        let trx = db.transaction()?;
+        {
+            let mut statement = trx.prepare(&format!(
+                "INSERT INTO {table} (outpoint, owner) VALUES (:outpoint, :owner)"
+            ))?;
+            for outpoint in outpoints {
+                statement.execute(
+                    named_params! { ":outpoint": outpoint.to_string(), ":owner": owner },
+                )?;
+            }
+        }
+        trx.commit()?;
+        Ok(())
+    }
+
+    fn delete_coin_reservations(db: &mut Self::DB, table: &str, owner: &str) -> Result<()> {
+        db.execute(
+            &format!("DELETE FROM {table} WHERE owner = :owner"),
+            named_params! { ":owner": owner },
         )?;
         Ok(())
     }

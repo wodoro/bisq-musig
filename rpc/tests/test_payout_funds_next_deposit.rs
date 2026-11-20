@@ -118,7 +118,7 @@ async fn half_deposit_of_an_imported_payout_signs(
     builder
         .set_buyers_security_deposit(Amount::from_btc(0.5)?)
         .set_fee_rate(FeeRate::from_sat_per_vb_u32(2))
-        .init_buyers_half_psbt(&mut wallet, &mut rand::rng())?;
+        .init_buyers_half_psbt(&mut wallet, None, &mut rand::rng())?;
     let mut psbt = builder.buyers_half_psbt()?.clone();
 
     let prevouts = psbt

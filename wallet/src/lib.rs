@@ -8,6 +8,7 @@ pub mod error;
 pub mod password;
 pub mod persisted;
 pub mod protocol_wallet_api;
+pub mod reservation;
 #[cfg(test)]
 pub mod test_utils;
 pub mod wallet_info;
@@ -1205,6 +1206,174 @@ mod tests {
 
         assert!(err.to_string().contains("Insufficient funds"), "got: {err}");
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_coin_held_for_a_trade_is_not_selected_and_its_hold_survives_a_reload()
+    -> anyhow::Result<()> {
+        // ADR-0003 D4 (e), INV-0003-10: the Redirect reserve is held by outpoint before its
+        // coin exists, by compare-and-set, durably, and coin selection skips it like a lock.
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let coin = wallet
+            .list_unspent()
+            .next()
+            .expect("sync should provide a UTXO")
+            .outpoint;
+        let not_yet = OutPoint::new(Txid::all_zeros(), 7);
+        let select = |wallet: &mut BMPWallet| {
+            <BMPWallet as crate::protocol_wallet_api::ProtocolWalletApi>::create_psbt(
+                wallet,
+                vec![(ScriptBuf::default(), Amount::from_sat(1_000))],
+                FeeRate::from_sat_per_kwu(250),
+            )
+        };
+        assert!(
+            select(&mut wallet).is_ok(),
+            "the coin funds a trade while free"
+        );
+        wallet.reserve_utxos("trade-a", &[coin, not_yet])?;
+        wallet.reserve_utxos("trade-a", &[coin])?;
+        assert!(matches!(
+            wallet.reserve_utxos("trade-b", &[coin]),
+            Err(WalletErrorKind::AlreadyReserved(o)) if o == coin
+        ));
+        assert!(wallet.is_utxo_locked(coin));
+        assert!(
+            matches!(
+                select(&mut wallet),
+                Err(WalletErrorKind::CreateTx(
+                    bdk_wallet::error::CreateTxError::CoinSelection(_)
+                ))
+            ),
+            "the only coin is held"
+        );
+
+        let mut wallet = BMPWallet::load_wallet(
+            mem_storage.store.clone(),
+            Network::Regtest,
+            &test_password(),
+        )?;
+        let mut held = wallet.reserved_utxos();
+        held.sort();
+        let mut expected = vec![
+            (coin, "trade-a".to_owned()),
+            (not_yet, "trade-a".to_owned()),
+        ];
+        expected.sort();
+        assert_eq!(held, expected);
+        assert!(
+            wallet.is_utxo_locked(coin),
+            "the lock is back after the reload"
+        );
+        assert!(
+            wallet.is_utxo_locked(not_yet),
+            "and the coin to come is locked too"
+        );
+
+        let mut released = wallet.release_utxos("trade-a")?;
+        released.sort();
+        let mut both = vec![coin, not_yet];
+        both.sort();
+        assert_eq!(released, both);
+        assert_eq!(wallet.release_utxos("trade-a")?, vec![]);
+        assert!(!wallet.is_utxo_locked(coin));
+        let wallet = BMPWallet::load_wallet(mem_storage.store, Network::Regtest, &test_password())?;
+        assert_eq!(wallet.reserved_utxos(), vec![]);
+        assert!(!wallet.is_utxo_locked(coin));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_hold_whose_lock_was_lost_is_locked_again_on_load() -> anyhow::Result<()> {
+        // A stop between the row and the lock: the next load locks the held coin.
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let coin = wallet
+            .list_unspent()
+            .next()
+            .expect("sync should provide a UTXO")
+            .outpoint;
+        wallet.reserve_utxos("trade-a", &[coin])?;
+        wallet.unlock_outpoint(coin);
+        wallet.persist()?;
+        let wallet = BMPWallet::load_wallet(mem_storage.store, Network::Regtest, &test_password())?;
+        assert!(wallet.is_utxo_locked(coin));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_wallet_stored_before_coin_holds_loads_with_none_and_can_hold() -> anyhow::Result<()>
+    {
+        // The hold table is created on load, which is the migration of a wallet stored by an
+        // earlier binary.
+        let mem_storage = MemDbHandle::new()?;
+        let storage = mem_storage.store.clone();
+        let mut wallet = BMPWallet::new(storage.clone(), &test_password(), Network::Regtest)?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let coin = wallet
+            .list_unspent()
+            .next()
+            .expect("sync should provide a UTXO")
+            .outpoint;
+        drop(wallet);
+        let salt = storage.load_salt(BMPWallet::DB_NAME)?;
+        let db = storage.open(BMPWallet::DB_NAME)?;
+        let key = derive_key_from_password(&test_password(), &salt)?;
+        db.pragma_update(None, "key", key.as_str())?;
+        db.execute(
+            &format!("DROP TABLE {}", BMPWallet::COIN_RESERVATIONS_TABLE),
+            [],
+        )?;
+        drop(db);
+
+        let mut wallet =
+            BMPWallet::load_wallet(storage.clone(), Network::Regtest, &test_password())?;
+        assert_eq!(wallet.reserved_utxos(), vec![]);
+        wallet.reserve_utxos("trade-a", &[coin])?;
+        let wallet = BMPWallet::load_wallet(storage, Network::Regtest, &test_password())?;
+        assert_eq!(wallet.reserved_utxos(), vec![(coin, "trade-a".to_owned())]);
+        assert!(wallet.is_utxo_locked(coin));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unlock_of_a_held_coin_changes_nothing() -> anyhow::Result<()> {
+        // Only the release of its owner unlocks a held coin, whatever other path asks.
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let coin = wallet
+            .list_unspent()
+            .next()
+            .expect("sync should provide a UTXO")
+            .outpoint;
+        wallet.reserve_utxos("trade-a", &[coin])?;
+        assert!(matches!(
+            wallet.unlock_utxo(coin),
+            Err(WalletErrorKind::AlreadyReserved(o)) if o == coin
+        ));
+        assert!(wallet.is_utxo_locked(coin));
+        assert_eq!(wallet.release_utxos("trade-a")?, vec![coin]);
+        assert!(!wallet.is_utxo_locked(coin));
+        wallet.lock_utxo(coin)?;
+        wallet.unlock_utxo(coin)?;
+        assert!(!wallet.is_utxo_locked(coin), "a lock no hold owns");
         Ok(())
     }
 

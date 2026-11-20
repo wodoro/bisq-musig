@@ -27,6 +27,7 @@ use protocol::transaction::{
 };
 use testenv::TestEnv;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
+use wallet::reservation::CoinReservations;
 
 use super::{ExchangedKeys, PeerWarningTxResponse, ProtocolErrorKind, Role, SigCtx, TradeModel};
 use crate::pb::convert::{SentNonceShares, TryProtoInto};
@@ -51,17 +52,28 @@ pub(super) const FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(2_500);
 pub(crate) struct TestWallet {
     wallet: Wallet,
     pub(super) imported_keys: Vec<Scalar>,
+    /// The holds of `reserve_utxos`, each also locked in `wallet`, as `BMPWallet` keeps them.
+    reserved: CoinReservations,
+    /// Answers `reserve_utxos` as a wallet that keeps no owners does.
+    pub(crate) refuses_holds: bool,
+    /// Fails `sign_selected_inputs`, as a signer that refuses.
+    pub(crate) refuses_signing: bool,
 }
 
 impl TestWallet {
     pub(crate) fn funded(keychain: u32) -> Self {
+        Self::with_funds(keychain, FUNDS)
+    }
+
+    /// A wallet of `keychain` with one confirmed coin of `value`.
+    pub(crate) fn with_funds(keychain: u32, value: Amount) -> Self {
         Self::with_coin(keychain, |script_pubkey| {
             let funding_tx = Transaction {
                 version: Version::TWO,
                 lock_time: absolute::LockTime::ZERO,
                 input: vec![],
                 output: vec![TxOut {
-                    value: FUNDS,
+                    value,
                     script_pubkey,
                 }],
             };
@@ -124,6 +136,9 @@ impl TestWallet {
         Ok(Self {
             wallet,
             imported_keys: Vec::new(),
+            reserved: CoinReservations::default(),
+            refuses_holds: false,
+            refuses_signing: false,
         })
     }
 }
@@ -154,6 +169,11 @@ impl ProtocolWalletApi for TestWallet {
         psbt: &mut Psbt,
         is_selected: &dyn Fn(&OutPoint) -> bool,
     ) -> wallet::error::Result<()> {
+        if self.refuses_signing {
+            return Err(wallet::error::WalletErrorKind::Signer(
+                bdk_wallet::signer::SignerError::UserCanceled,
+            ));
+        }
         self.wallet.sign_selected_inputs(psbt, is_selected)
     }
 
@@ -182,6 +202,28 @@ impl ProtocolWalletApi for TestWallet {
         self.wallet.is_utxo_locked(utxo)
     }
 
+    fn reserve_utxos(&mut self, owner: &str, outpoints: &[OutPoint]) -> wallet::error::Result<()> {
+        if self.refuses_holds {
+            return Err(wallet::error::WalletErrorKind::ReservationUnsupported);
+        }
+        for outpoint in self.reserved.reserve(owner, outpoints)? {
+            self.wallet.lock_outpoint(outpoint);
+        }
+        Ok(())
+    }
+
+    fn release_utxos(&mut self, owner: &str) -> wallet::error::Result<Vec<OutPoint>> {
+        let released = self.reserved.release(owner);
+        for outpoint in &released {
+            self.wallet.unlock_outpoint(*outpoint);
+        }
+        Ok(released)
+    }
+
+    fn reserved_utxos(&self) -> Vec<(OutPoint, String)> {
+        self.reserved.to_vec()
+    }
+
     fn build_cpfp_child(
         &mut self,
         request: &wallet::cpfp::CpfpRequest<'_>,
@@ -195,6 +237,9 @@ pub(crate) struct Trader {
     pub(crate) wallet: TestWallet,
     /// The fee rate the client passes for the prepared txs.
     pub(super) prepared_fee_rate: FeeRate,
+    /// The `redirectReceiverBound` the client passes, if any: with one, the trader's half has a
+    /// Redirect reserve.
+    pub(crate) redirect_receiver_bound: Option<u32>,
 }
 
 pub(super) struct PubKeys {
@@ -224,6 +269,7 @@ impl Trader {
             )?,
             wallet,
             prepared_fee_rate: FEE_RATE,
+            redirect_receiver_bound: None,
         };
         trader.model.init_my_key_shares(&mut trader.wallet)?;
         let keys = trader.model.my_key_shares()?;
@@ -250,6 +296,9 @@ impl Trader {
         model.set_deposit_tx_fee_rate(FEE_RATE)?;
         model.set_prepared_tx_fee_rate(self.prepared_fee_rate)?;
         model.set_trade_fee_receiver(None)?;
+        if let Some(bound) = self.redirect_receiver_bound {
+            model.set_redirect_receiver_bound(bound)?;
+        }
         model.init_my_addresses(&mut self.wallet)?;
         model.init_my_half_deposit_psbt(&mut self.wallet)?;
         model.init_my_nonce_shares()?;
@@ -412,6 +461,17 @@ impl Trade {
             buyer_is_maker,
             protocol::timelocks::profile(Network::Regtest),
         )
+    }
+
+    /// [`Self::set_up`] with each trader's Redirect reserve sized for `bound` receivers.
+    pub(crate) fn set_up_with_reserves(buyer_is_maker: bool, bound: u32) -> Result<Self> {
+        let mut trade = Self::new(buyer_is_maker)?;
+        trade.buyer.redirect_receiver_bound = Some(bound);
+        trade.seller.redirect_receiver_bound = Some(bound);
+        let nonce_shares = trade.exchange_nonce_shares()?;
+        let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
+        trade.sign_deposit_txs(partial_signatures)?;
+        Ok(trade)
     }
 
     /// [`Self::set_up`] with the locks of `profile`.
@@ -2456,6 +2516,18 @@ impl TestWallet {
 }
 
 impl TestWallet {
+    /// Tells the wallet that `tx` is in a block above its tip, so its own outputs are coins.
+    pub(crate) fn learn_confirmed(&mut self, tx: &Transaction) -> Result<()> {
+        let height = self.wallet.latest_checkpoint().height() + 1;
+        self.record_confirmed(
+            tx,
+            BlockId {
+                height,
+                hash: BlockHash::all_zeros(),
+            },
+        )
+    }
+
     /// Gives the wallet one more confirmed coin of `value`, in a block above its tip.
     pub(crate) fn add_confirmed_coin(&mut self, value: Amount) -> Result<OutPoint> {
         let script_pubkey = self
@@ -2481,6 +2553,262 @@ impl TestWallet {
         )?;
         Ok(OutPoint::new(tx.compute_txid(), 0))
     }
+}
+
+#[test]
+fn each_trader_holds_its_redirect_reserve_from_its_deposit_signature() -> Result<()> {
+    // ADR-0003 D4 (e), INV-0003-11: R for the bound at the prepared rate, an own output of the
+    // Deposit Tx, held by trade id from before the deposit signature, and not before.
+    let mut trade = Trade::new(true)?;
+    trade.buyer.redirect_receiver_bound = Some(5);
+    trade.seller.redirect_receiver_bound = Some(5);
+    let nonce_shares = trade.exchange_nonce_shares()?;
+    let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
+    for trader in [&trade.buyer, &trade.seller] {
+        assert_eq!(
+            trader.wallet.reserved_utxos(),
+            vec![],
+            "nothing held before signing"
+        );
+        assert!(!trader.model.redirect_reserve_held());
+    }
+    trade.sign_deposit_txs(partial_signatures)?;
+    // 12,500 sat/kwu, as 4 x 2,500 is below the floor, for 444 + 5 x 172 + 674 wu.
+    let reserve = Amount::from_sat(24_725);
+    assert_eq!(protocol::fees::reserve_amount(FEE_RATE, 5)?, reserve);
+    let deposit = trade.buyer.model.deposit_psbt()?.unsigned_tx.clone();
+    let mut outpoints = BTreeSet::new();
+    for trader in [&trade.buyer, &trade.seller] {
+        let model = &trader.model;
+        assert_eq!(model.redirect_reserve_amount()?, Some(reserve));
+        let own = model.redirect_reserve()?.expect("a reserve");
+        let vout = usize::try_from(own.outpoint.vout)?;
+        assert_eq!(own.outpoint.txid, deposit.compute_txid());
+        assert_eq!(deposit.output[vout], own.prevout);
+        assert!(
+            trader
+                .wallet
+                .wallet
+                .is_mine(own.prevout.script_pubkey.clone())
+        );
+        let correction = own.prevout.value.checked_sub(reserve).expect("at least R");
+        assert!(correction < Amount::from_sat(100), "{correction}");
+        assert_eq!(
+            trader.wallet.reserved_utxos(),
+            vec![(own.outpoint, model.trade_id().to_owned())]
+        );
+        assert!(model.redirect_reserve_held());
+        outpoints.insert(own.outpoint);
+    }
+    assert_eq!(outpoints.len(), 2, "each trader funds its own reserve");
+    Ok(())
+}
+
+#[test]
+fn a_trader_with_a_reserve_and_one_without_merge_and_only_the_first_holds() -> Result<()> {
+    // A daemon without a chain engine sizes no reserve (ADR-0003 D4 (e)), so a trade can pair a
+    // half with a reserve and one without: the halves merge, and only the buyer's reserve is in
+    // the Deposit Tx and held.
+    let mut trade = Trade::new(true)?;
+    trade.buyer.redirect_receiver_bound = Some(1);
+    let nonce_shares = trade.exchange_nonce_shares()?;
+    let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
+    trade.sign_deposit_txs(partial_signatures)?;
+    let deposit = trade.buyer.model.deposit_psbt()?.unsigned_tx.clone();
+    assert_eq!(
+        trade.seller.model.deposit_psbt()?.unsigned_tx,
+        deposit,
+        "one Deposit Tx"
+    );
+    let own = trade
+        .buyer
+        .model
+        .redirect_reserve()?
+        .expect("the buyer's reserve");
+    assert_eq!(
+        deposit.output[usize::try_from(own.outpoint.vout)?],
+        own.prevout
+    );
+    assert_eq!(
+        trade.buyer.wallet.reserved_utxos(),
+        vec![(own.outpoint, trade.buyer.model.trade_id().to_owned())]
+    );
+    assert_eq!(trade.seller.model.redirect_reserve()?, None);
+    assert!(!trade.seller.model.redirect_reserve_held());
+    assert_eq!(trade.seller.wallet.reserved_utxos(), vec![]);
+    Ok(())
+}
+
+#[test]
+fn a_trade_without_a_reserve_holds_nothing() -> Result<()> {
+    // A trade set up before the bound existed: its record has none, nor its wallet a hold.
+    let trade = Trade::set_up(true)?;
+    for trader in [&trade.buyer, &trade.seller] {
+        assert_eq!(trader.model.redirect_reserve()?, None);
+        assert_eq!(trader.wallet.reserved_utxos(), vec![]);
+        assert!(!trader.model.redirect_reserve_held());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wallet_that_cannot_fund_the_reserve_is_refused_before_any_nonce() -> Result<()> {
+    // ADR-0003 D4 (e): the shortfall is a typed error naming R, before any nonce or lock. The
+    // same coin funds the half without a reserve, so the refusal is the reserve's.
+    let seller_funds = SECURITY_DEPOSIT + TRADE_AMOUNT + Amount::from_sat(10_000);
+    let mut trade = Trade::with_wallets(true, |role| {
+        Ok(match role {
+            Role::SellerAsMaker | Role::SellerAsTaker => {
+                TestWallet::with_funds(Trader::keychain(role), seller_funds)
+            }
+            _ => TestWallet::funded(Trader::keychain(role)),
+        })
+    })?;
+    trade.seller.redirect_receiver_bound = Some(1);
+    let refused = trade
+        .seller
+        .get_nonce_shares(&trade.buyer_keys)
+        .expect_err("no funds for the reserve");
+    let reserve = protocol::fees::reserve_amount(FEE_RATE, 1)?;
+    assert!(
+        matches!(
+            refused.downcast_ref::<ProtocolErrorKind>(),
+            Some(ProtocolErrorKind::NoFundsForRedirectReserve { reserve: r }) if *r == reserve
+        ),
+        "{refused}"
+    );
+    assert!(
+        refused.to_string().contains(&reserve.to_string()),
+        "{refused}"
+    );
+    assert!(
+        trade.seller.model.my_nonce_shares().is_err(),
+        "no nonce was made"
+    );
+    assert_eq!(trade.seller.wallet.list_locked_utxos(), vec![]);
+
+    let role = trade.seller.model.my_role;
+    let mut seller = Trader::init_with(
+        role,
+        TestWallet::with_funds(Trader::keychain(role), seller_funds),
+        protocol::timelocks::profile(Network::Regtest),
+    )?
+    .0;
+    seller.get_nonce_shares(&trade.buyer_keys)?;
+
+    // INV-0003-01: the refusal changed nothing that a retry of the same trade conflicts with, so
+    // once the wallet can fund the reserve the same request succeeds.
+    trade
+        .seller
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(100_000))?;
+    trade.seller.get_nonce_shares(&trade.buyer_keys)?;
+    assert!(trade.seller.model.my_nonce_shares().is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_receiver_list_longer_than_the_bound_is_refused_before_any_partial_signature() -> Result<()> {
+    // ADR-0003 D4 (e): the reserve is sized for the bound, so a longer list is refused.
+    let mut trade = Trade::new(true)?;
+    trade.buyer.redirect_receiver_bound = Some(1);
+    let [from_buyer, from_seller] = trade.exchange_nonce_shares()?;
+    let address = |a: &str| a.parse::<Address<_>>().expect("valid").assume_checked();
+    let two = Receiver::compute_receivers_from_shares(
+        vec![
+            (address(RECEIVER_ADDRESS), 0.5),
+            (
+                address("bcrt1pf5vmdnfx03tlwx0j70cpct8zxpg9upf6p5sgsn624yg4a0lnxwxsegnwnx"),
+                0.5,
+            ),
+        ],
+        from_seller.redirection_amount_msat,
+        FEE_RATE,
+    )
+    .expect("two receivers fit")
+    .to_vec();
+    let refused = trade
+        .buyer
+        .get_partial_signatures(from_seller, &two)
+        .expect_err("above the bound");
+    assert!(
+        matches!(
+            refused.downcast_ref::<ProtocolErrorKind>(),
+            Some(ProtocolErrorKind::TooManyRedirectReceivers { count: 2, bound: 1 })
+        ),
+        "{refused}"
+    );
+    assert!(
+        trade
+            .buyer
+            .model
+            .my_partial_signatures_on_peer_txs()
+            .is_err()
+    );
+    // The seller, with no bound, takes the same list.
+    trade.seller.get_partial_signatures(from_buyer, &two)?;
+    Ok(())
+}
+
+#[test]
+fn a_wallet_that_cannot_hold_the_reserve_refuses_the_deposit_signature() -> Result<()> {
+    // INV-0003-11: the hold comes before our Deposit Tx signature; without it nothing is signed.
+    let mut trade = Trade::new(true)?;
+    trade.buyer.redirect_receiver_bound = Some(5);
+    trade.buyer.wallet.refuses_holds = true;
+    let nonce_shares = trade.exchange_nonce_shares()?;
+    let [from_buyer, from_seller] = trade.exchange_partial_signatures(nonce_shares)?;
+    let refused = trade
+        .buyer
+        .sign_deposit_tx(from_seller)
+        .expect_err("no hold");
+    assert!(
+        matches!(
+            refused.downcast_ref::<ProtocolErrorKind>(),
+            Some(ProtocolErrorKind::Wallet(
+                wallet::error::WalletErrorKind::ReservationUnsupported
+            ))
+        ),
+        "{refused}"
+    );
+    assert_eq!(trade.buyer.model.state(), TradeState::Init);
+    let psbt = trade.buyer.model.deposit_tx.builder.psbt()?;
+    assert!(
+        psbt.inputs
+            .iter()
+            .all(|input| input.final_script_witness.is_none()),
+        "the deposit is not signed"
+    );
+    trade.seller.sign_deposit_tx(from_buyer)?;
+    Ok(())
+}
+
+#[test]
+fn a_deposit_signature_that_fails_after_the_hold_ends_the_hold() -> Result<()> {
+    // ADR-0003 D4 (e) (4), setup ended without a signed Deposit Tx: the hold taken right before
+    // our signature ends when the signature fails, not only at the next open of the store, and a
+    // retry takes it again.
+    let mut trade = Trade::new(true)?;
+    trade.buyer.redirect_receiver_bound = Some(5);
+    let nonce_shares = trade.exchange_nonce_shares()?;
+    let [_, from_seller] = trade.exchange_partial_signatures(nonce_shares)?;
+    trade.buyer.wallet.refuses_signing = true;
+    trade
+        .buyer
+        .sign_deposit_tx(from_seller.clone())
+        .expect_err("the signer refuses");
+    assert_eq!(trade.buyer.model.state(), TradeState::Init);
+    assert_eq!(trade.buyer.wallet.reserved_utxos(), vec![], "no hold left");
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    assert!(!trade.buyer.wallet.is_utxo_locked(reserve.outpoint));
+
+    trade.buyer.wallet.refuses_signing = false;
+    trade.buyer.sign_deposit_tx(from_seller)?;
+    assert_eq!(
+        trade.buyer.wallet.reserved_utxos(),
+        vec![(reserve.outpoint, trade.buyer.model.trade_id().to_owned())]
+    );
+    Ok(())
 }
 
 #[test]
@@ -2583,9 +2911,12 @@ pub(crate) fn fill_mempool_above(
 ) -> Result<FeeRate> {
     use anyhow::Context as _;
     use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    // Coinbase-sized coins only, as in the e2e copy: a small coin of the node, such as a trade
+    // fee output, cannot pay a filler.
     let mut coins = client
         .list_unspent(Some(1), None, None, None, None)?
-        .into_iter();
+        .into_iter()
+        .filter(|coin| coin.amount.to_sat() >= 100_000_000);
     let data_output = serde_json::json!([{ "data": "00".repeat(99_000) }]);
     // From above the minimum, so that a second fill raises it again.
     let first = node_relay_floor(client)?.to_sat_per_vb_ceil().max(4) + 1;
@@ -3588,6 +3919,789 @@ async fn a_redirect_below_the_relay_floor_goes_out_with_a_child_from_wallet_coin
         state_of(&d.model),
         TradeState::TradeClosed(ClosureType::BuyersRedirect)
     );
+    Ok(())
+}
+
+/// The seller's signed Warning Tx and the buyer's signed Redirect Tx of `trade`, and the value of
+/// the seller's escrow.
+fn sellers_warning_and_buyers_redirect(
+    trade: &Trade,
+) -> Result<(Transaction, Transaction, Amount)> {
+    let warning = &trade.seller.model.seller_txs.warning.builder;
+    Ok((
+        warning.signed_tx()?.clone(),
+        trade
+            .buyer
+            .model
+            .buyer_txs
+            .redirect
+            .builder
+            .signed_tx()?
+            .clone(),
+        warning.escrow()?.prevout.value,
+    ))
+}
+
+fn reserve_holds(d: &Driven) -> Vec<(OutPoint, String)> {
+    d.wallet
+        .wallet
+        .try_lock()
+        .expect("the wallet is free")
+        .reserved_utxos()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_below_the_relay_floor_goes_out_with_a_child_from_its_reserve() -> Result<()> {
+    // ADR-0003 D4 (e), INV-0003-11: the buyer's driver funds the Redirect Tx's child from the
+    // buyer's reserve alone, at the floor's rate, so the child's output is what is left of the
+    // reserve and the anchor. The hold ends once the Redirect Tx is final, not before.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    trade.buyer.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    let (warning_tx, redirect_tx, escrow_value) = sellers_warning_and_buyers_redirect(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    let floor = FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * 3);
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let Some(chain::observe::Submission::Package { parent, child }) =
+        d.chain.submissions().last().cloned()
+    else {
+        anyhow::bail!("a package: {:?}", d.chain.submissions());
+    };
+    assert_eq!(parent, redirect_tx);
+    assert_eq!(child.version, Version(3), "a TRUC child");
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(inputs.len(), 2, "the anchor and the reserve");
+    assert!(inputs.contains(&reserve.outpoint), "the reserve");
+    let anchor = inputs
+        .iter()
+        .find(|o| o.txid == redirect_tx.compute_txid())
+        .ok_or_else(|| anyhow::anyhow!("the anchor"))?;
+    let anchor_value = redirect_tx.output[usize::try_from(anchor.vout)?].value;
+    let parent_fee = escrow_value - redirect_tx.output.iter().map(|o| o.value).sum();
+    assert_eq!(child.output.len(), 1);
+    let child_fee = anchor_value + reserve.prevout.value - child.output[0].value;
+    let package_vsize = redirect_tx.vsize() as u64 + wallet::cpfp::child_weight(2).to_vbytes_ceil();
+    assert_eq!(
+        parent_fee + child_fee,
+        floor
+            .fee_vb(package_vsize)
+            .ok_or_else(|| anyhow::anyhow!("no overflow"))?,
+        "the package pays exactly the floor"
+    );
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersRedirect)
+    );
+    d.chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH - 2);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())],
+        "held until the Redirect Tx is final"
+    );
+    d.chain.mine_blocks(2);
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert_eq!(reserve_holds(&d), vec![], "released once final");
+    assert!(
+        d.model
+            .lock()
+            .expect("not poisoned")
+            .redirect_reserve_released()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reserve_not_yet_in_the_wallet_leaves_the_child_to_wallet_coins_and_stays_held()
+-> Result<()> {
+    // ADR-0003 D4 (f): a reserve the wallet does not see confirmed cannot fund the child, so a
+    // wallet coin does; the reserve is not unlocked by that.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let coin = trade
+        .buyer
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(50_000))?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    let (warning_tx, redirect_tx, _) = sellers_warning_and_buyers_redirect(&trade)?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.set_relay_floor(Some(FeeRate::from_sat_per_kwu(
+        FEE_RATE.to_sat_per_kwu() * 3,
+    )));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let Some(chain::observe::Submission::Package { parent, child }) =
+        d.chain.submissions().last().cloned()
+    else {
+        anyhow::bail!("a package: {:?}", d.chain.submissions());
+    };
+    assert_eq!(parent, redirect_tx);
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert!(inputs.contains(&coin), "a wallet coin");
+    assert!(!inputs.contains(&reserve.outpoint));
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())]
+    );
+    assert!(
+        d.wallet
+            .wallet
+            .lock()
+            .await
+            .is_utxo_locked(reserve.outpoint)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reserve_that_cannot_be_read_leaves_the_child_to_wallet_coins_and_stays_held()
+-> Result<()> {
+    // A stored half deposit whose reserve output no longer matches the Deposit Tx, as a corrupt
+    // record would have: the lookup fails, so the Redirect Tx still goes out with a wallet coin's
+    // child (it does not wait for a reserve it cannot find), and once the Redirect Tx is final
+    // the hold stays, as the coin to release cannot be told (fail closed).
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    trade.buyer.wallet.learn_confirmed(&deposit)?;
+    let coin = trade
+        .buyer
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(50_000))?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    let mut parts = trade.buyer.model.deposit_tx.builder.to_parts();
+    let half = parts.buyers_half_psbt.as_mut().expect("the buyer's half");
+    half.unsigned_tx.output[1].value += Amount::from_sat(5);
+    trade.buyer.model.deposit_tx.builder =
+        protocol::transaction::DepositTxBuilder::from_parts(parts);
+    assert!(trade.buyer.model.redirect_reserve().is_err(), "unreadable");
+    assert!(trade.buyer.model.redirect_reserve_held());
+    let (warning_tx, redirect_tx, _) = sellers_warning_and_buyers_redirect(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.set_relay_floor(Some(times_fee_rate(3)));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (parent, child) = last_package(&d.chain)?;
+    assert_eq!(parent, redirect_tx);
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert!(inputs.contains(&coin), "a wallet coin");
+    assert!(!inputs.contains(&reserve.outpoint), "not the reserve");
+    d.chain.mine_with(vec![parent, child]);
+    d.chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH);
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersRedirect)
+    );
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())],
+        "held, as it cannot be found"
+    );
+    assert!(
+        !d.model
+            .lock()
+            .expect("not poisoned")
+            .redirect_reserve_released()
+    );
+    Ok(())
+}
+
+/// `FEE_RATE` times `factor`.
+fn times_fee_rate(factor: u64) -> FeeRate {
+    FeeRate::from_sat_per_kwu(FEE_RATE.to_sat_per_kwu() * factor)
+}
+
+/// The parent and the child of the last package sent to `chain`.
+fn last_package(chain: &chain::mock::MockChain) -> Result<(Transaction, Transaction)> {
+    match chain.submissions().last().cloned() {
+        Some(chain::observe::Submission::Package { parent, child }) => Ok((parent, child)),
+        other => anyhow::bail!("a package: {other:?}"),
+    }
+}
+
+/// Locks every coin of `wallet` but `keep`, as a wallet with no spare coin.
+fn lock_all_coins_but(wallet: &mut TestWallet, keep: OutPoint) -> Result<()> {
+    let coins: Vec<OutPoint> = wallet
+        .wallet
+        .list_unspent()
+        .map(|coin| coin.outpoint)
+        .filter(|coin| *coin != keep)
+        .collect();
+    for coin in coins {
+        wallet.lock_utxo(coin)?;
+    }
+    Ok(())
+}
+
+/// The fee that `parent` and `child` pay together, `child` spending `parent`'s output and
+/// `reserve` only.
+fn package_fee_paid(
+    parent: &Transaction,
+    child: &Transaction,
+    spent: Amount,
+    reserve: Amount,
+) -> Result<Amount> {
+    let parent_txid = parent.compute_txid();
+    let anchor = child
+        .input
+        .iter()
+        .find(|i| i.previous_output.txid == parent_txid)
+        .ok_or_else(|| anyhow::anyhow!("the anchor"))?;
+    let anchor_value = parent.output[usize::try_from(anchor.previous_output.vout)?].value;
+    let parent_paid: Amount = parent.output.iter().map(|o| o.value).sum();
+    let child_paid: Amount = child.output.iter().map(|o| o.value).sum();
+    Ok(spent - parent_paid + anchor_value + reserve - child_paid)
+}
+
+/// What a package of `parent` and a two-input child pays at `rate`, on the vbytes a node counts.
+fn package_fee_at(rate: FeeRate, parent: &Transaction) -> Result<Amount> {
+    let package_vsize = parent.vsize() as u64 + wallet::cpfp::child_weight(2).to_vbytes_ceil();
+    rate.fee_vb(package_vsize)
+        .ok_or_else(|| anyhow::anyhow!("no overflow"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_reserve_package_gets_a_new_child_from_the_reserve_when_the_floor_rises_again()
+-> Result<()> {
+    // ADR-0003 D4 (d), (e): the package the reserve funded at the first floor pays less than a
+    // floor that rose after it was queued. At the next block the driver replaces its child with
+    // one on the same two coins at the new floor, and the queue keeps the new package only. The
+    // wallet has no spare coin, so only the reserve funds the children.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    trade.buyer.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    lock_all_coins_but(&mut trade.buyer.wallet, reserve.outpoint)?;
+    let (warning_tx, redirect_tx, escrow_value) = sellers_warning_and_buyers_redirect(&trade)?;
+    let redirect_txid = redirect_tx.compute_txid();
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.set_relay_floor(Some(times_fee_rate(3)));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (_, first_child) = last_package(&d.chain)?;
+
+    // Above the old rate grown by the bump factor, which the urgent window of the regtest locks
+    // asks for, and within what the reserve funds.
+    let floor = times_fee_rate(5);
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        last_package(&d.chain)?.1,
+        first_child,
+        "at most one child per block"
+    );
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (parent, child) = last_package(&d.chain)?;
+    assert_eq!(parent, redirect_tx);
+    assert_ne!(child, first_child, "a new child");
+    let inputs: BTreeSet<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    let first_inputs: BTreeSet<OutPoint> = first_child
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .collect();
+    assert_eq!(inputs, first_inputs, "the anchor and the reserve again");
+    assert!(inputs.contains(&reserve.outpoint));
+    let paid = package_fee_paid(&parent, &child, escrow_value, reserve.prevout.value)?;
+    assert_eq!(
+        paid,
+        package_fee_at(floor, &parent)?,
+        "the package pays exactly the new floor"
+    );
+    let entry = d
+        .driver
+        .engine
+        .queued(redirect_txid)
+        .ok_or_else(|| anyhow::anyhow!("queued"))?;
+    assert_eq!(
+        entry.submission,
+        chain::observe::Submission::Package {
+            parent: redirect_tx.clone(),
+            child: child.clone(),
+        },
+        "the new package takes the old one's place"
+    );
+    assert_eq!(entry.package_fee, Some(paid));
+    // The urgent window grows the target past what the reserve funds: the package stays.
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        d.driver
+            .engine
+            .queued(redirect_txid)
+            .map(|entry| entry.submission),
+        Some(entry.submission)
+    );
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())]
+    );
+    d.chain.mine_with(vec![redirect_tx, child]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::BuyersRedirect)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_reserve_package_stays_as_it_is_when_no_new_child_can_be_funded() -> Result<()> {
+    // A floor past the spend cap and past the reserve, in a wallet with no spare coin: no
+    // replacement child can be built, and the queued package is kept, never the Redirect Tx
+    // alone in its place.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    trade.buyer.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    lock_all_coins_but(&mut trade.buyer.wallet, reserve.outpoint)?;
+    let (warning_tx, redirect_tx, _) = sellers_warning_and_buyers_redirect(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.set_relay_floor(Some(times_fee_rate(3)));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (_, first_child) = last_package(&d.chain)?;
+    let queued = chain::observe::Submission::Package {
+        parent: redirect_tx.clone(),
+        child: first_child,
+    };
+
+    d.chain.set_relay_floor(Some(times_fee_rate(40)));
+    let sent = d.chain.submissions().len();
+    for _ in 0..3 {
+        d.chain.mine_with(vec![]);
+        d.driver.tick(&mut 0).await;
+    }
+    assert!(
+        d.chain.submissions()[sent..].iter().all(|s| *s == queued),
+        "only the queued package: {:?}",
+        &d.chain.submissions()[sent..]
+    );
+    assert_eq!(
+        d.driver
+            .engine
+            .queued(redirect_tx.compute_txid())
+            .map(|entry| entry.submission),
+        Some(queued)
+    );
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_whose_target_outgrows_the_reserve_is_lifted_to_the_reserve_rate_by_the_reserve()
+-> Result<()> {
+    // ADR-0003 D4 (e), the last funding: the estimate puts the target past what the reserve
+    // funds, and the wallet has no spare coin, so the reserve lifts the Redirect Tx to the rate
+    // it is sized for, not only to the relay floor below it. Later blocks keep that package: no
+    // new child can reach the target either.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    trade.buyer.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    lock_all_coins_but(&mut trade.buyer.wallet, reserve.outpoint)?;
+    let (warning_tx, redirect_tx, escrow_value) = sellers_warning_and_buyers_redirect(&trade)?;
+    let mut d = driven(trade.buyer, &deposit, 0)?;
+    d.driver.fee_estimator = fixed_estimate(times_fee_rate(40));
+    let floor = times_fee_rate(3);
+    let reserve_rate = protocol::fees::reserve_fee_rate(FEE_RATE);
+    assert!(
+        floor < reserve_rate,
+        "the floor alone would leave the reserve unspent"
+    );
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (parent, child) = last_package(&d.chain)?;
+    assert_eq!(parent, redirect_tx);
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(inputs.len(), 2, "the anchor and the reserve");
+    assert!(inputs.contains(&reserve.outpoint));
+    assert_eq!(
+        package_fee_paid(&parent, &child, escrow_value, reserve.prevout.value)?,
+        package_fee_at(reserve_rate, &parent)?,
+        "the package pays exactly the reserve rate"
+    );
+    let queued = chain::observe::Submission::Package { parent, child };
+    for _ in 0..2 {
+        d.chain.mine_with(vec![]);
+        d.driver.tick(&mut 0).await;
+    }
+    assert_eq!(d.chain.submissions().last(), Some(&queued));
+    assert_eq!(
+        d.driver
+            .engine
+            .queued(redirect_tx.compute_txid())
+            .map(|entry| entry.submission),
+        Some(queued)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_reserve_package_is_lifted_to_the_reserve_rate_once_the_target_outgrows_it()
+-> Result<()> {
+    // ADR-0003 D4 (d), (e): the reserve's package went out at the relay floor; then the estimate
+    // jumps past what the reserve funds. At the next block the child is replaced by one on the
+    // same coins at the reserve rate, and no child replaces that one, as none reaches the target.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    trade.buyer.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    lock_all_coins_but(&mut trade.buyer.wallet, reserve.outpoint)?;
+    let (warning_tx, redirect_tx, escrow_value) = sellers_warning_and_buyers_redirect(&trade)?;
+    let mut d = driven(trade.buyer, &deposit, 0)?;
+    let floor = times_fee_rate(3);
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (parent, first_child) = last_package(&d.chain)?;
+    assert_eq!(
+        package_fee_paid(&parent, &first_child, escrow_value, reserve.prevout.value)?,
+        package_fee_at(floor, &parent)?,
+        "first at the floor, the target then"
+    );
+
+    d.driver.fee_estimator = fixed_estimate(times_fee_rate(40));
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (parent, child) = last_package(&d.chain)?;
+    assert_ne!(child, first_child, "a new child");
+    let inputs: BTreeSet<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    let first_inputs: BTreeSet<OutPoint> = first_child
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .collect();
+    assert_eq!(inputs, first_inputs, "the anchor and the reserve again");
+    assert_eq!(
+        package_fee_paid(&parent, &child, escrow_value, reserve.prevout.value)?,
+        package_fee_at(protocol::fees::reserve_fee_rate(FEE_RATE), &parent)?,
+        "the package pays exactly the reserve rate"
+    );
+    let queued = chain::observe::Submission::Package { parent, child };
+    for _ in 0..2 {
+        d.chain.mine_with(vec![]);
+        d.driver.tick(&mut 0).await;
+    }
+    assert_eq!(
+        d.driver
+            .engine
+            .queued(redirect_tx.compute_txid())
+            .map(|entry| entry.submission),
+        Some(queued)
+    );
+    Ok(())
+}
+
+/// A fee estimator that always answers `rate`.
+fn fixed_estimate(rate: FeeRate) -> Arc<crate::fee_estimate::FeeEstimator> {
+    Arc::new(crate::fee_estimate::FeeEstimator::new(Arc::new(
+        crate::fee_estimate::FixedFeeSource(rate),
+    )))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_whose_target_outgrows_the_reserve_gets_its_child_from_a_spare_wallet_coin()
+-> Result<()> {
+    // ADR-0003 D4 (e) and (f), the second funding: the estimate puts the target above the
+    // reserve rate, so the reserve cannot reach it, and a spare wallet coin funds the child at
+    // the target instead. The reserve stays unspent, held and locked.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    trade.buyer.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    lock_all_coins_but(&mut trade.buyer.wallet, reserve.outpoint)?;
+    let coin_value = Amount::from_sat(200_000);
+    let coin = trade.buyer.wallet.add_confirmed_coin(coin_value)?;
+    let (warning_tx, redirect_tx, escrow_value) = sellers_warning_and_buyers_redirect(&trade)?;
+    let mut d = driven(trade.buyer, &deposit, 0)?;
+    let target = times_fee_rate(8);
+    assert!(
+        target > protocol::fees::reserve_fee_rate(FEE_RATE),
+        "above what the reserve reaches"
+    );
+    d.driver.fee_estimator = fixed_estimate(target);
+    d.chain.set_relay_floor(Some(times_fee_rate(3)));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (parent, child) = last_package(&d.chain)?;
+    assert_eq!(parent, redirect_tx);
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(inputs.len(), 2, "the anchor and the wallet coin");
+    assert!(inputs.contains(&coin), "the spare wallet coin");
+    assert!(!inputs.contains(&reserve.outpoint), "not the reserve");
+    assert_eq!(
+        package_fee_paid(&parent, &child, escrow_value, coin_value)?,
+        package_fee_at(target, &parent)?,
+        "the package pays exactly the target"
+    );
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())]
+    );
+    assert!(
+        d.wallet
+            .wallet
+            .lock()
+            .await
+            .is_utxo_locked(reserve.outpoint)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_with_no_funding_goes_out_alone_and_gets_its_reserve_child_once_it_confirms()
+-> Result<()> {
+    // ADR-0003 D4 (f): the wallet has not seen the deposit, so the reserve is no coin yet, and
+    // its one coin is a locked deposit input. The Redirect Tx goes out alone and the hold stays.
+    // Once the wallet sees the reserve confirmed, the next look at the queued tx attaches its
+    // child.
+    let trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    let (warning_tx, redirect_tx, _) = sellers_warning_and_buyers_redirect(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.set_relay_floor(Some(times_fee_rate(3)));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        d.chain.submissions().last(),
+        Some(&chain::observe::Submission::Single(redirect_tx.clone())),
+        "alone"
+    );
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())]
+    );
+
+    d.wallet.wallet.lock().await.learn_confirmed(&deposit)?;
+    d.driver.tick(&mut 0).await;
+    let (parent, child) = last_package(&d.chain)?;
+    assert_eq!(parent, redirect_tx);
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(inputs.len(), 2, "the anchor and the reserve");
+    assert!(inputs.contains(&reserve.outpoint));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reserve_that_a_queued_package_spends_stays_held_after_the_key_arrives() -> Result<()> {
+    // INV-0003-11: the seller's key share arrives while the buyer's Redirect package, whose child
+    // spends the reserve, is queued. Release (1) is then due, but the reserve stays held while
+    // that package can still confirm, and goes once it left the outbox.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    trade.release_swap_partial_signature()?;
+    trade.seller.model.compute_signed_swap_tx()?;
+    trade.seller.model.set_seller_ready_to_release()?;
+    let sellers_share = *trade.seller.model.my_private_key_share_for_peer_output()?;
+    let deposit = deposit_of(&trade)?;
+    trade.buyer.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    let (warning_tx, redirect_tx, _) = sellers_warning_and_buyers_redirect(&trade)?;
+    let redirect_txid = redirect_tx.compute_txid();
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.set_relay_floor(Some(times_fee_rate(3)));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (_, child) = last_package(&d.chain)?;
+    assert!(
+        child
+            .input
+            .iter()
+            .any(|i| i.previous_output == reserve.outpoint)
+    );
+    {
+        let mut buyer = d.model.lock().expect("not poisoned");
+        buyer.set_peer_private_key_share_for_my_output(sellers_share)?;
+        buyer.aggregate_private_keys_for_my_output()?;
+        assert!(buyer.holds_peers_escrow_key());
+    }
+
+    // The mock chain takes no Penalty Tx in place of the Redirect Tx in its mempool, so the
+    // package stays queued.
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert!(d.driver.engine.is_queued(redirect_txid));
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())],
+        "held while the queued package spends it"
+    );
+    assert!(
+        !d.model
+            .lock()
+            .expect("not poisoned")
+            .redirect_reserve_released()
+    );
+
+    d.driver.engine.forget(redirect_txid);
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        reserve_holds(&d),
+        vec![],
+        "released once no queued tx spends it"
+    );
+    assert!(
+        d.model
+            .lock()
+            .expect("not poisoned")
+            .redirect_reserve_released()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sellers_redirect_goes_out_with_a_child_from_the_sellers_reserve() -> Result<()> {
+    // ADR-0003 D4 (e) for the other side: the buyer posts its Warning Tx, and the seller's
+    // reserve, the output after the seller's trade fee receivers, funds the child of the seller's
+    // Redirect Tx at the floor. The hold ends once that Redirect Tx is final.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    let deposit = deposit_of(&trade)?;
+    trade.seller.wallet.learn_confirmed(&deposit)?;
+    let reserve = trade.seller.model.redirect_reserve()?.expect("a reserve");
+    let buyers_warning = &trade.buyer.model.buyer_txs.warning.builder;
+    let warning_tx = buyers_warning.signed_tx()?.clone();
+    let escrow_value = buyers_warning.escrow()?.prevout.value;
+    let redirect_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .redirect
+        .builder
+        .signed_tx()?
+        .clone();
+    let d = driven(trade.seller, &deposit, 0)?;
+    let floor = times_fee_rate(3);
+    d.chain.set_relay_floor(Some(floor));
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let (parent, child) = last_package(&d.chain)?;
+    assert_eq!(parent, redirect_tx);
+    let inputs: Vec<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(inputs.len(), 2, "the anchor and the reserve");
+    assert!(inputs.contains(&reserve.outpoint));
+    assert_eq!(
+        package_fee_paid(&parent, &child, escrow_value, reserve.prevout.value)?,
+        package_fee_at(floor, &parent)?,
+        "the package pays exactly the floor"
+    );
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::SellersRedirect)
+    );
+    d.chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH - 2);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())],
+        "held until the Redirect Tx is final"
+    );
+    d.chain.mine_blocks(2);
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert_eq!(reserve_holds(&d), vec![], "released once final");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_warning_alone_never_releases_the_reserve() -> Result<()> {
+    // INV-0003-11: however deep the peer's Warning Tx, its escrow still needs our Redirect Tx.
+    let trade = Trade::set_up_with_reserves(true, 1)?;
+    let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
+    let (warning_tx, _, _) = sellers_warning_and_buyers_redirect(&trade)?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.mine_with(vec![warning_tx]);
+    for _ in 0..protocol::chain_watch::FINAL_DEPTH * 2 {
+        d.driver.tick(&mut 0).await;
+        // Empty blocks: the Redirect Tx the driver sends stays unconfirmed.
+        d.chain.mine_with(vec![]);
+    }
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        reserve_holds(&d),
+        vec![(reserve.outpoint, d.trade_id.clone())]
+    );
+    assert!(
+        !d.model
+            .lock()
+            .expect("not poisoned")
+            .redirect_reserve_released()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cooperative_close_releases_each_traders_reserve_at_the_next_sync() -> Result<()> {
+    // INV-0003-11 (1): with the peer's key share our answer to its Warning Tx is the Penalty
+    // Tx, which needs no reserve.
+    let mut trade = Trade::set_up_with_reserves(true, 1)?;
+    trade.release_swap_partial_signature()?;
+    trade.close_cooperatively()?;
+    let deposit = deposit_of(&trade)?;
+    let drivens = [
+        driven(trade.buyer, &deposit, 0)?,
+        driven(trade.seller, &deposit, 0)?,
+    ];
+    for d in drivens {
+        assert_eq!(reserve_holds(&d).len(), 1);
+        d.driver.tick(&mut 0).await;
+        assert_eq!(reserve_holds(&d), vec![], "{}", d.trade_id);
+        assert!(
+            d.model
+                .lock()
+                .expect("not poisoned")
+                .redirect_reserve_released()
+        );
+    }
     Ok(())
 }
 

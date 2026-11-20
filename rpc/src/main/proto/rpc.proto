@@ -183,6 +183,10 @@ message NonceSharesRequest {
   uint64 buyersSecurityDeposit = 8;  // sats
   uint64 sellersSecurityDeposit = 9; // sats
   optional ReceiverAddressAndAmount tradeFeeReceiver = 10;
+  // The most receivers the Redirect Tx may have, 1 to 229 (ADR-0007 D6): the trader's Redirect
+  // reserve is sized for it, and a longer redirectionReceivers list is refused (ADR-0003 D4 (e)).
+  // Required: 0, the unset value, is refused with INVALID_REQUEST, as is a bound above 229.
+  uint32 redirectReceiverBound = 11;
 }
 
 message NonceSharesMessage {

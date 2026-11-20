@@ -24,17 +24,25 @@ use crate::transaction::{Result, TransactionErrorKind, TxOutput};
 pub const MAX_ALLOWED_HALF_PSBT_INPUT_NUM: usize = 126;
 pub const MAX_ALLOWED_HALF_PSBT_OUTPUT_NUM: usize = 126;
 
+/// A `redirect_reserve` is paid to a fresh address of `wallet`, right after the trade fee
+/// receivers: the trader's Redirect reserve of ADR-0003 D4 (e), an own output that only the CPFP
+/// child of the trader's Redirect Tx spends while the trade may need it. It gets the fee overpay
+/// correction, so it is worth at least the amount asked for.
 pub fn create_half_deposit_psbt(
     wallet: &mut (impl ProtocolWalletApi + ?Sized),
     deposit_amount: Amount,
     fee_rate: FeeRate,
     trade_fee_receivers: &[Receiver],
+    redirect_reserve: Option<Amount>,
     rng: &mut dyn RngCore,
 ) -> Result<Psbt> {
-    let mut recipients = Vec::with_capacity(1 + trade_fee_receivers.len());
+    let mut recipients = Vec::with_capacity(2 + trade_fee_receivers.len());
     recipients.push((half_deposit_placeholder_spk(rng), deposit_amount));
     recipients.extend(trade_fee_receivers.iter()
         .map(|r| (r.address.script_pubkey(), r.amount)));
+    if let Some(reserve) = redirect_reserve {
+        recipients.push((wallet.new_address()?.script_pubkey(), reserve));
+    }
 
     // TODO(RW-09): The BMP wallet selects with `AlwaysSpendImportedFirst`, so every unlocked
     //  imported coin (such as an earlier trade's payout) becomes a required input, and
@@ -44,6 +52,7 @@ pub fn create_half_deposit_psbt(
     // Calculate tx fee overpay unconditionally, as this performs additional checks on the PSBT:
     let overpay_msat = u64::try_from(half_psbt_fee_overpay_msat(&psbt, fee_rate)?)
         .map_err(|_| TransactionErrorKind::InvalidPsbt)?;
+    // The reserve if there is one, else the change if there is one.
     let change_output_index = 1 + trade_fee_receivers.len();
     if psbt.unsigned_tx.output.len() > change_output_index {
         // Correct any tx fee overpay due to overly conservative input witness size estimation by
@@ -342,7 +351,14 @@ mod tests {
 
         // Create a test half-deposit PSBT with one 50_000 sat input, one 40_000 sat OP_RETURN
         // output, one 5_000 sat trade fee output and one change output.
-        let mut psbt = create_half_deposit_psbt(&mut wallet, deposit_amount, fee_rate, &trade_fee_receivers, &mut rng)?;
+        let mut psbt = create_half_deposit_psbt(
+            &mut wallet,
+            deposit_amount,
+            fee_rate,
+            &trade_fee_receivers,
+            None,
+            &mut rng,
+        )?;
         assert_eq!([40_000, 5_000, 3_202], psbt.unsigned_tx.output.first_chunk().unwrap().clone()
             .map(|o| o.value.to_sat()));
 
@@ -364,6 +380,68 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_half_deposit_psbt_pays_the_redirect_reserve_to_an_own_address_after_the_receivers()
+    -> Result<()> {
+        // ADR-0003 D4 (e): the reserve is an own output of at least R, after the receivers,
+        // so the peer's checks of the placeholder and the receivers see the same half.
+        let descriptor = test_utils::get_test_tr_single_sig_xprv();
+        let mut wallet = test_utils::get_funded_wallet_single(descriptor).0;
+        let fee_rate = FeeRate::from_sat_per_vb_u32(10);
+        let receiver = Receiver {
+            address: "bcrt1qwk6p86mzqmstcsg99qlu2mhsp3766u68jktv6k"
+                .parse::<Address<_>>()?
+                .require_network(Network::Regtest)?,
+            amount: Amount::from_sat(5_000),
+        };
+        let reserve = Amount::from_sat(2_500);
+        let psbt = create_half_deposit_psbt(
+            &mut wallet,
+            Amount::from_sat(40_000),
+            fee_rate,
+            std::slice::from_ref(&receiver),
+            Some(reserve),
+            &mut rand::rng(),
+        )?;
+        check_placeholder_output(&psbt, Amount::from_sat(40_000))?;
+        check_receiver_outputs(&psbt, std::slice::from_ref(&receiver))?;
+        let output = &psbt.unsigned_tx.output;
+        assert_eq!(
+            output.len(),
+            3,
+            "the reserve takes the change, which is dust"
+        );
+        assert!(wallet.is_mine(output[2].script_pubkey.clone()));
+        let overpay_msat = half_psbt_fee_overpay_msat(&psbt, fee_rate)?;
+        assert!(output[2].value >= reserve, "{}", output[2].value);
+        assert!(
+            (0..1_000).contains(&overpay_msat),
+            "the correction went to the reserve: {overpay_msat} msat left"
+        );
+
+        // Without the coins for it, the half is refused: before any nonce of the trade.
+        let refused = create_half_deposit_psbt(
+            &mut wallet,
+            Amount::from_sat(40_000),
+            fee_rate,
+            &[],
+            Some(Amount::from_sat(10_000)),
+            &mut rand::rng(),
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(TransactionErrorKind::Wallet(
+                    wallet::error::WalletErrorKind::CreateTx(
+                        bdk_wallet::error::CreateTxError::CoinSelection(_)
+                    )
+                ))
+            ),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
     /// A wallet that must spend both of its coins to fund a 60k sat deposit.
     fn two_coin_wallet() -> bdk_wallet::Wallet {
         let descriptor = test_utils::get_test_tr_single_sig_xprv();
@@ -378,6 +456,7 @@ mod tests {
             Amount::from_sat(60_000),
             FeeRate::from_sat_per_vb_u32(2),
             &[],
+            None,
             &mut rand::rng(),
         )?;
         assert_eq!(2, psbt.unsigned_tx.input.len());
@@ -399,6 +478,7 @@ mod tests {
                 Amount::from_sat(1_000),
                 FeeRate::from_sat_per_vb_u32(2),
                 &[],
+                None,
                 &mut rand::rng()
             )
             .is_err(),
@@ -473,6 +553,19 @@ mod tests {
         }
         fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
             self.wallet.is_utxo_locked(utxo)
+        }
+        fn reserve_utxos(
+            &mut self,
+            owner: &str,
+            outpoints: &[OutPoint],
+        ) -> wallet::error::Result<()> {
+            self.wallet.reserve_utxos(owner, outpoints)
+        }
+        fn release_utxos(&mut self, owner: &str) -> wallet::error::Result<Vec<OutPoint>> {
+            self.wallet.release_utxos(owner)
+        }
+        fn reserved_utxos(&self) -> Vec<(OutPoint, String)> {
+            self.wallet.reserved_utxos()
         }
         fn build_cpfp_child(
             &mut self,
@@ -561,6 +654,7 @@ mod tests {
                 BUYERS_DEPOSIT,
                 FEE_RATE,
                 &[],
+                None,
                 &mut rng,
             )?,
             create_half_deposit_psbt(
@@ -568,6 +662,7 @@ mod tests {
                 SELLERS_DEPOSIT,
                 FEE_RATE,
                 &[],
+                None,
                 &mut rng,
             )?,
         ])
@@ -696,6 +791,7 @@ mod tests {
                 BUYERS_DEPOSIT,
                 FEE_RATE,
                 &[],
+                None,
                 &mut rng,
             )?;
             let seller = create_half_deposit_psbt(
@@ -703,6 +799,7 @@ mod tests {
                 SELLERS_DEPOSIT,
                 FEE_RATE,
                 &receivers,
+                None,
                 &mut rng,
             )?;
             check_receiver_outputs(&seller, &receivers)?;

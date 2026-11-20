@@ -576,16 +576,22 @@ async fn lock_queued_child_coins(queued: &[OutboxEntry], wallet: &dyn TradeWalle
 /// Releases every wallet coin lock that neither a reloaded trade's deposit nor a queued outbox
 /// entry spends. A trade's half deposit locks coins (`psbt::reserve_inputs`), and so does the
 /// CPFP child of a Warning Tx, which stays queued until it is final; a lock without either is
-/// left by a setup that a restart aborted (INV-0004-04), or by a child that left the outbox. A
-/// lock of any other kind must not be added without changing this sweep. It fails closed: if the
-/// inputs of one trade cannot be read, or an outbox entry did not load, its coins cannot be told
-/// from stray ones, so nothing is released. A wallet that is busy or fails is left as it is.
+/// left by a setup that a restart aborted (INV-0004-04), or by a child that left the outbox. The
+/// wallet's holds of Redirect reserves (ADR-0003 D4 (e)) are reconciled here too: a hold of a
+/// trade that is gone or released ends, a lost hold of a held reserve is taken again, and a held
+/// coin keeps its lock. A lock of any other kind must not be added without changing this sweep.
+/// It fails closed: if the inputs of one trade cannot be read, or an outbox entry did not load,
+/// its coins cannot be told from stray ones, so nothing is released. A wallet that is busy or
+/// fails is left as it is.
 async fn release_stray_coin_locks(
     models: &TradeModelMemoryStore,
     queued: &[OutboxEntry],
     wallet: &dyn TradeWallet,
 ) {
     let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
+    // The trades whose Redirect reserve is held (ADR-0003 D4 (e)), and the holds to restore.
+    let mut holders = BTreeSet::new();
+    let mut holds = vec![];
     let mut owned: BTreeSet<OutPoint> = queued
         .iter()
         .flat_map(|entry| entry.submission.txs())
@@ -593,9 +599,23 @@ async fn release_stray_coin_locks(
         .collect();
     for model in &models {
         let inputs = match model.lock() {
-            Ok(model) => model
-                .deposit_inputs()
-                .map_err(|e| format!("trade {}: {e}", model.trade_id())),
+            Ok(model) => {
+                if model.redirect_reserve_held() {
+                    holders.insert(model.trade_id().to_owned());
+                    match model.redirect_reserve() {
+                        Ok(Some(reserve)) => {
+                            holds.push((model.trade_id().to_owned(), reserve.outpoint));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            error!(trade_id = model.trade_id(), error = %e, "The Redirect reserve is unreadable.");
+                        }
+                    }
+                }
+                model
+                    .deposit_inputs()
+                    .map_err(|e| format!("trade {}: {e}", model.trade_id()))
+            }
             Err(_) => Err("a trade's lock is poisoned".to_owned()),
         };
         match inputs {
@@ -612,6 +632,29 @@ async fn release_stray_coin_locks(
     let Ok(mut wallet) = wallet.lock().await else {
         return;
     };
+    // A hold whose trade is gone (a setup the restart aborted) or released ends; a live trade's
+    // hold that the wallet lost is taken again.
+    let owners: BTreeSet<String> = wallet
+        .reserved_utxos()
+        .into_iter()
+        .map(|(_, owner)| owner)
+        .collect();
+    for owner in owners.difference(&holders) {
+        match wallet.release_utxos(owner) {
+            Ok(coins) => {
+                for coin in coins {
+                    info!(trade_id = owner, %coin, "Redirect reserve of an ended trade released.");
+                }
+            }
+            Err(e) => warn!(trade_id = owner, error = %e, "A Redirect reserve stays held."),
+        }
+    }
+    for (trade_id, coin) in &holds {
+        if let Err(e) = wallet.reserve_utxos(trade_id, &[*coin]) {
+            warn!(trade_id, %coin, error = %e, "The Redirect reserve of a trade is not held.");
+        }
+    }
+    owned.extend(wallet.reserved_utxos().into_iter().map(|(coin, _)| coin));
     for utxo in wallet.list_locked_utxos() {
         if owned.contains(&utxo) {
             continue;
@@ -1465,6 +1508,60 @@ pub(crate) mod tests {
             locked.contains(&stray_coin),
             "nothing released with a damaged entry"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_open_ends_the_reserve_holds_of_ended_trades_and_restores_live_ones() -> Result<()>
+    {
+        // ADR-0003 D4 (e): the hold of a setup that the restart aborted (a failure before the
+        // deposit) and of a released reserve ends; a live trade's hold that the wallet lost is
+        // taken again; nothing else is released.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up_with_reserves(true, 1)?;
+        let trade_id = trade.seller.model.trade_id().to_owned();
+        let reserve = trade
+            .seller
+            .model
+            .redirect_reserve()?
+            .expect("a reserve")
+            .outpoint;
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(&trade.seller.model)?;
+        let setup = TradeModel::new("aborted".into(), Role::BuyerAsTaker, Network::Regtest);
+        run.durable.add_setup(&setup)?;
+        drop(run);
+        let aborted_coin = OutPoint::new(
+            bdk_wallet::bitcoin::hashes::Hash::from_byte_array([9; 32]),
+            9,
+        );
+        wallet
+            .lock()
+            .await?
+            .reserve_utxos("aborted", &[aborted_coin])?;
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        assert_eq!(
+            wallet.lock().await?.reserved_utxos(),
+            vec![(reserve, trade_id.clone())]
+        );
+        assert!(!wallet.lock().await?.is_utxo_locked(aborted_coin));
+        let model = run.models.get_trade_model(&trade_id).expect("loaded");
+        {
+            let mut model = model.lock().expect("not poisoned");
+            assert!(model.release_redirect_reserve());
+            run.durable.commit(&model)?;
+        }
+        drop(run);
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        assert_eq!(wallet.lock().await?.reserved_utxos(), vec![]);
+        assert!(!wallet.lock().await?.is_utxo_locked(reserve));
         Ok(())
     }
 

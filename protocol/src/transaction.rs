@@ -385,10 +385,13 @@ impl DepositTxBuilder {
             .ok_or(TransactionErrorKind::Overflow)
     }
 
-    /// Selects the funding coins from `wallet` and locks them there, unless already done.
+    /// Selects the funding coins from `wallet` and locks them there, unless already done. A
+    /// `redirect_reserve` adds the buyer's Redirect reserve, see
+    /// [`psbt::create_half_deposit_psbt`].
     pub fn init_buyers_half_psbt(
         &mut self,
         wallet: &mut (impl ProtocolWalletApi + ?Sized),
+        redirect_reserve: Option<Amount>,
         rng: &mut dyn RngCore,
     ) -> Result<&mut Self> {
         if self.buyers_half_psbt.is_some() {
@@ -396,15 +399,25 @@ impl DepositTxBuilder {
         }
         let deposit_amount = *self.buyers_security_deposit()?;
         let fee_rate = *self.fee_rate()?;
-        let half_psbt = psbt::create_half_deposit_psbt(wallet, deposit_amount, fee_rate, &[], rng)?;
+        let half_psbt = psbt::create_half_deposit_psbt(
+            wallet,
+            deposit_amount,
+            fee_rate,
+            &[],
+            redirect_reserve,
+            rng,
+        )?;
         psbt::reserve_inputs(wallet, &half_psbt)?;
         Ok(self.set_buyers_half_psbt(half_psbt))
     }
 
-    /// Selects the funding coins from `wallet` and locks them there, unless already done.
+    /// Selects the funding coins from `wallet` and locks them there, unless already done. A
+    /// `redirect_reserve` adds the seller's Redirect reserve, see
+    /// [`psbt::create_half_deposit_psbt`].
     pub fn init_sellers_half_psbt(
         &mut self,
         wallet: &mut (impl ProtocolWalletApi + ?Sized),
+        redirect_reserve: Option<Amount>,
         rng: &mut dyn RngCore,
     ) -> Result<&mut Self> {
         if self.sellers_half_psbt.is_some() {
@@ -418,6 +431,7 @@ impl DepositTxBuilder {
             deposit_amount,
             fee_rate,
             trade_fee_receivers,
+            redirect_reserve,
             rng,
         )?;
         psbt::reserve_inputs(wallet, &half_psbt)?;
@@ -466,6 +480,47 @@ impl DepositTxBuilder {
     }
 
     pub fn txid(&self) -> Result<&Txid> { Ok(&self.buyer_payout()?.outpoint.txid) }
+
+    /// The Redirect reserve of the buyer or the seller in the Deposit Tx (ADR-0003 D4 (e)): the
+    /// output of that trader's half right after its trade fee receivers, found by its script and
+    /// its value or 1 sat more, as the merge may add one. Only for a half made with a reserve.
+    /// `InvalidPsbt` unless exactly one output matches: a peer that pays our reserve's script and
+    /// value too would leave it open which output the hold and the child take, so such a deposit
+    /// is never signed.
+    pub fn redirect_reserve(&self, of_buyer: bool) -> Result<TxOutput> {
+        let (half, index) = if of_buyer {
+            (self.buyers_half_psbt()?, 1)
+        } else {
+            (
+                self.sellers_half_psbt()?,
+                1 + self.trade_fee_receivers()?.len(),
+            )
+        };
+        let own = half
+            .unsigned_tx
+            .output
+            .get(index)
+            .ok_or(TransactionErrorKind::InvalidPsbt)?;
+        let most = own
+            .value
+            .checked_add(Amount::ONE_SAT)
+            .ok_or(TransactionErrorKind::Overflow)?;
+        let output = &self.psbt()?.unsigned_tx.output;
+        let mut matching = output.iter().enumerate().filter(|(_, o)| {
+            o.script_pubkey == own.script_pubkey && (own.value..=most).contains(&o.value)
+        });
+        let (vout, _) = matching.next().ok_or(TransactionErrorKind::InvalidPsbt)?;
+        if matching.next().is_some() {
+            return Err(TransactionErrorKind::InvalidPsbt);
+        }
+        Ok(TxOutput::new(
+            OutPoint::new(
+                *self.txid()?,
+                u32::try_from(vout).map_err(|_| TransactionErrorKind::Overflow)?,
+            ),
+            output[vout].clone(),
+        ))
+    }
 
     pub fn sign_buyer_inputs(
         &mut self,
@@ -1230,14 +1285,14 @@ mod tests {
             )
             .set_trade_fee_receivers(ReceiverList::default())
             .set_fee_rate(FeeRate::from_sat_per_kwu(5158))
-            .init_buyers_half_psbt(&mut mock_buyer_trade_wallet(), &mut rng)?;
+            .init_buyers_half_psbt(&mut mock_buyer_trade_wallet(), None, &mut rng)?;
         let mut sellers_half = DepositTxBuilder::default();
         sellers_half
             .set_trade_amount(Amount::from_sat(119_999_984))
             .set_sellers_security_deposit(Amount::from_sat(20_000_000))
             .set_trade_fee_receivers(ReceiverList::default())
             .set_fee_rate(FeeRate::from_sat_per_kwu(5158))
-            .init_sellers_half_psbt(&mut mock_seller_trade_wallet(), &mut rng)?;
+            .init_sellers_half_psbt(&mut mock_seller_trade_wallet(), None, &mut rng)?;
         let mut half = sellers_half.sellers_half_psbt()?.clone();
         assert!(
             half.unsigned_tx.output.len() > 1,
@@ -1681,7 +1736,7 @@ mod tests {
         builder
             .set_buyers_security_deposit(Amount::from_sat(20_000_016))
             .set_fee_rate(FeeRate::from_sat_per_kwu(5158))
-            .init_buyers_half_psbt(&mut wallet, &mut rng)?;
+            .init_buyers_half_psbt(&mut wallet, None, &mut rng)?;
         let half_psbt = builder.buyers_half_psbt()?.clone();
         let locked = wallet.list_locked_utxos();
         assert_eq!(
@@ -1692,10 +1747,112 @@ mod tests {
         );
 
         // E.g. a retried GetNonceShares: selecting again would lock coins the trade never uses.
-        builder.init_buyers_half_psbt(&mut wallet, &mut rng)?;
+        builder.init_buyers_half_psbt(&mut wallet, None, &mut rng)?;
 
         assert_eq!(&half_psbt, builder.buyers_half_psbt()?);
         assert_eq!(locked, wallet.list_locked_utxos());
+        Ok(())
+    }
+
+    #[test]
+    fn each_traders_redirect_reserve_is_found_in_the_shuffled_deposit_tx() -> Result<()> {
+        // ADR-0003 D4 (e): each trader funds its own reserve in its half; after the merge, which
+        // may add 1 sat to it, and the shuffle, the trader finds it by script and value.
+        let descriptors = bdk_wallet::test_utils::get_test_tr_single_sig_xprv_and_change_desc();
+        let mut buyer_wallet = bdk_wallet::test_utils::get_funded_wallet_single(descriptors.0).0;
+        let mut seller_wallet = bdk_wallet::test_utils::get_funded_wallet_single(descriptors.1).0;
+        let receiver = Receiver {
+            address: "bcrt1pf5vmdnfx03tlwx0j70cpct8zxpg9upf6p5sgsn624yg4a0lnxwxsegnwnx"
+                .parse::<Address<_>>()?
+                .require_network(Network::Regtest)?,
+            amount: Amount::from_sat(1_000),
+        };
+        let reserves = [Amount::from_sat(3_000), Amount::from_sat(4_000)];
+        let mut rng = ChaCha20Rng::from_seed([0x5a; 32]);
+        let mut builder = DepositTxBuilder::default();
+        builder
+            .set_trade_amount(Amount::from_sat(10_000))
+            .set_buyers_security_deposit(Amount::from_sat(6_000))
+            .set_sellers_security_deposit(Amount::from_sat(6_000))
+            .set_buyer_payout_address(buyer_wallet.new_address()?)
+            .set_seller_payout_address(seller_wallet.new_address()?)
+            .set_trade_fee_receivers(vec![receiver].into())
+            .set_fee_rate(FeeRate::from_sat_per_vb_u32(2))
+            .init_buyers_half_psbt(&mut buyer_wallet, Some(reserves[0]), &mut rng)?
+            .init_sellers_half_psbt(&mut seller_wallet, Some(reserves[1]), &mut rng)?
+            .compute_unsigned_tx()?;
+        let deposit = builder.psbt()?.unsigned_tx.clone();
+        for (of_buyer, reserve, wallet) in [
+            (true, reserves[0], &buyer_wallet),
+            (false, reserves[1], &seller_wallet),
+        ] {
+            let found = builder.redirect_reserve(of_buyer)?;
+            assert_eq!(found.outpoint.txid, deposit.compute_txid());
+            let vout = usize::try_from(found.outpoint.vout).expect("small");
+            assert_eq!(deposit.output[vout], found.prevout);
+            assert!(wallet.is_mine(found.prevout.script_pubkey.clone()));
+            assert!(found.prevout.value >= reserve, "{}", found.prevout.value);
+        }
+        assert_ne!(
+            builder.redirect_reserve(true)?.outpoint,
+            builder.redirect_reserve(false)?.outpoint
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_deposit_tx_with_no_or_two_outputs_like_our_reserve_gives_no_reserve() -> Result<()> {
+        // The lookup takes our reserve with the merge's 1 sat award, and nothing else: a second
+        // output of its script and value, which only a peer can add, or no such output at all,
+        // refuses it, so our deposit signature never follows (`sign_deposit_psbt`).
+        fn outputs(builder: &mut DepositTxBuilder) -> &mut Vec<TxOut> {
+            &mut builder.psbt.as_mut().expect("computed").unsigned_tx.output
+        }
+        let descriptors = bdk_wallet::test_utils::get_test_tr_single_sig_xprv_and_change_desc();
+        let mut buyer_wallet = bdk_wallet::test_utils::get_funded_wallet_single(descriptors.0).0;
+        let mut seller_wallet = bdk_wallet::test_utils::get_funded_wallet_single(descriptors.1).0;
+        let mut rng = ChaCha20Rng::from_seed([0x5a; 32]);
+        let mut builder = DepositTxBuilder::default();
+        builder
+            .set_trade_amount(Amount::from_sat(10_000))
+            .set_buyers_security_deposit(Amount::from_sat(6_000))
+            .set_sellers_security_deposit(Amount::from_sat(6_000))
+            .set_buyer_payout_address(buyer_wallet.new_address()?)
+            .set_seller_payout_address(seller_wallet.new_address()?)
+            .set_trade_fee_receivers(Vec::<Receiver>::new().into())
+            .set_fee_rate(FeeRate::from_sat_per_vb_u32(2))
+            .init_buyers_half_psbt(&mut buyer_wallet, Some(Amount::from_sat(3_000)), &mut rng)?
+            .init_sellers_half_psbt(&mut seller_wallet, Some(Amount::from_sat(4_000)), &mut rng)?
+            .compute_unsigned_tx()?;
+        let found = builder.redirect_reserve(true)?;
+        let vout = usize::try_from(found.outpoint.vout).expect("small");
+        let half_value = builder.buyers_half_psbt()?.unsigned_tx.output[1].value;
+
+        // The value of our half, and 1 sat more: the same output.
+        outputs(&mut builder)[vout].value = half_value + Amount::ONE_SAT;
+        assert_eq!(builder.redirect_reserve(true)?.outpoint, found.outpoint);
+        outputs(&mut builder)[vout].value = half_value + Amount::from_sat(2);
+        assert!(matches!(
+            builder.redirect_reserve(true),
+            Err(TransactionErrorKind::InvalidPsbt)
+        ));
+        outputs(&mut builder)[vout].value = half_value;
+
+        // A second output like it.
+        outputs(&mut builder).push(found.prevout.clone());
+        assert!(matches!(
+            builder.redirect_reserve(true),
+            Err(TransactionErrorKind::InvalidPsbt)
+        ));
+        outputs(&mut builder).pop();
+        assert_eq!(builder.redirect_reserve(true)?.outpoint, found.outpoint);
+
+        // None at all.
+        outputs(&mut builder).remove(vout);
+        assert!(matches!(
+            builder.redirect_reserve(true),
+            Err(TransactionErrorKind::InvalidPsbt)
+        ));
         Ok(())
     }
 
@@ -1727,8 +1884,8 @@ mod tests {
             .set_seller_payout_address(seller_payout_address)
             .set_trade_fee_receivers(ReceiverList::default())
             .set_fee_rate(FeeRate::from_sat_per_kwu(5158)) // gives 7325-sat absolute fee
-            .init_buyers_half_psbt(&mut mock_buyer_trade_wallet(), &mut rng)?
-            .init_sellers_half_psbt(&mut mock_seller_trade_wallet(), &mut rng)?
+            .init_buyers_half_psbt(&mut mock_buyer_trade_wallet(), None, &mut rng)?
+            .init_sellers_half_psbt(&mut mock_seller_trade_wallet(), None, &mut rng)?
             .compute_unsigned_tx()?
             .sign_buyer_inputs(&mut mock_buyer_trade_wallet())?
             .sign_seller_inputs(&mut mock_seller_trade_wallet())?;

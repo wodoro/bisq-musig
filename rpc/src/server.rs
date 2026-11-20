@@ -732,9 +732,23 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   (a)), not only behind `--chain-watch` on a Bitcoin Core node, and that backend gives
 ///   `PublishWarningTx` a relay floor, or the maintainers decide on a static one: without a floor
 ///   the step refuses every Warning Tx (`CHAIN_BACKEND_UNAVAILABLE`, WP-04b);
-/// - the Redirect Tx can be fee-bumped by a CPFP child from a reserved coin (ADR-0003 D4 (e),
-///   INV-0003-11): today its child takes wallet coins as the Warning Tx's does (D4 (f)), so a
-///   wallet with no spare coin sends a Redirect Tx below the relay floor alone, and it is lost;
+/// - the Redirect reserve of ADR-0003 D4 (e) is proven on the default compact-filter backend: the
+///   reserve child confirms through `submitpackage` on a Bitcoin Core node (INV-0003-11), and a
+///   Core node takes the chain driver's replacement of that child while its parent is in the
+///   mempool, but the bip157 package path is unrun (INV-0005-14); a Redirect Tx that no funding can
+///   lift raises no alert with the amount needed (D4 (f)), only a warning log with the last
+///   funding's error; a reorg that takes the peer's Warning Tx out and puts it back is not run
+///   against the package (INV-0003-11, INV-0001-25); a replacement child that a node refuses leaves
+///   the refused package and its fee queued, so the next bump is priced from that fee and not from
+///   the child the node kept, which no test drives as the mock chain has no RBF; the replacement's
+///   bump clock lives in memory, so a restart starts the interval again; a reserve that the stored
+///   deposit no longer shows, and a spend of BP or SP that fits no class, keep the reserve held
+///   with a log line only, and nothing tells the user; a signed deposit that never confirms keeps
+///   its reserve held, on an outpoint that may never exist, until the deposit timeout of WP-06c
+///   ends the hold; the child's output does not inherit the reservation; the reserve does not bump
+///   a stuck Deposit Tx (D4 (e) "Use", which the ADR calls fund-safe without it); and a daemon
+///   without a chain engine pays and holds no reserve, as nothing would spend or release it, while
+///   a hold taken under an engine stays until a daemon with one opens the store again;
 /// - the daemon derives `swap_due` and sends the seller's Swap Tx once it is due (ADR-0002 D4,
 ///   ADR-0005 D7, RP-07): today a seller whose buyer never sends G after F, or who released past
 ///   `t_cut`, waits for the client to force the close, and the buyer's Warning Tx can win;
@@ -903,8 +917,25 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<NonceSharesRequest>,
     ) -> Result<Response<NonceSharesMessage>> {
+        // Only the chain driver sends a Redirect Tx and spends the reserve on it, and only it ends
+        // the reserve's hold (ADR-0003 D4 (e)): a daemon without a chain engine pays and holds no
+        // reserve, which nothing could use or release.
+        let with_reserve = self.chain_engine.is_some();
         self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
             // Every rate is checked before the first setter, so a refused request changes nothing.
+            // 0 is the unset field: every client sends the bound, also to a daemon that sizes no
+            // reserve (ADR-0003 D4 (e)).
+            if !(1..=fees::MAX_REDIRECT_RECEIVERS).contains(&request.redirect_receiver_bound) {
+                return Err(DaemonError::new(
+                    Reason::InvalidRequest,
+                    format!(
+                        "redirectReceiverBound must be 1 to {}",
+                        fees::MAX_REDIRECT_RECEIVERS
+                    ),
+                )
+                .with_field("redirectReceiverBound")
+                .into());
+            }
             let rates = AgreedFeeRates {
                 deposit: request_fee_rate(request.deposit_tx_fee_rate, "depositTxFeeRate")?,
                 prepared: request_fee_rate(request.prepared_tx_fee_rate, "preparedTxFeeRate")?,
@@ -926,6 +957,9 @@ impl musig_server::Musig for MusigImpl {
             trade_model.set_prepared_tx_fee_rate(rates.prepared)?;
             trade_model.agree_fee_rates(rates)?;
             trade_model.set_trade_fee_receiver(request.trade_fee_receiver.try_proto_into()?)?;
+            if with_reserve {
+                trade_model.set_redirect_receiver_bound(request.redirect_receiver_bound)?;
+            }
             trade_model.init_my_addresses(wallet)?;
             trade_model.init_my_half_deposit_psbt(wallet)?;
             trade_model.init_my_nonce_shares()?;
@@ -2084,14 +2118,16 @@ fn bumpable_tx(
                 "our Warning Tx is not posted: PublishWarningTx first",
             ))
         }
-        // TODO(WP-06): the Redirect Tx, once posted with its child from the trade's reserve (the
-        // chain driver gives it a child of wallet coins until then, and never rebuilds it);
-        // `check_bump` then needs the competing-spend check of the Redirect Tx's own inputs, as
-        // `check_warning_inputs_unspent` knows the Warning Tx's only, and the new package's fee
-        // is what a Penalty Tx outbids.
+        // TODO(ADR-0003 D4 (h)): a manual bump of the Redirect Tx, past the spend cap. The chain
+        // driver sends it with a child from the trade's reserve or else wallet coins, and replaces
+        // that child as the target grows (D4 (d)); a client bump would need the competing-spend
+        // check of the Redirect Tx's own input, as `check_warning_inputs_unspent` knows the
+        // Warning Tx's only, and must not race the driver's replacement. No work package owns
+        // this yet.
         TxKind::Redirect => Err(error::status(
             Reason::IllegalState,
-            "BumpFee bumps no Redirect Tx yet: the chain driver sends it",
+            "BumpFee bumps no Redirect Tx: the chain driver sends it, with a child from its \
+             reserve or wallet coins that it replaces as the target grows",
         )),
         TxKind::Unspecified => Err(DaemonError::new(
             Reason::InvalidRequest,
@@ -4739,6 +4775,7 @@ mod tests {
             buyers_security_deposit: 30_000,
             sellers_security_deposit: 30_000,
             trade_fee_receiver: None,
+            redirect_receiver_bound: 1,
         })
     }
 
@@ -4890,6 +4927,154 @@ mod tests {
             .get_nonce_shares(nonce_request(&b, 1_200, 1_000))
             .await
             .unwrap();
+    }
+
+    /// `musig` with a chain engine on a mock chain, as a daemon whose trades size a Redirect
+    /// reserve.
+    fn with_mock_engine(mut musig: MusigImpl) -> MusigImpl {
+        let chain = Arc::new(chain::mock::MockChain::new());
+        musig.chain_engine = Some(Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            chain,
+            Arc::new(MemoryOutbox::default()),
+            0,
+        )));
+        musig
+    }
+
+    #[tokio::test]
+    async fn the_redirect_receiver_bound_is_refused_out_of_range_before_any_change() {
+        // ADR-0003 D4 (e): every trade sizes a reserve, so 0 (the unset field) and a bound past
+        // the TRUC limit are malformed requests; the corrected one then goes through.
+        let taker = negotiating_daemon(0, 1_000).await;
+        let maker = with_mock_engine(negotiating_daemon(1, 1_000).await);
+        let a = taker_ranges(&taker).await;
+        maker_answer(&maker, &a).await.unwrap();
+        for bound in [0, fees::MAX_REDIRECT_RECEIVERS + 1] {
+            let refused = maker
+                .get_nonce_shares(Request::new(NonceSharesRequest {
+                    redirect_receiver_bound: bound,
+                    ..nonce_request(&a, 1_200, 1_000).into_inner()
+                }))
+                .await
+                .expect_err("out of range");
+            assert_eq!(
+                refusal(&refused),
+                (
+                    Reason::InvalidRequest,
+                    Outcome::NotAppliedPermanent,
+                    Some("redirectReceiverBound".to_owned())
+                ),
+                "{bound}"
+            );
+        }
+        let model = maker.trade_model("t").unwrap();
+        assert_eq!(
+            lock_trade_model(&model)
+                .unwrap()
+                .redirect_reserve_amount()
+                .unwrap(),
+            None
+        );
+        maker
+            .get_nonce_shares(Request::new(NonceSharesRequest {
+                redirect_receiver_bound: 20,
+                ..nonce_request(&a, 1_200, 1_000).into_inner()
+            }))
+            .await
+            .unwrap();
+        // 4 x 1,000 sat/kwu is below the floor of 12,500, for 444 + 20 x 172 + 674 wu.
+        assert_eq!(
+            lock_trade_model(&model)
+                .unwrap()
+                .redirect_reserve_amount()
+                .unwrap(),
+            Some(Amount::from_sat(56_975))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_a_chain_engine_pays_and_holds_no_redirect_reserve() {
+        // ADR-0003 D4 (e): only the chain driver spends and releases a reserve, so a daemon that
+        // runs none sizes none and its half deposit has one output less. The bound is checked
+        // all the same, as the client's contract does not depend on the daemon's engine.
+        let taker = negotiating_daemon(0, 1_000).await;
+        let a = taker_ranges(&taker).await;
+        let mut outputs = vec![];
+        for maker in [
+            negotiating_daemon(1, 1_000).await,
+            with_mock_engine(negotiating_daemon(1, 1_000).await),
+        ] {
+            maker_answer(&maker, &a).await.unwrap();
+            let refused = maker
+                .get_nonce_shares(Request::new(NonceSharesRequest {
+                    redirect_receiver_bound: 0,
+                    ..nonce_request(&a, 1_200, 1_000).into_inner()
+                }))
+                .await
+                .expect_err("the unset bound");
+            assert_eq!(refusal(&refused).0, Reason::InvalidRequest);
+            let sent = maker
+                .get_nonce_shares(Request::new(NonceSharesRequest {
+                    redirect_receiver_bound: 20,
+                    ..nonce_request(&a, 1_200, 1_000).into_inner()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let half = Psbt::deserialize(&sent.half_deposit_psbt).unwrap();
+            let model = maker.trade_model("t").unwrap();
+            let reserve = lock_trade_model(&model)
+                .unwrap()
+                .redirect_reserve_amount()
+                .unwrap();
+            outputs.push((reserve, half.unsigned_tx.output.len()));
+        }
+        let [(none, without), (some, with)] = outputs[..] else {
+            panic!("two makers: {outputs:?}");
+        };
+        assert_eq!(none, None, "no reserve without an engine");
+        assert_eq!(some, Some(Amount::from_sat(56_975)));
+        assert_eq!(without + 1, with, "the reserve output only with an engine");
+    }
+
+    #[tokio::test]
+    async fn a_get_nonce_shares_the_wallet_cannot_fund_is_insufficient_funds_naming_the_reserve() {
+        // ADR-0003 D4 (e) through the daemon step: 300,000 sat fund either half of the trade, but
+        // not with the reserve for the largest bound, R = 506,325 sat. The refusal names R, may be
+        // retried once funded, and leaves no nonce behind.
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::TestWallet;
+        let taker = negotiating_daemon(0, 1_000).await;
+        let maker = with_mock_engine(MusigImpl::with_trade_wallet(Arc::new(StoreWallet::new(
+            TestWallet::with_funds(1, Amount::from_sat(300_000)),
+        )) as _));
+        maker
+            .set_fee_rate_estimate(push_estimate(1_000, unix_secs_now()))
+            .await
+            .unwrap();
+        let a = taker_ranges(&taker).await;
+        maker_answer(&maker, &a).await.unwrap();
+        let bound = fees::MAX_REDIRECT_RECEIVERS;
+        let refused = maker
+            .get_nonce_shares(Request::new(NonceSharesRequest {
+                redirect_receiver_bound: bound,
+                ..nonce_request(&a, 1_200, 1_000).into_inner()
+            }))
+            .await
+            .expect_err("no funds for the reserve");
+        let (reason, outcome, _) = refusal(&refused);
+        assert_eq!(reason, Reason::InsufficientFunds, "{refused}");
+        assert_eq!(outcome, Outcome::NotAppliedRetryable, "{refused}");
+        let reserve = fees::reserve_amount(FeeRate::from_sat_per_kwu(1_000), bound).unwrap();
+        assert_eq!(reserve, Amount::from_sat(506_325));
+        assert!(
+            refused.message().contains(&reserve.to_string()),
+            "{refused}"
+        );
+        let model = maker.trade_model("t").unwrap();
+        let model = lock_trade_model(&model).unwrap();
+        assert!(model.my_nonce_shares().is_err(), "no nonce was made");
     }
 
     #[tokio::test]

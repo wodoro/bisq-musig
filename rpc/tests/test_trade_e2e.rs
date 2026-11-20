@@ -67,6 +67,8 @@ const TRADE_AMOUNT: Amount = Amount::from_sat(1_000_000);
 const BUYERS_SECURITY_DEPOSIT: Amount = Amount::from_sat(150_000);
 const SELLERS_SECURITY_DEPOSIT: Amount = Amount::from_sat(160_000);
 const TRADE_FEE: Amount = Amount::from_sat(5_000);
+/// The receivers each trader's Redirect reserve is sized for (ADR-0003 D4 (e)).
+const REDIRECT_RECEIVER_BOUND: u32 = 5;
 /// Unlike the prepared rate, so that a deposit at the prepared rate, or the reverse, shows.
 const DEPOSIT_TX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(1_200);
 const PREPARED_TX_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(1_000);
@@ -571,6 +573,7 @@ fn nonce_shares_request(
         buyers_security_deposit: BUYERS_SECURITY_DEPOSIT.to_sat(),
         sellers_security_deposit: SELLERS_SECURITY_DEPOSIT.to_sat(),
         trade_fee_receiver: Some(trade_fee_receiver.clone()),
+        redirect_receiver_bound: REDIRECT_RECEIVER_BOUND,
     }
 }
 
@@ -1302,10 +1305,12 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         inputs, expected_inputs,
         "deposit tx must spend exactly the reserved coins"
     );
+    // A daemon without a chain engine pays no Redirect reserve (ADR-0003 D4 (e)).
     assert_eq!(
         deposit_tx.output.len(),
-        5,
-        "two payouts, the trade fee and one change output per trader"
+        if with_engine { 7 } else { 5 },
+        "two payouts, the trade fee, and one change output and, with an engine, one Redirect \
+         reserve per trader"
     );
     let vout_with = |value: Amount| {
         let mut vouts = deposit_tx
@@ -1342,13 +1347,26 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
     }
     let deposit_fee = assert_deposit_rate(&env, &deposit_tx)?;
 
-    // Once spent, the reserved coins are no longer locked.
+    // Once spent, the reserved coins are no longer locked: only each trader's Redirect reserve,
+    // an output of the deposit, is (ADR-0003 D4 (e)), if its daemon runs a chain engine.
+    let reserve = protocol::fees::reserve_amount(PREPARED_TX_FEE_RATE, REDIRECT_RECEIVER_BOUND)?;
     for daemon in [&mut seller, &mut buyer] {
         wait_for("reserved coins to be spent", || {
             let mut wallet = daemon.wallet.clone();
             async move {
-                let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
-                Ok((b.locked == 0).then_some(()))
+                let utxos = wallet
+                    .list_utxos(ListUtxosRequest {})
+                    .await?
+                    .into_inner()
+                    .utxos;
+                let locked: Vec<&Utxo> = utxos.iter().filter(|u| u.is_locked).collect();
+                Ok(match locked.as_slice() {
+                    [held] if with_engine => (held.tx_id == deposit_txid.to_string()
+                        && Amount::from_sat(held.amount) >= reserve)
+                        .then_some(()),
+                    [] if !with_engine => Some(()),
+                    _ => None,
+                })
             }
         })
         .await?;
@@ -2481,6 +2499,19 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
         let utxo = wait_for_utxo(daemon, payout).await?;
         assert_eq!(utxo.amount, value.to_sat(), "{side:?} payout after a kill");
     }
+    // INV-0003-11 (1): with the peer's key share, each chain driver releases its trader's
+    // Redirect reserve at its next sync, and no coin of either wallet stays locked.
+    for side in [Seller, Buyer] {
+        let daemon = t.daemon(side)?;
+        wait_for(&format!("{side:?}: no coin locked after the close"), || {
+            let mut wallet = daemon.wallet.clone();
+            async move {
+                let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+                Ok((b.locked == 0).then_some(()))
+            }
+        })
+        .await?;
+    }
     // Both closes, retried with the same input after the kill, answer as before.
     let buyer_again = t
         .daemon(Buyer)?
@@ -2830,6 +2861,334 @@ async fn a_peer_warning_is_answered_by_the_redirect_tx_across_a_restart() -> any
         PREPARED_TX_FEE_RATE * redirect_tx.weight(),
         "the presigned rate on the signed weight, rounded up"
     );
+    Ok(())
+}
+
+/// The node's minimum for a new tx, as the daemon's backend reads it.
+fn node_relay_floor(rpc: &bdk_bitcoind_rpc::bitcoincore_rpc::Client) -> anyhow::Result<FeeRate> {
+    let info = rpc.get_mempool_info()?;
+    let per_kvb = info.mempool_min_fee.max(info.min_relay_tx_fee);
+    Ok(FeeRate::from_sat_per_kwu(per_kvb.to_sat().div_ceil(4)))
+}
+
+/// Sends large `OP_RETURN` fillers from confirmed coins of the node, at 5 sat/vB and up, until the
+/// node's minimum for a new tx passes `rate` (its mempool is to be small), and returns that
+/// minimum.
+fn fill_mempool_above(
+    rpc: &bdk_bitcoind_rpc::bitcoincore_rpc::Client,
+    rate: FeeRate,
+) -> anyhow::Result<FeeRate> {
+    // Coinbase-sized coins only: the node also holds small ones, such as the trade fee output,
+    // which cannot pay a filler.
+    let mut coins = rpc
+        .list_unspent(Some(1), None, None, None, None)?
+        .into_iter()
+        .filter(|coin| coin.amount.to_sat() >= 100_000_000);
+    let data_output = bdk_wallet::serde_json::json!([{ "data": "00".repeat(99_000) }]);
+    let first = node_relay_floor(rpc)?.to_sat_per_vb_ceil().max(4) + 1;
+    for sat_per_vb in first..first + 195 {
+        let floor = node_relay_floor(rpc)?;
+        if floor > rate {
+            return Ok(floor);
+        }
+        let coin = coins
+            .next()
+            .context("out of coins to fill the mempool with")?;
+        let inputs =
+            bdk_wallet::serde_json::json!([{ "txid": coin.txid.to_string(), "vout": coin.vout }]);
+        let raw: String = rpc.call("createrawtransaction", &[inputs, data_output.clone()])?;
+        let funded: bdk_wallet::serde_json::Value = rpc.call(
+            "fundrawtransaction",
+            &[
+                bdk_wallet::serde_json::json!(raw),
+                bdk_wallet::serde_json::json!({ "add_inputs": false, "fee_rate": sat_per_vb }),
+            ],
+        )?;
+        let signed: bdk_wallet::serde_json::Value =
+            rpc.call("signrawtransactionwithwallet", &[funded["hex"].clone()])?;
+        let _: bdk_wallet::serde_json::Value =
+            rpc.call("sendrawtransaction", &[signed["hex"].clone()])?;
+    }
+    bail!("the mempool minimum never passed {rate}")
+}
+
+/// Mines a block of exactly `txs` from the mempool, so the fillers stay, and returns its height.
+fn mine_exactly(env: &TestEnv, txs: &[&Transaction]) -> anyhow::Result<u32> {
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let address = rpc.get_new_address(None, None)?.assume_checked();
+    let txids: Vec<String> = txs.iter().map(|tx| tx.compute_txid().to_string()).collect();
+    let _: bdk_wallet::serde_json::Value = rpc.call(
+        "generateblock",
+        &[
+            bdk_wallet::serde_json::json!(address.to_string()),
+            bdk_wallet::serde_json::json!(txids),
+        ],
+    )?;
+    Ok(u32::try_from(env.block_count()?)?)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario, best read top to bottom"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_below_the_relay_floor_confirms_with_its_reserve_child_across_a_restart()
+-> anyhow::Result<()> {
+    // ADR-0003 D4 (e), INV-0003-11 end to end on regtest. Each trader's deposit half pays its
+    // own Redirect reserve, which its wallet holds: the buyer's wallet cannot spend it. The
+    // seller posts its Warning Tx; then the node's mempool minimum rises above the presigned
+    // rate, so the buyer's Redirect Tx is refused alone. The buyer's daemon, killed while the
+    // Warning Tx confirms and started again, sends the Redirect Tx with a child of its anchor and
+    // of the reserve alone, and the package confirms before the seller's Claim Tx is valid. The
+    // receivers get exactly their amounts, the escrow pays exactly the presigned fee, the child
+    // pays the buyer what is left of the reserve and the anchor, and both reserves are released
+    // once the closure is final. Before it confirms, the urgent window of the regtest locks has
+    // the driver replace the child while its parent stays in the mempool, and the node takes
+    // the replacement (ADR-0003 D4 (d)).
+    use Side::{Buyer, Seller};
+    let mut config = testenv::Config::default();
+    config.bitcoind.args.extend([
+        "-maxmempool=5",
+        "-datacarriersize=100000",
+        "-minrelaytxfee=0.00001",
+    ]);
+    let mut env = TestEnv::new_with_conf(config)?;
+    // Mature coins for the fillers.
+    env.mine_blocks(300)?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let deposit = trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    let deposit_txid: Txid = deposit.txids.deposit_tx_id.parse()?;
+    let reserve_value =
+        protocol::fees::reserve_amount(PREPARED_TX_FEE_RATE, REDIRECT_RECEIVER_BOUND)?;
+    assert_eq!(
+        reserve_value,
+        Amount::from_sat(24_725),
+        "12,500 sat/kwu on 444 + 5 x 172 + 674 wu"
+    );
+
+    // The buyer's reserve: its one locked coin of the deposit, at least R, and not spendable.
+    let reserve = wait_for("the buyer's reserve among its coins", || {
+        let wallet = t.daemon(Buyer).map(|d| d.wallet.clone());
+        async move {
+            let utxos = wallet?
+                .list_utxos(ListUtxosRequest {})
+                .await?
+                .into_inner()
+                .utxos;
+            Ok(utxos
+                .into_iter()
+                .find(|u| u.tx_id == deposit_txid.to_string() && u.is_locked))
+        }
+    })
+    .await?;
+    let reserve_outpoint = OutPoint::new(deposit_txid, reserve.vout);
+    let reserve_amount = Amount::from_sat(reserve.amount);
+    ensure!(
+        reserve_amount >= reserve_value && reserve_amount - reserve_value < Amount::from_sat(100),
+        "R plus the half's fee correction: {reserve_amount}"
+    );
+    let free = t.daemon(Buyer)?.balance().await?.balance;
+    let refused = t
+        .daemon(Buyer)?
+        .wallet
+        .send_to_address(SendToAddressRequest {
+            passphrase: PASSWORD.to_owned(),
+            address: Some(PubAddressInfo {
+                address: env.new_address()?.to_string(),
+            }),
+            amount: free + 1_000,
+            fee_rate_per_kwu: Some(CLAIM_FEE_RATE.to_sat_per_kwu()),
+        })
+        .await
+        .expect_err("the reserve is not spendable");
+    assert_eq!(
+        rpc::error::detail(&refused).map(|d| d.reason()),
+        Some(Reason::InsufficientFunds),
+        "{refused}"
+    );
+
+    let warning_tx = publish_warning_when_valid(&mut env, &mut t, Seller).await?;
+    wait_for_mempool(&env, warning_tx.compute_txid(), "the Warning Tx").await?;
+    t.kill(Buyer);
+    env.mine_block()?;
+    let h_w = u32::try_from(env.block_count()?)?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let floor = fill_mempool_above(&rpc, PREPARED_TX_FEE_RATE)?;
+    t.start(&env, Buyer).await?;
+
+    // The grace for pending messages ends one block after the restart at h_W (regtest).
+    let mut stream = chain_status_stream(t.daemon(Buyer)?).await?;
+    next_chain_status_with(&mut stream, "the buyer's sync of h_W", |s| {
+        s.tip_height == h_w
+    })
+    .await?;
+    mine_exactly(&env, &[])?;
+    let redirect_txid: Txid = deposit.txids.buyers_redirect_tx_id.parse()?;
+    wait_for_mempool(&env, redirect_txid, "the Redirect Tx").await?;
+    let redirect_tx = rpc.get_raw_transaction(&redirect_txid, None)?;
+    let anchor_vout = redirect_tx
+        .output
+        .iter()
+        .position(|o| o.value == protocol::transaction::ANCHOR_AMOUNT)
+        .context("the anchor")?;
+    let anchor = OutPoint::new(redirect_txid, u32::try_from(anchor_vout)?);
+    let child = wait_for("the Redirect Tx's child in the mempool", || {
+        let spend = mempool_spend_of(&env, anchor);
+        async move { spend }
+    })
+    .await?;
+    let inputs: BTreeSet<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(
+        inputs,
+        BTreeSet::from([anchor, reserve_outpoint]),
+        "the anchor and the reserve, no other coin"
+    );
+    let parent_fee =
+        warning_tx.output[0].value - redirect_tx.output.iter().map(|o| o.value).sum::<Amount>();
+    ensure!(
+        parent_fee / redirect_tx.weight() < floor,
+        "the Redirect Tx alone is below the floor {floor}, so only its child can carry it"
+    );
+    let child_fee = reserve_amount + protocol::transaction::ANCHOR_AMOUNT
+        - child.output.iter().map(|o| o.value).sum::<Amount>();
+    let package_fee_rate = (parent_fee + child_fee) / (redirect_tx.weight() + child.weight());
+    // At the floor, which is the target here (no estimate above it, no deadline yet), give or
+    // take 1 sat/vB of rounding: a child that paid more of the reserve to fees fails this.
+    let at_most = FeeRate::from_sat_per_kwu(floor.to_sat_per_kwu() + 250);
+    ensure!(
+        (floor..=at_most).contains(&package_fee_rate),
+        "the package pays {package_fee_rate}, the floor is {floor}"
+    );
+
+    // At h_W + 2 the response deadline is reached, so the target grows past the queued package
+    // by the bump factor. The first child is still in the mempool, so the new one replaces it
+    // there (BIP 125 on the child), not as a fresh package after an eviction.
+    let first_child = child;
+    let first_txid = first_child.compute_txid();
+    ensure!(
+        rpc.get_mempool_entry(&first_txid).is_ok(),
+        "the first child is in the mempool before the next block"
+    );
+    mine_exactly(&env, &[])?;
+    let child = wait_for("the replacement child in the mempool", || {
+        let spend = mempool_spend_of(&env, anchor)
+            .map(|spend| spend.filter(|tx| tx.compute_txid() != first_txid));
+        async move { spend }
+    })
+    .await?;
+    ensure!(
+        rpc.get_mempool_entry(&first_txid).is_err(),
+        "the node replaced the first child"
+    );
+    ensure!(
+        rpc.get_mempool_entry(&redirect_txid).is_ok(),
+        "the Redirect Tx stays in the mempool"
+    );
+    let inputs: BTreeSet<OutPoint> = child.input.iter().map(|i| i.previous_output).collect();
+    assert_eq!(
+        inputs,
+        BTreeSet::from([anchor, reserve_outpoint]),
+        "the replacement spends the anchor and the reserve again"
+    );
+    let first_child_fee = child_fee;
+    let child_fee = reserve_amount + protocol::transaction::ANCHOR_AMOUNT
+        - child.output.iter().map(|o| o.value).sum::<Amount>();
+    ensure!(
+        child_fee > first_child_fee,
+        "a higher absolute fee: {child_fee} after {first_child_fee}"
+    );
+    let replaced_rate = (parent_fee + child_fee) / (redirect_tx.weight() + child.weight());
+    ensure!(
+        replaced_rate > package_fee_rate,
+        "a higher package rate: {replaced_rate} after {package_fee_rate}"
+    );
+
+    let height = mine_exactly(&env, &[&redirect_tx, &child])?;
+    ensure!(
+        height < h_w + 5,
+        "confirmed before the seller's Claim Tx is valid"
+    );
+    wait_for_state(&mut t, Buyer, "BuyersRedirect").await?;
+    wait_for_state(&mut t, Seller, "BuyersRedirect").await?;
+
+    // Exact amounts: each receiver its amount, the escrow the presigned fee, the buyer the child.
+    for receiver in &deposit.redirection_receivers {
+        let script = receiver
+            .address
+            .parse::<Address<NetworkUnchecked>>()?
+            .assume_checked()
+            .script_pubkey();
+        let paid: Amount = redirect_tx
+            .output
+            .iter()
+            .filter(|o| o.script_pubkey == script)
+            .map(|o| o.value)
+            .sum();
+        assert_eq!(
+            paid.to_sat(),
+            receiver.amount,
+            "exactly the receiver's amount"
+        );
+    }
+    let paid_out: Amount = redirect_tx.output.iter().map(|o| o.value).sum();
+    assert_eq!(
+        warning_tx.output[0].value - paid_out,
+        PREPARED_TX_FEE_RATE * redirect_tx.weight(),
+        "the presigned rate on the signed weight, rounded up"
+    );
+    assert_eq!(child.output.len(), 1, "the buyer's change of the reserve");
+    let change = OutPoint::new(child.compute_txid(), 0);
+    wait_for("the child's output in the buyer's wallet", || {
+        let wallet = t.daemon(Buyer).map(|d| d.wallet.clone());
+        let value = child.output[0].value.to_sat();
+        async move {
+            let utxos = wallet?
+                .list_utxos(ListUtxosRequest {})
+                .await?
+                .into_inner()
+                .utxos;
+            Ok(utxos
+                .iter()
+                .any(|u| u.tx_id == change.txid.to_string() && u.vout == 0 && u.amount == value)
+                .then_some(()))
+        }
+    })
+    .await?;
+
+    // INV-0003-11: the seller's reserve, unspent, stays held until the seller's Warning Tx is
+    // final, which no peer Warning Tx can then replace; the buyer's is spent by the child. Then
+    // neither wallet holds a coin.
+    wait_for("the seller's reserve, untouched, held until final", || {
+        let wallet = t.daemon(Seller).map(|d| d.wallet.clone());
+        async move {
+            let locked = Amount::from_sat(
+                wallet?
+                    .get_balance(GetBalanceRequest {})
+                    .await?
+                    .into_inner()
+                    .locked,
+            );
+            Ok(
+                (locked >= reserve_value && locked - reserve_value < Amount::from_sat(100))
+                    .then_some(()),
+            )
+        }
+    })
+    .await?;
+    for _ in 0..protocol::chain_watch::FINAL_DEPTH {
+        mine_exactly(&env, &[])?;
+    }
+    for side in [Buyer, Seller] {
+        let daemon = t.daemon(side)?;
+        wait_for(&format!("{side:?}: no coin locked"), || {
+            let mut wallet = daemon.wallet.clone();
+            async move {
+                let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+                Ok((b.locked == 0).then_some(()))
+            }
+        })
+        .await?;
+    }
     Ok(())
 }
 

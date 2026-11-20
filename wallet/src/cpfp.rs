@@ -56,10 +56,11 @@ pub enum CpfpFunding {
     /// when to post it (ADR-0003 D4 (b)). The child links the trade's anchor to the coins it
     /// spends on chain; a reserve coin of the trade's own (D4 (e)) does not tie the trade to the
     /// rest of the wallet. Coins under an imported key, such as earlier trades' payouts, are never
-    /// taken, so a wallet that holds only those funds no Warning child until the reserve (RP-04)
-    /// exists; the Warning Tx then goes alone if it pays the relay floor. Until then the chain
-    /// driver also funds a Redirect Tx's child this way, a stopgap for the missing reserve whose
-    /// child links the trade to the wallet and fails when the wallet has no spare coin.
+    /// taken, so a wallet that holds only those funds no Warning child; the Warning Tx then goes
+    /// alone if it pays the relay floor. The chain driver also funds a Redirect Tx's child this
+    /// way when its trade has no usable reserve (D4 (f)), a child that links the trade to the
+    /// wallet and fails when the wallet has no spare coin. Held coins (`reserve_utxos`) are
+    /// locked, so another trade's reserve is never taken.
     WalletCoins,
     /// The trade's reserve coin and nothing else, which the trade keeps locked for this use
     /// (ADR-0003 D4 (e)).

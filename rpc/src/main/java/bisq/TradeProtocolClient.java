@@ -92,6 +92,7 @@ public class TradeProtocolClient {
                 .setBuyersSecurityDeposit(30_000)
                 .setSellersSecurityDeposit(30_000)
                 .setTradeFeeReceiver(mockTradeFeeReceiver())
+                .setRedirectReceiverBound(3) // the three mock Redirect receivers below
                 .build());
         System.out.println("Got reply: " + sellerNonceShareMessage);
 
@@ -108,6 +109,7 @@ public class TradeProtocolClient {
                 .setBuyersSecurityDeposit(30_000)
                 .setSellersSecurityDeposit(30_000)
                 .setTradeFeeReceiver(mockTradeFeeReceiver())
+                .setRedirectReceiverBound(3) // the three mock Redirect receivers below
                 .build());
         System.out.println("Got reply: " + buyerNonceShareMessage);
 
@@ -187,6 +189,7 @@ public class TradeProtocolClient {
                 .setBuyersSecurityDeposit(30_000)
                 .setSellersSecurityDeposit(30_000)
                 .setTradeFeeReceiver(mockTradeFeeReceiver())
+                .setRedirectReceiverBound(3) // the three mock Redirect receivers below
                 .build());
         System.out.println("Got reply: " + buyerNonceShareMessage);
 
@@ -203,6 +206,7 @@ public class TradeProtocolClient {
                 .setBuyersSecurityDeposit(30_000)
                 .setSellersSecurityDeposit(30_000)
                 .setTradeFeeReceiver(mockTradeFeeReceiver())
+                .setRedirectReceiverBound(3) // the three mock Redirect receivers below
                 .build());
         System.out.println("Got reply: " + sellerNonceShareMessage);
 

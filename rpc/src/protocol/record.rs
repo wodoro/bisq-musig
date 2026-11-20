@@ -85,6 +85,8 @@ impl TradeModel {
             start_height: self.start_height,
             timing_policy: Some(timing_record(self.timing)),
             fee_agreement: self.fee_agreement.as_ref().map(fee_agreement_record),
+            redirect_receiver_bound: self.redirect_receiver_bound,
+            redirect_reserve_released: self.redirect_reserve_released,
             keys: Some(pb::Keys {
                 buyer_payout_ctx: Some(key_ctx_record(&self.keys.buyer_payout_ctx)),
                 seller_payout_ctx: Some(key_ctx_record(&self.keys.seller_payout_ctx)),
@@ -194,6 +196,16 @@ impl TradeModel {
                 .as_ref()
                 .map(fee_agreement_of)
                 .transpose()?,
+            redirect_receiver_bound: record
+                .redirect_receiver_bound
+                .map(|bound| {
+                    (1..=protocol::fees::MAX_REDIRECT_RECEIVERS)
+                        .contains(&bound)
+                        .then_some(bound)
+                        .ok_or(RecordError::Field("redirect_receiver_bound"))
+                })
+                .transpose()?,
+            redirect_reserve_released: record.redirect_reserve_released,
         })
     }
 }
@@ -1281,6 +1293,43 @@ mod tests {
             trade.seller.model.fee_agreement(),
             Some(&agreement(Some((1_200, 1_000))))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_redirect_reserve_survives_a_record_round_trip() -> Result<()> {
+        // ADR-0003 D4 (e): the bound and the release flag are stored; the outpoint follows from
+        // the stored PSBTs.
+        let mut trade = Trade::set_up_with_reserves(true, 5)?;
+        let reserve = trade.buyer.model.redirect_reserve()?;
+        restart(&mut trade)?;
+        assert_eq!(trade.buyer.model.redirect_reserve()?, reserve);
+        assert!(trade.buyer.model.redirect_reserve_held());
+        assert!(trade.buyer.model.release_redirect_reserve());
+        assert!(!trade.buyer.model.release_redirect_reserve(), "once");
+        let copy = restored(&trade.buyer.model)?;
+        assert!(!copy.redirect_reserve_held(), "released stays released");
+        assert_eq!(copy.redirect_reserve()?, reserve);
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_without_a_receiver_bound_has_no_reserve() -> Result<()> {
+        // Records written before the field, and a bound out of range, which no record can have.
+        let trade = Trade::set_up_with_reserves(true, 5)?;
+        let mut record = trade.buyer.model.to_record();
+        assert_eq!(record.redirect_receiver_bound, Some(5));
+        record.redirect_receiver_bound = None;
+        let copy = TradeModel::decode_record(&record.encode_to_vec())?;
+        assert_eq!(copy.redirect_reserve()?, None);
+        assert!(!copy.redirect_reserve_held());
+        for bad in [0, protocol::fees::MAX_REDIRECT_RECEIVERS + 1] {
+            record.redirect_receiver_bound = Some(bad);
+            assert!(
+                TradeModel::decode_record(&record.encode_to_vec()).is_err(),
+                "{bad}"
+            );
+        }
         Ok(())
     }
 

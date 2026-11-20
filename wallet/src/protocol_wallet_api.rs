@@ -72,10 +72,27 @@ pub trait ProtocolWalletApi {
     fn lock_utxo(&mut self, utxo: OutPoint) -> Result<()>;
     /// List currently unspent UTXOs that are locked.
     fn list_locked_utxos(&self) -> Vec<OutPoint>;
-    /// Unlock one UTXO so it can be selected again.
+    /// Unlocks `utxo` so it can be selected again; a coin held by [`Self::reserve_utxos`] is not
+    /// unlocked and the error is [`WalletErrorKind::AlreadyReserved`].
     fn unlock_utxo(&mut self, utxo: OutPoint) -> Result<()>;
     /// Whether an outpoint is currently locked.
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool;
+    /// Holds `outpoints` for `owner` until [`Self::release_utxos`] of that owner (ADR-0003 D4
+    /// (e)). An owner names one purpose, as a release ends all its holds: the daemon's owner is
+    /// the trade id, for the trade's Redirect reserve only, and a hold of another kind needs an
+    /// owner of its own. Coin selection skips them as locked coins, but a CPFP child funded by
+    /// [`cpfp::CpfpFunding::Reserve`] may spend one. A coin need not exist yet, such as an output
+    /// of a tx not signed yet. Compare-and-set: what the owner holds already changes nothing, and
+    /// if another owner holds one, nothing changes and the error is
+    /// [`WalletErrorKind::AlreadyReserved`]. Durable before it returns where the implementor has
+    /// storage; one without a way to tell owners apart answers
+    /// [`WalletErrorKind::ReservationUnsupported`].
+    fn reserve_utxos(&mut self, owner: &str, outpoints: &[OutPoint]) -> Result<()>;
+    /// Ends every hold of `owner` and unlocks its coins, which it returns. Releasing nothing
+    /// succeeds.
+    fn release_utxos(&mut self, owner: &str) -> Result<Vec<OutPoint>>;
+    /// Every held outpoint with its owner.
+    fn reserved_utxos(&self) -> Vec<(OutPoint, String)>;
     /// Builds and signs a child of an unconfirmed tx that pays this wallet, such as the anchor of
     /// a Warning Tx, so that the two confirm together at the request's target (ADR-0003 D4 (b)).
     /// The child is not broadcast nor recorded: it goes out with its parent as a package.
@@ -244,6 +261,19 @@ impl ProtocolWalletApi for MemWallet {
         self.wallet.is_outpoint_locked(utxo)
     }
 
+    /// `MemWallet` keeps no owners; `BMPWallet` does.
+    fn reserve_utxos(&mut self, _owner: &str, _outpoints: &[OutPoint]) -> Result<()> {
+        Err(WalletErrorKind::ReservationUnsupported)
+    }
+
+    fn release_utxos(&mut self, _owner: &str) -> Result<Vec<OutPoint>> {
+        Ok(vec![])
+    }
+
+    fn reserved_utxos(&self) -> Vec<(OutPoint, String)> {
+        vec![]
+    }
+
     fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction> {
         self.wallet.build_cpfp_child(request)
     }
@@ -309,6 +339,19 @@ impl ProtocolWalletApi for Wallet {
 
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.is_outpoint_locked(utxo)
+    }
+
+    /// A bare `bdk_wallet::Wallet` has no place for owners; `BMPWallet` has.
+    fn reserve_utxos(&mut self, _owner: &str, _outpoints: &[OutPoint]) -> Result<()> {
+        Err(WalletErrorKind::ReservationUnsupported)
+    }
+
+    fn release_utxos(&mut self, _owner: &str) -> Result<Vec<OutPoint>> {
+        Ok(vec![])
+    }
+
+    fn reserved_utxos(&self) -> Vec<(OutPoint, String)> {
+        vec![]
     }
 
     fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction> {
