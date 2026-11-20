@@ -3726,6 +3726,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_conflicted_tx_is_forgotten_as_abandoned_and_a_confirmed_one_is_refused()
+    -> anyhow::Result<()> {
+        // The protocol's form of an abandon (ADR-0006 A4): an unknown txid and a repeat change
+        // nothing, a tx the wallet sees confirmed is refused.
+        let (mem_storage, mut wallet, txid) = imported_only_spend().await?;
+        wallet.forget_conflicted_tx(Txid::from_byte_array([7; 32]))?;
+        assert_eq!(imported_amounts(&wallet), Vec::<Amount>::new());
+        wallet.forget_conflicted_tx(txid)?;
+        wallet.forget_conflicted_tx(txid)?;
+        assert_eq!(imported_amounts(&wallet), vec![Amount::ONE_BTC]);
+        let wallet = reload(&mem_storage, wallet)?;
+        assert_eq!(imported_amounts(&wallet), vec![Amount::ONE_BTC]);
+
+        let (_mem_storage, mut wallet, [_, child, _]) = imported_chain().await?;
+        let child_txid = child.compute_txid();
+        wallet
+            .sync_all(&MockedBDKElectrumWithConfirmedTx { tx: child })
+            .await?;
+        assert!(matches!(
+            wallet.forget_conflicted_tx(child_txid),
+            Err(WalletErrorKind::TransactionConfirmed(id)) if id == child_txid
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_bare_wallet_forgets_a_conflicted_tx_and_refuses_a_confirmed_one() -> anyhow::Result<()> {
+        let (mut wallet, funding) = bdk_wallet::test_utils::get_funded_wallet_single(
+            "tr(cPZzKuNmpuUjD1e8jUU4PVzy2b5LngbSip8mBsxf4e7rSFZVb4Uh)",
+        );
+        let coins = |wallet: &bdk_wallet::Wallet| {
+            wallet
+                .list_unspent()
+                .map(|utxo| utxo.outpoint)
+                .collect::<BTreeSet<_>>()
+        };
+        let before = coins(&wallet);
+        let mut builder = wallet.build_tx();
+        builder.add_recipient(payee().script_pubkey(), Amount::from_sat(10_000));
+        let mut psbt = builder.finish()?;
+        assert!(wallet.sign(&mut psbt, SignOptions::default())?);
+        let spend = psbt.extract_tx()?;
+        wallet.apply_unconfirmed_txs([(spend.clone(), 100)]);
+        assert_ne!(coins(&wallet), before, "the spend is pending");
+
+        wallet.forget_conflicted_tx(Txid::from_byte_array([7; 32]))?;
+        wallet.forget_conflicted_tx(spend.compute_txid())?;
+        assert_eq!(coins(&wallet), before, "the spent coin is back");
+        assert!(matches!(
+            wallet.forget_conflicted_tx(funding),
+            Err(WalletErrorKind::TransactionConfirmed(id)) if id == funding
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn abandon_handles_a_last_seen_in_the_future() -> anyhow::Result<()> {
         let (_mem_storage, mut wallet) = funded_wallet().await?;
         let tx = wallet.send_to_address(&payee(), Amount::from_sat(60_000_000), FEE_RATE)?;

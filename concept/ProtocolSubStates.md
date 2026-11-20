@@ -47,6 +47,6 @@ Something like checkWarningKeysExchanged(...) could be called and returns true i
 10. t1 expired
     time trigger should go off if other trader broadcasted the WarningTx and t1 expired. no substates
 11. If the other trader broadcasted the WarningTx , we need to send the RedirectTx to get into Arbitration.
-    The trade ends in arbitration, some substate need to be added here, basically the same procedure as in bisq1.
+    The trade ends in arbitration. The daemon's `TradeState` gets no substates for it (ADR-0006 D8): the trade ends in a Redirect closure, and the arbitration process lives in bisq2's dispute states.
 12. time trigger if we posted the WarningTx and RedirectTx did not appear on chain yet.
 13. Seller or Buyer broadcast ClaimTx. Workflow ends with ClaimTx.

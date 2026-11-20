@@ -14,19 +14,60 @@ service Musig {
 
   rpc SubscribeTxConfirmationStatus (SubscribeTxConfirmationStatusRequest) returns (stream TxConfirmationStatus);
 
+  // With sellerReadyToRelease, ILLEGAL_STATE once this trader signed a custom payout: F would
+  // let the buyer take its output while the seller's own Swap Tx obligation never opens.
   rpc SignSwapTx (SwapTxSignatureRequest) returns (SwapTxSignatureResponse);
 
   // Closes the trade and sends its closing tx, if it has one (RW-24). With a chain engine the tx
   // is queued in the same step and resubmitted at every block until it is final. Without one
   // (neither --chain-watch nor, on regtest, compact block filters with --wallet-peer) it is sent
   // once per call: after an error whose outcome is unknown, the client must call again with the
-  // same request, or nothing sends the tx.
+  // same request, or nothing sends the tx. Once the daemon itself sent the seller's due Swap Tx
+  // and closed the trade Forced, a late peer key share is ILLEGAL_STATE, permanent, also on a
+  // repeat and after a restart: the trade is done (RP-29).
   rpc CloseTrade (CloseTradeRequest) returns (CloseTradeResponse);
 
+  // The Custom Payout Tx that SignCustomPayoutTx would build from the same request, signed by
+  // nobody and stored nowhere (RP-17): a client may try splits and rates until one builds and
+  // suits both traders, as often as it likes, in any state once the deposit is set up. Refused as
+  // SignCustomPayoutTx refuses values: INVALID_REQUEST for a rate outside the floor and cap or a
+  // fee above the presigned budget (5% of both deposit payouts), PAYOUT_NOT_BUILDABLE for an
+  // output that would be dust or negative, and FEE_TOO_LOW (field feeRate) for a fee below what
+  // the node's relay floor asks of the payout's virtual size, rounded up, when the chain engine
+  // gives a floor.
+  rpc PreviewCustomPayoutTx (CustomPayoutPsbtRequest) returns (CustomPayoutPreview);
+
+  // Signs the trader's half of the Custom Payout Tx (ADR-0006 D1, D4), at most once per trade.
+  // A new signature only in Deposit and BuyerReadyToRelease and with no error state, else
+  // ILLEGAL_STATE; with a chain engine only once it has synced the trade and seen the Deposit Tx
+  // confirmed (TX_NOT_YET_VALID before, retryable) and while neither deposit payout is spent nor
+  // the deposit conflicted (INPUTS_SPENT, also with the Deposit Tx in no block when a peer's
+  // input is spent); while TradeStatus.depositTimeout reads RECLAIMING, DEPOSIT_RECLAIMING
+  // (retryable: the Deposit Tx may still confirm), and once it reads RECLAIMED,
+  // DEPOSIT_TIMED_OUT (permanent). The fee rate
+  // is the request's, explicit, and must be within the floor, the cap and the presigned budget
+  // (INVALID_REQUEST); with a chain engine the fee must also meet the node's relay floor for
+  // the payout's virtual size, rounded up (FEE_TOO_LOW, field feeRate), and a node that gives no
+  // floor, or a chain status marked stale, is CHAIN_BACKEND_UNAVAILABLE (retryable).
+  // INTERNAL_ERROR if the wallet's own signature does not verify. A request that fails changes
+  // nothing, so a corrected split or rate may follow (RP-17). Once signed, in any later state, a
+  // request with the same values returns the stored PSBT, also after a restart, and one
+  // with other values is CONFLICTING_REPLAY: every further signed version would be a payout the
+  // peer could still broadcast.
   rpc SignCustomPayoutTx (CustomPayoutPsbtRequest) returns (CustomPayoutPsbt);
 
-  // Closes the trade with the Custom Payout Tx and sends it, by the retry contract of CloseTrade
-  // (RW-24): queued and resubmitted with a chain engine, sent once per call without one.
+  // Finalizes the Custom Payout Tx with the peer's two signatures and sends it (ADR-0006 D5).
+  // Only those signatures are taken from the peer's PSBT, each verified, and the signed tx is
+  // verified in full: PEER_PSBT_INVALID or PEER_SIGNATURE_INVALID otherwise, with the trade left
+  // in CustomPayoutSigned. The signed tx is stored and queued, then sent, and the trade moves to
+  // TradeClosed:Custom only once the tx reached the network or is known to it, so an error
+  // leaves the trade signed and the call may be repeated; a trade that posted or saw a Warning
+  // Tx meanwhile keeps its state, and the chain decides. An answer without error therefore means
+  // that the tx was sent, not that the trade closed: GetTradeStatus tells. With a chain engine the queued tx is
+  // resubmitted at every block until a spend of the deposit payouts is final; without one it is
+  // sent once per call (RW-24). A repeated call returns the same bytes; one with other peer
+  // signatures is CONFLICTING_REPLAY. A trader that never calls it closes once the payout has
+  // one confirmation.
   rpc CustomCloseTrade (CustomCloseTradeRequest) returns (CustomCloseTradeResponse);
 
   // Posts the trader's own Warning Tx (RW-31, ADR-0003 D4 (b)): the trade moves to its own
@@ -275,7 +316,8 @@ message TradeStatus {
   // TradeClosed:SellersRedirect, TradeClosed:BuyersClaim, TradeClosed:SellersClaim or
   // TradeClosed:Penalty.
   string state = 3;
-  // Empty, or ConflictingWarning, Reorged or StaleStore (ADR-0004 D6).
+  // Empty, or ConflictingWarning, ConflictingCustomPayout, ConflictingSwap, Reorged or
+  // StaleStore (ADR-0004 D6, ADR-0006 D5).
   string errorState = 4;
   // The number of times the trade was committed to the store: it goes up with every stored
   // change and survives restarts. 0 while nothing is committed, and always without a store.
@@ -290,7 +332,8 @@ message TradeStatus {
   // Empty, "RECLAIMING" from the deadline, or once a tx other than the Deposit Tx spends or is
   // queued to spend one of this trader's deposit inputs, until "RECLAIMED": such a spend is
   // final (6 confirmations), the Deposit Tx can never confirm and the trade is over, in state
-  // Deposit. A Deposit Tx that confirms first ends it, back to empty. New values may be added,
+  // Deposit. A Deposit Tx that confirms first ends it, back to empty from its first block on.
+  // New values may be added,
   // so a client fails the trade on the exact value "RECLAIMED" only and treats every other
   // value as pending.
   string depositTimeout = 7;
@@ -301,6 +344,30 @@ message TradeStatus {
   // depositTimeout and swapDueTip follow the daemon's view of the chain, which a daemon has from
   // its first sync after a start: until then they read as without a Deposit Tx in a block.
   uint32 swapDueTip = 8;
+  // The trader's signed Custom Payout Tx, once SignCustomPayoutTx signed it (ADR-0006).
+  CustomPayoutStatus customPayout = 9;
+}
+
+message CustomPayoutStatus {
+  string txId = 1;
+  uint64 buyersPayoutAmountIncludingFee = 2;  // sats, output 0
+  uint64 sellersPayoutAmountIncludingFee = 3; // sats, output 1
+  uint64 feeRate = 4; // sats per kwu
+  // Whether CustomCloseTrade verified the peer's signatures and stored the signed tx.
+  bool finalized = 5;
+  // Where the payout stands (RD-20): "SIGNED" while only this trader's signature exists;
+  // "QUEUED" once finalized and not known sent, which the daemon resubmits at every block with
+  // a chain engine, and the next CustomCloseTrade sends without one; "SENT" once the chain shows
+  // it in a mempool or a block, a node took its last submission or handed it to peers (which
+  // does not show that any node holds it), or the trade closed on it; "REFUSED" while the node
+  // refused its last submission, a state that may pass, as the payout stays queued and is
+  // resubmitted at every block; "BEATEN" once another spend of the deposit payouts is in a
+  // block, so the payout can never confirm (GetTradeStatus.state and errorState tell which spend
+  // won), for good unless a reorg undoes that block. A submission whose outcome is unknown keeps
+  // the last known one. The outcomes are kept in memory, so after a restart a payout reads
+  // QUEUED, or SENT once closed, until its next resubmission. New values may be added: a client
+  // treats an unknown value as QUEUED.
+  string sendState = 6;
 }
 
 // Every message is a complete snapshot (ADR-0005 D5). It carries no raw tx and no key material.
@@ -363,19 +430,31 @@ message CloseTradeResponse {
 
 message CustomPayoutPsbtRequest {
   string tradeId = 1;
+  // The seller's share of both deposit payouts, before it pays half the fee, rounded down.
   uint64 sellersPayoutAmountExcludingFee = 2; // sats
+  // The rate both traders agreed on, between the floor and the cap of the daemon's fee rates,
+  // with the fee at most 5% of both deposit payouts and, with a chain engine, at least what the
+  // node's relay floor asks of the payout's virtual size. Required: there is no default.
   uint64 feeRate = 3; // sats per kwu
 }
 
 message CustomPayoutPsbt {
   bytes psbt = 1;
   string txId = 2;
-  uint64 buyersPayoutAmountIncludingFee = 3;  // sats
-  uint64 sellersPayoutAmountIncludingFee = 4; // sats
+  uint64 buyersPayoutAmountIncludingFee = 3;  // sats, output 0
+  uint64 sellersPayoutAmountIncludingFee = 4; // sats, output 1
+}
+
+message CustomPayoutPreview {
+  string txId = 1;
+  uint64 buyersPayoutAmountIncludingFee = 2;  // sats, output 0
+  uint64 sellersPayoutAmountIncludingFee = 3; // sats, output 1
+  uint64 fee = 4; // sats
 }
 
 message CustomCloseTradeRequest {
   string tradeId = 1;
+  // The peer's signed PSBT, at most 4,096 bytes.
   bytes peersCustomPayoutPsbt = 2;
 }
 

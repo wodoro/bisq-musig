@@ -108,6 +108,10 @@ pub struct BMPContext {
     pub role: ProtocolRole,
     pub seller_amount: Amount,
     pub buyer_amount: Amount,
+    /// The Redirect Tx receivers (the DAO's burning men) and their shares of the escrow, as the
+    /// caller supplies them (DR-22): the daemon takes them from the client in the same way
+    /// (`redirectionReceivers`).
+    redirect_receivers: Vec<(Address, f64)>,
 }
 
 pub struct BMPProtocol {
@@ -132,19 +136,25 @@ pub struct BMPProtocol {
 }
 
 impl BMPContext {
+    /// A context whose Redirect Tx pays `redirect_receivers`, which the caller always supplies, so
+    /// that no caller pays fixed addresses by forgetting them. Refused unless there is at least
+    /// one, each share is above zero, and the shares add up to 1.
     pub fn new(
         chain: Box<dyn ChainApi>,
         funds: BoxedTradeWallet,
         role: ProtocolRole,
         seller_amount: Amount,
         buyer_amount: Amount,
+        redirect_receivers: Vec<(Address, f64)>,
     ) -> anyhow::Result<Self> {
+        check_receiver_shares(&redirect_receivers)?;
         Ok(Self {
             funds,
             chain,
             role,
             seller_amount,
             buyer_amount,
+            redirect_receivers,
         })
     }
 
@@ -257,10 +267,13 @@ impl BMPProtocol {
         let claim_bob_nonce = self.claim_tx_peer.sig.my_nonce_share()?.clone();
 
         // RedirectTx
-        self.redirect_tx_me.build(tik, &self.warning_tx_peer)?; // RedirectTx overcrosses; Alice references Bob's WarningTx
+        let receivers = &self.ctx.redirect_receivers;
+        self.redirect_tx_me
+            .build(tik, &self.warning_tx_peer, receivers)?; // RedirectTx overcrosses; Alice references Bob's WarningTx
         let redirect_alice_nonce = self.redirect_tx_me.sig.my_nonce_share()?.clone();
         self.redirect_tx_peer.anchor_spend = Some(bob.redirect_anchor_spend);
-        self.redirect_tx_peer.build(other_tik, &self.warning_tx_me)?;
+        self.redirect_tx_peer
+            .build(other_tik, &self.warning_tx_me, receivers)?;
         let redirect_bob_nonce = self.redirect_tx_peer.sig.my_nonce_share()?.clone();
 
         // PenaltyTx
@@ -381,11 +394,16 @@ pub struct RedirectTx {
 impl RedirectTx {
     pub fn new() -> Self { Self::default() }
 
-    fn build(&mut self, tik: &KeyCtx, warn_tx: &WarningTx) -> anyhow::Result<()> {
+    fn build(
+        &mut self,
+        tik: &KeyCtx,
+        warn_tx: &WarningTx,
+        receiver_shares: &[(Address, f64)],
+    ) -> anyhow::Result<()> {
         self.sig.set_tweaked_key_ctx(tik.with_taproot_tweak(None)?);
         self.sig.init_my_nonce_share()?;
 
-        let receiver_shares = Self::get_dao_bm();
+        let receiver_shares = receiver_shares.to_vec();
         let fee_rate = FeeRate::from_sat_per_vb_u32(10); // TODO: feerates shall come from pricenodes
 
         let escrow_amount = warn_tx.builder.escrow()?.prevout.value;
@@ -425,16 +443,46 @@ impl RedirectTx {
     pub fn broadcast(&self, me: &BMPContext) -> anyhow::Result<Txid> {
         Ok(me.chain.transaction_broadcast(self.builder.signed_tx()?)?)
     }
+}
 
-    /// sum of all f64 must be 1
-    //noinspection SpellCheckingInspection
-    fn get_dao_bm() -> Vec<(Address, f64)> {
-        // TODO this needs a real implementation, and check that sum of ratios is 1
-        vec![
-            (Address::from_str("bcrt1p88h9s6lq8jw3ehdlljp7sa85kwpp9lvyrl077twvjnackk4lxt0sffnlrk").unwrap().assume_checked(), 0.6),
-            (Address::from_str("bcrt1phhl8d90r9haqwtvw2cv4ryjl8tlnqrv48nhpy7yyks5du6mr66xq5nlwhz").unwrap().assume_checked(), 0.4),
-        ]
-    }
+/// Two fixed regtest receivers, 60% and 40%, for a test caller that has no receivers of its own,
+/// such as the BMP test service, whose requests carry none.
+//noinspection SpellCheckingInspection
+pub fn regtest_redirect_receivers() -> Vec<(Address, f64)> {
+    [
+        (
+            "bcrt1p88h9s6lq8jw3ehdlljp7sa85kwpp9lvyrl077twvjnackk4lxt0sffnlrk",
+            0.6,
+        ),
+        (
+            "bcrt1phhl8d90r9haqwtvw2cv4ryjl8tlnqrv48nhpy7yyks5du6mr66xq5nlwhz",
+            0.4,
+        ),
+    ]
+    .map(|(address, share)| {
+        let address = Address::from_str(address)
+            .expect("a valid address")
+            .assume_checked();
+        (address, share)
+    })
+    .into()
+}
+
+/// Fails unless `shares` has a receiver, each share is above zero, and they add up to 1.
+fn check_receiver_shares(shares: &[(Address, f64)]) -> anyhow::Result<()> {
+    anyhow::ensure!(!shares.is_empty(), "no Redirect Tx receiver");
+    anyhow::ensure!(
+        shares
+            .iter()
+            .all(|(_, share)| share.is_finite() && *share > 0.0),
+        "a Redirect Tx receiver share is not above zero"
+    );
+    let sum: f64 = shares.iter().map(|(_, share)| share).sum();
+    anyhow::ensure!(
+        (sum - 1.0).abs() < 1e-9,
+        "the Redirect Tx receiver shares add up to {sum}, not 1"
+    );
+    Ok(())
 }
 
 /// `ClaimTx` -- One version for Alice and one for Bob.
@@ -838,5 +886,26 @@ impl DepositTx {
         }
 
         Err(anyhow::anyhow!("No matching output found for the provided script"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_redirect_receiver_shares_are_checked() {
+        let [first, second] = [0, 1].map(|i| regtest_redirect_receivers()[i].0.clone());
+        check_receiver_shares(&regtest_redirect_receivers()).unwrap();
+        check_receiver_shares(&[(first.clone(), 1.0)]).unwrap();
+        for refused in [
+            vec![],
+            vec![(first.clone(), 0.5)],
+            vec![(first.clone(), 0.0), (second.clone(), 1.0)],
+            vec![(first.clone(), -0.5), (second.clone(), 1.5)],
+            vec![(first, f64::NAN), (second, 1.0)],
+        ] {
+            assert!(check_receiver_shares(&refused).is_err(), "{refused:?}");
+        }
     }
 }

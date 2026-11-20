@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use bdk_wallet::bitcoin::{Amount, FeeRate, OutPoint, Transaction, Txid, Weight};
+use bdk_wallet::bitcoin::{Amount, BlockHash, FeeRate, OutPoint, Transaction, Txid, Weight};
 use chain::ChainApiError;
 use chain::observe::{BlockRef, BroadcastOutcome, Submission};
 use protocol::chain_watch::{
     ANSWERS_PEER_WARNINGS, FINAL_DEPTH, Party, SpendClass, TRIGGER_DEPTH, WatchedOutput,
 };
 use protocol::fees::{self, BumpInput};
-use protocol::state::TradeErrorState;
+use protocol::state::{ClosureType, TradeErrorState, TradeState};
 use protocol::timelocks::{self, Response, ResponseInput};
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
@@ -21,7 +21,9 @@ use tonic::Status;
 use tracing::{debug, info, warn};
 use wallet::cpfp::{self, CpfpFunding, CpfpRequest};
 
-use crate::chain_engine::{ChainEngine, OutboxEntry, SpendStatus, TradeChainStatus, TradeOracle};
+use crate::chain_engine::{
+    ChainEngine, OutboxEntry, SendOutcome, SpendStatus, TradeChainStatus, TradeOracle,
+};
 use crate::durable_trades::DurableTrades;
 use crate::fee_estimate::FeeEstimator;
 use crate::protocol::{
@@ -89,6 +91,8 @@ struct Memory {
     /// wallet call per sync and is no state: after a restart each released trade's hold is ended
     /// once more, which changes nothing.
     reserve_released: BTreeSet<String>,
+    /// The trades whose dead Custom Payout Tx the wallet forgot, as for `reserve_released`.
+    payout_forgotten: BTreeSet<String>,
 }
 
 impl DriverMemory {
@@ -206,7 +210,8 @@ impl ChainDriver {
     /// sync, also after a restart.
     async fn act(&self, trade_id: &str, status: &TradeChainStatus, market: Market) {
         if let Some(swap) = swap_to_close_on(status) {
-            self.close_on_swap(trade_id, &swap.tx).await;
+            self.close_on_swap(trade_id, &swap.tx, swap.block.hash)
+                .await;
         }
         let Some(model) = self.trade_models.get_trade_model(trade_id) else {
             return;
@@ -218,7 +223,7 @@ impl ChainDriver {
             .start_tip
             .get_or_insert(status.tip_height);
         let degraded = self.durable.is_degraded(trade_id);
-        let (entry, reclaim, reserve_released) = {
+        let (entry, reclaim, reserve_released, dead_payout) = {
             let Ok(mut model) = model.lock() else {
                 warn!(
                     trade_id,
@@ -245,7 +250,8 @@ impl ChainDriver {
             };
             let reclaim = timeouts::due_reclaim(&model, &facts);
             let next = self.due_tx(&mut model, &facts);
-            (next, reclaim, reserve_released)
+            let dead_payout = dead_custom_payout(&model, status);
+            (next, reclaim, reserve_released, dead_payout)
         };
         // A reclaim is built with no trade locked, as the wallet is locked first.
         if let Some(reclaim) = reclaim {
@@ -254,6 +260,7 @@ impl ChainDriver {
         if reserve_released {
             self.release_reserve_hold(trade_id).await;
         }
+        self.forget_dead_payout(trade_id, dead_payout).await;
         let Some(mut next) = entry else {
             return;
         };
@@ -346,8 +353,8 @@ impl ChainDriver {
     }
 
     /// Moves the model by the confirmed spends of `status` and commits it: the peer's Warning
-    /// Tx, a closure on an escrow, the end of the deposit timeout, and the error state of a reorg
-    /// (ADR-0004 D6).
+    /// Tx, the Custom Payout Tx, a closure on an escrow, the end of the deposit timeout, and the
+    /// error state of a reorg (ADR-0004 D6).
     fn record_facts(
         &self,
         model: &mut TradeModel,
@@ -365,6 +372,10 @@ impl ChainDriver {
                     WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout,
                     SpendClass::Warning(poster),
                 ) if poster != me => model.record_peers_warning(spend.txid, spend.block.hash)?,
+                (
+                    WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout,
+                    SpendClass::CustomPayout,
+                ) => model.record_custom_payout(spend.txid, spend.block.hash)?,
                 (WatchedOutput::Escrow(_), class) => model.close_on_escrow_spend(class)?,
                 _ => false,
             };
@@ -461,6 +472,40 @@ impl ChainDriver {
         }
     }
 
+    /// Has the wallet forget our dead Custom Payout Tx (ADR-0006 A4), once per run; a busy wallet
+    /// or a refusal, as from a wallet that still sees the payout confirmed, is tried again at the
+    /// next sync.
+    async fn forget_dead_payout(&self, trade_id: &str, payout: Option<Txid>) {
+        let Some(payout) = payout else {
+            return;
+        };
+        if self.memory.lock().payout_forgotten.contains(trade_id) {
+            return;
+        }
+        let Some(trade_wallet) = &self.trade_wallet else {
+            return;
+        };
+        let mut wallet = match trade_wallet.lock().await {
+            Ok(wallet) => wallet,
+            Err(e) => {
+                debug!(trade_id, error = %e, "The dead Custom Payout Tx stays: the wallet is busy.");
+                return;
+            }
+        };
+        match wallet.forget_conflicted_tx(payout) {
+            Ok(()) => {
+                info!(trade_id, %payout, "A spend that beat our Custom Payout Tx confirmed: the wallet forgot the payout.");
+                self.memory
+                    .lock()
+                    .payout_forgotten
+                    .insert(trade_id.to_owned());
+            }
+            Err(e) => {
+                warn!(trade_id, %payout, error = %e, "The dead Custom Payout Tx stays in the wallet; retrying.");
+            }
+        }
+    }
+
     /// Sets [`TradeErrorState::Reorged`] when a confirmed spend seen before, and not final then,
     /// is no longer in that block of the best chain; clears it once that tx is final again. The
     /// evidence lives in this run only: a reorg while the daemon is down is not seen (impl-notes).
@@ -477,10 +522,13 @@ impl ChainDriver {
             .get(model.trade_id())
             .cloned()
             .unwrap_or_default();
+        // Every confirmed spend, whatever its class: a tx still in its block is no reorg, also
+        // when its class changed, as the Swap Tx's does once the buyer holds the seller's share
+        // (it is then the seller's sweep, ADR-0005 D2).
         let current: BTreeMap<Txid, (BlockRef, u32)> = status
             .spends
             .iter()
-            .filter(|s| s.confirmations >= TRIGGER_DEPTH && moves_state(s.class))
+            .filter(|s| s.confirmations >= TRIGGER_DEPTH)
             .map(|s| (s.txid, (s.block, s.confirmations)))
             .collect();
         let mut changed = false;
@@ -501,9 +549,18 @@ impl ChainDriver {
         if final_again {
             changed |= model.clear_reorged();
         }
+        // The spends that move the state, and those seen before, until they are final.
+        let moving: BTreeSet<Txid> = status
+            .spends
+            .iter()
+            .filter(|s| moves_state(s.class))
+            .map(|s| s.txid)
+            .collect();
         let seen = current
             .into_iter()
-            .filter(|(_, (_, c))| *c < FINAL_DEPTH)
+            .filter(|(txid, (_, c))| {
+                *c < FINAL_DEPTH && (moving.contains(txid) || seen.contains_key(txid))
+            })
             .map(|(txid, (block, _))| (txid, block))
             .collect();
         (changed, seen)
@@ -542,10 +599,31 @@ impl ChainDriver {
             }
             return self.claim(model, facts);
         }
+        if let Some(next) = Self::resume_custom_payout(model, facts) {
+            return Ok(Some(next));
+        }
         if model.posted_my_warning_tx() {
             return Self::resume_warning(model, facts);
         }
         Ok(None)
+    }
+
+    /// Our finalized Custom Payout Tx, for a trade whose `CustomCloseTrade` stored it but stopped
+    /// before the outbox entry, or whose entry is gone (ADR-0006 D5, ADR-0005 D8): while neither
+    /// deposit payout is spent, in a block or not, and nothing queues it.
+    fn resume_custom_payout(model: &TradeModel, facts: &Facts<'_>) -> Option<NextTx> {
+        if !matches!(
+            model.state(),
+            TradeState::CustomPayoutSigned | TradeState::TradeClosed(ClosureType::Custom)
+        ) {
+            return None;
+        }
+        let tx = model.signed_custom_payout_tx().ok()?;
+        let txid = tx.compute_txid();
+        if payout_spent(facts.status) || facts.queued.iter().any(|e| e.txid() == txid) {
+            return None;
+        }
+        Some(NextTx::single(tx.clone(), "Custom Payout Tx, resumed"))
     }
 
     /// Our Warning Tx, alone, for an own Warning state whose step stopped before the outbox entry
@@ -1069,7 +1147,7 @@ impl ChainDriver {
     /// The buyer's side of a Swap Tx on chain (ADR-0001 D3 (c)): the adaptor signature reveals the
     /// seller's key share for the buyer's payout, so the buyer closes `Forced` with the full key
     /// of its payout imported into the wallet.
-    async fn close_on_swap(&self, trade_id: &str, swap_tx: &Transaction) {
+    async fn close_on_swap(&self, trade_id: &str, swap_tx: &Transaction, block: BlockHash) {
         let (Some(trade_wallet), Some(model)) = (
             &self.trade_wallet,
             self.trade_models.get_trade_model(trade_id),
@@ -1079,7 +1157,7 @@ impl ChainDriver {
         // Checked before waiting for the wallet, which a sync may hold for long, so a closed
         // trade or a seller's own sweep costs nothing at every sync.
         match model.lock() {
-            Ok(model) if model.am_buyer() && !model.is_closed() => {}
+            Ok(model) if model.closes_on_swap_tx() => {}
             Ok(_) => return,
             Err(_) => {
                 warn!(trade_id, "Swap Tx seen, but the trade state is unusable.");
@@ -1098,14 +1176,21 @@ impl ChainDriver {
             return;
         };
         // Read-only, and true for the Swap Tx whether or not its share was taken already.
-        if model.is_closed() || !model.reveals_sellers_share(swap_tx) {
+        if !model.closes_on_swap_tx() || !model.reveals_sellers_share(swap_tx) {
             return;
         }
         // The key import writes the wallet's database, which blocks (Q-18), as publishing does.
-        let closed = task::block_in_place(|| model.close_on_swap_tx(swap_tx, &mut *wallet))
+        let closed = task::block_in_place(|| model.close_on_swap_tx(swap_tx, block, &mut *wallet))
             .map_err(Status::from);
         match self.durable.finish(&mut model, closed) {
-            Ok(()) => info!(trade_id, "Swap Tx seen: trade closed, payout key imported."),
+            Ok(()) => {
+                info!(trade_id, "Swap Tx seen: trade closed, payout key imported.");
+                // The close had the wallet forget our Custom Payout Tx already.
+                self.memory
+                    .lock()
+                    .payout_forgotten
+                    .insert(trade_id.to_owned());
+            }
             Err(e) => warn!(trade_id, error = %e, "Swap Tx seen, but the close failed; retrying."),
         }
     }
@@ -1284,6 +1369,7 @@ const fn moves_state(class: SpendClass) -> bool {
     matches!(
         class,
         SpendClass::Warning(_)
+            | SpendClass::CustomPayout
             | SpendClass::Redirect(_)
             | SpendClass::Claim(_)
             | SpendClass::Penalty(_)
@@ -1321,6 +1407,62 @@ fn reserve_release_due(holds_peers_escrow_key: bool, me: Party, status: &TradeCh
                 WatchedOutput::Escrow(party) => party == other(me),
                 WatchedOutput::DepositInput => s.class == SpendClass::DepositConflicted,
             })
+}
+
+/// Our signed Custom Payout Tx, once another tx that spends BP or SP is in a block: the payout
+/// can no longer confirm, and a wallet that recorded it at its broadcast would count it pending
+/// for good, as no compact block filter sync reports a tx evicted (ADR-0006 A4). A payout that
+/// confirms after a reorg is canonical again from its block.
+fn dead_custom_payout(model: &TradeModel, status: &TradeChainStatus) -> Option<Txid> {
+    let payout = model.custom_payout()?.0.compute_txid();
+    status
+        .spends
+        .iter()
+        .any(|s| {
+            matches!(
+                s.watched,
+                WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout
+            ) && s.confirmations >= TRIGGER_DEPTH
+                && s.txid != payout
+        })
+        .then_some(payout)
+}
+
+/// `CustomPayoutStatus.sendState` (RD-20), empty without a signed payout. `BEATEN` once another
+/// spend of BP or SP is in a block, so the payout can never confirm; `REFUSED` while the node
+/// refused its last submission, which is resubmitted; `SENT` once the chain shows it, or a node
+/// or peer took its last
+/// submission, or the trade closed on it (a custom close follows a send that reached the
+/// network, ADR-0006 A3); `SIGNED` while only our signature exists; `QUEUED` for a finalized
+/// payout otherwise, which the engine resubmits at every block, or without an engine the next
+/// `CustomCloseTrade` sends. The submission outcomes live in the engine's memory, so after a
+/// restart a payout reads `QUEUED`, or `SENT` once closed, until its next resubmission.
+pub(crate) fn custom_payout_send_state(
+    model: &TradeModel,
+    status: Option<&TradeChainStatus>,
+    engine: Option<&ChainEngine>,
+) -> &'static str {
+    let Some((tx, _, finalized)) = model.custom_payout() else {
+        return "";
+    };
+    let txid = tx.compute_txid();
+    if let Some(status) = status {
+        if dead_custom_payout(model, status).is_some() {
+            return "BEATEN";
+        }
+        if status.spends.iter().any(|s| s.txid == txid) {
+            return "SENT";
+        }
+    }
+    if !finalized {
+        return "SIGNED";
+    }
+    match engine.and_then(|e| e.last_send(txid)) {
+        Some(SendOutcome::Refused) => "REFUSED",
+        Some(SendOutcome::Sent) => "SENT",
+        _ if model.state() == TradeState::TradeClosed(ClosureType::Custom) => "SENT",
+        _ => "QUEUED",
+    }
 }
 
 /// Whether a deposit payout is spent, in a block or not.
@@ -1496,7 +1638,7 @@ mod tests {
             confirmations,
             block: BlockRef {
                 height: 0,
-                hash: bdk_wallet::bitcoin::BlockHash::all_zeros(),
+                hash: BlockHash::all_zeros(),
             },
         }
     }

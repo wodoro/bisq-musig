@@ -89,6 +89,11 @@ impl TradeModel {
             redirect_reserve_released: self.redirect_reserve_released,
             deposit_clock_tip: self.deposit_clock,
             seller_released_tip: self.released_tip,
+            custom_payout_signed_tx: self
+                .custom_payout_tx
+                .signed_tx
+                .as_ref()
+                .map(consensus::serialize),
             keys: Some(pb::Keys {
                 buyer_payout_ctx: Some(key_ctx_record(&self.keys.buyer_payout_ctx)),
                 seller_payout_ctx: Some(key_ctx_record(&self.keys.seller_payout_ctx)),
@@ -185,12 +190,7 @@ impl TradeModel {
                 input_sig_ctx: sig_ctx_of(penalty.input_sig_ctx.as_ref())?,
                 signed_tx: opt(penalty.signed_tx.as_deref(), tx_of)?,
             },
-            custom_payout_tx: CustomPayoutTx {
-                builder: CustomPayoutTxBuilder::from_parts(custom_payout_of(
-                    record.custom_payout_tx.as_ref(),
-                    network,
-                )?),
-            },
+            custom_payout_tx: custom_payout_tx_of(record, network)?,
             buyer_txs,
             seller_txs,
             fee_agreement: record
@@ -445,6 +445,16 @@ fn error_state_record(error_state: &TradeErrorState) -> pb::ErrorState {
             own_txid,
             confirmed_txid,
             block,
+        }
+        | TradeErrorState::ConflictingCustomPayout {
+            own_txid,
+            confirmed_txid,
+            block,
+        }
+        | TradeErrorState::ConflictingSwap {
+            own_txid,
+            confirmed_txid,
+            block,
         } => {
             record.own_txid = Some(own_txid.to_byte_array().to_vec());
             record.confirmed_txid = Some(confirmed_txid.to_byte_array().to_vec());
@@ -475,6 +485,16 @@ fn error_state_of(record: &pb::ErrorState) -> Result<TradeErrorState> {
     };
     match record.name.as_str() {
         "ConflictingWarning" => Ok(TradeErrorState::ConflictingWarning {
+            own_txid: txid(record.own_txid.as_ref())?,
+            confirmed_txid: txid(record.confirmed_txid.as_ref())?,
+            block: block()?,
+        }),
+        "ConflictingCustomPayout" => Ok(TradeErrorState::ConflictingCustomPayout {
+            own_txid: txid(record.own_txid.as_ref())?,
+            confirmed_txid: txid(record.confirmed_txid.as_ref())?,
+            block: block()?,
+        }),
+        "ConflictingSwap" => Ok(TradeErrorState::ConflictingSwap {
             own_txid: txid(record.own_txid.as_ref())?,
             confirmed_txid: txid(record.confirmed_txid.as_ref())?,
             block: block()?,
@@ -804,6 +824,21 @@ fn custom_payout_record(parts: CustomPayoutTxParts) -> pb::CustomPayoutTxParts {
     }
 }
 
+/// The custom payout builder and its stored signed tx, which must verify against our PSBT.
+fn custom_payout_tx_of(record: &pb::TradeRecord, network: Network) -> Result<CustomPayoutTx> {
+    let builder = CustomPayoutTxBuilder::from_parts(custom_payout_of(
+        record.custom_payout_tx.as_ref(),
+        network,
+    )?);
+    let signed_tx = opt(record.custom_payout_signed_tx.as_deref(), tx_of)?;
+    if let Some(tx) = &signed_tx {
+        builder
+            .verify_signed_tx(tx)
+            .map_err(|_| RecordError::Field("custom_payout_signed_tx"))?;
+    }
+    Ok(CustomPayoutTx { builder, signed_tx })
+}
+
 fn custom_payout_of(
     record: Option<&pb::CustomPayoutTxParts>,
     network: Network,
@@ -1033,6 +1068,16 @@ mod tests {
         };
         for error_state in [
             conflicting.clone(),
+            TradeErrorState::ConflictingCustomPayout {
+                own_txid: txid(4),
+                confirmed_txid: txid(5),
+                block,
+            },
+            TradeErrorState::ConflictingSwap {
+                own_txid: txid(6),
+                confirmed_txid: txid(7),
+                block,
+            },
             TradeErrorState::Reorged {
                 txid: txid(3),
                 block,
@@ -1099,14 +1144,15 @@ mod tests {
     fn a_trade_restored_after_a_custom_payout_is_signed_closes_with_it() -> Result<()> {
         // `SignCustomPayoutTx` on both sides, a restart, then `CustomCloseTrade` on both sides,
         // and a restart after the close: the restored trades build the same signed tx.
+        // ADR-0006 D5, D6: also restarted between the stored signed tx and the close.
         let mut trade = Trade::set_up(true)?;
         for trader in [&mut trade.buyer, &mut trade.seller] {
             let model = &mut trader.model;
-            model
-                .set_sellers_custom_payout_amount_excluding_fee(SECURITY_DEPOSIT + TRADE_AMOUNT)?;
-            model.set_custom_payout_tx_fee_rate(FEE_RATE)?;
-            model.compute_custom_payout_tx()?;
-            model.sign_custom_payout_psbt(&mut trader.wallet)?;
+            model.sign_custom_payout(
+                SECURITY_DEPOSIT + TRADE_AMOUNT,
+                FEE_RATE,
+                &mut trader.wallet,
+            )?;
             assert_eq!(model.state, TradeState::CustomPayoutSigned);
         }
         restart(&mut trade)?;
@@ -1116,21 +1162,32 @@ mod tests {
             (&mut trade.buyer, from_seller?),
             (&mut trade.seller, from_buyer?),
         ] {
-            let model = &mut trader.model;
-            model.combine_custom_payout_psbts(peers_psbt)?;
-            model.sign_custom_payout_psbt(&mut trader.wallet)?;
-            model.close_trade(ClosureType::Custom, &mut trader.wallet)?;
+            trader.model.finalize_custom_payout(&peers_psbt)?;
+            assert_eq!(trader.model.state, TradeState::CustomPayoutSigned);
         }
-        let signed = trade.buyer.model.signed_custom_payout_tx()?;
-        assert_eq!(trade.seller.model.signed_custom_payout_tx()?, signed);
+        restart(&mut trade)?;
+        for trader in [&mut trade.buyer, &mut trade.seller] {
+            trader.model.close_with_custom_payout()?;
+        }
+        let signed = trade.buyer.model.signed_custom_payout_tx()?.clone();
+        assert_eq!(*trade.seller.model.signed_custom_payout_tx()?, signed);
         restart(&mut trade)?;
         for trader in [&trade.buyer, &trade.seller] {
             assert_eq!(
                 trader.model.state,
                 TradeState::TradeClosed(ClosureType::Custom)
             );
-            assert_eq!(trader.model.signed_custom_payout_tx()?, signed);
+            assert_eq!(*trader.model.signed_custom_payout_tx()?, signed);
         }
+        // A stored signed tx that does not verify against our PSBT makes the record unloadable.
+        let mut record = trade.buyer.model.to_record();
+        let mut tampered = signed.clone();
+        tampered.input[0].witness = tampered.input[1].witness.clone();
+        record.custom_payout_signed_tx = Some(consensus::serialize(&tampered));
+        assert!(matches!(
+            TradeModel::from_record(&record),
+            Err(RecordError::Field("custom_payout_signed_tx"))
+        ));
         Ok(())
     }
 

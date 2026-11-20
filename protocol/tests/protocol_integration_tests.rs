@@ -16,6 +16,7 @@ use musig2::KeyAggContext;
 use musig2::secp::{Point, Scalar};
 use protocol::protocol_musig_adaptor::{
     BMPContext, BMPProtocol, BoxedTradeWallet, ProtocolRole, Round1Parameter, Round3Parameter,
+    regtest_redirect_receivers,
 };
 use protocol::script_paths::{deposit_payout_descriptor, deposit_payout_tap_tree};
 use protocol::transaction::{
@@ -132,7 +133,15 @@ fn funded_mem_wallet(env: &mut TestEnv) -> MemWallet {
 }
 
 fn initial_tx_creation(env: &mut TestEnv) -> anyhow::Result<(BMPProtocol, BMPProtocol)> {
-    let (mut alice, mut bob, alice_r3, bob_r3) = rounds_1_to_3(env)?;
+    initial_tx_creation_with(env, &regtest_redirect_receivers())
+}
+
+/// [`initial_tx_creation`] with `receivers` as both traders' Redirect Tx receivers.
+fn initial_tx_creation_with(
+    env: &mut TestEnv,
+    receivers: &[(Address, f64)],
+) -> anyhow::Result<(BMPProtocol, BMPProtocol)> {
+    let (mut alice, mut bob, alice_r3, bob_r3) = rounds_1_to_3_with(env, receivers)?;
 
     // Round 4 ---------------------------
     let alice_r4 = alice.round4(bob_r3)?;
@@ -150,6 +159,14 @@ fn initial_tx_creation(env: &mut TestEnv) -> anyhow::Result<(BMPProtocol, BMPPro
 /// Both parties up to and including round 3, with what each sends in it.
 fn rounds_1_to_3(
     env: &mut TestEnv,
+) -> anyhow::Result<(BMPProtocol, BMPProtocol, Round3Parameter, Round3Parameter)> {
+    rounds_1_to_3_with(env, &regtest_redirect_receivers())
+}
+
+/// [`rounds_1_to_3`] with `receivers` as both traders' Redirect Tx receivers.
+fn rounds_1_to_3_with(
+    env: &mut TestEnv,
+    receivers: &[(Address, f64)],
 ) -> anyhow::Result<(BMPProtocol, BMPProtocol, Round3Parameter, Round3Parameter)> {
     tracing::debug!(
         "running with wallet backend: {}",
@@ -173,6 +190,7 @@ fn rounds_1_to_3(
         ProtocolRole::Seller,
         seller_amount,
         buyer_amount,
+        receivers.to_vec(),
     )?;
 
     let mut alice = BMPProtocol::new(alice_context)?;
@@ -182,6 +200,7 @@ fn rounds_1_to_3(
         ProtocolRole::Buyer,
         seller_amount,
         buyer_amount,
+        receivers.to_vec(),
     )?;
     let mut bob = BMPProtocol::new(bob_context)?;
     env.mine_block()?;
@@ -214,6 +233,7 @@ fn a_round_out_of_order_is_an_error_not_a_panic() -> anyhow::Result<()> {
             role,
             Amount::from_btc(1.4)?,
             Amount::from_btc(0.2)?,
+            regtest_redirect_receivers(),
         )?;
         BMPProtocol::new(context)
     };
@@ -575,6 +595,32 @@ fn test_redirect() -> anyhow::Result<()> {
         Amount::from_sat(1_970),
         "2,500 sat/kwu on 788 wu"
     );
+    Ok(())
+}
+
+#[test]
+fn the_redirect_txs_pay_the_receivers_the_caller_supplies() -> anyhow::Result<()> {
+    // DR-22: the receivers (the DAO's payout addresses) come from the caller, as the daemon takes
+    // them from the client; both traders' Redirect Txs pay exactly those, in their shares.
+    let mut env = TestEnv::new()?;
+    let receivers = vec![(env.new_address()?, 0.75), (env.new_address()?, 0.25)];
+    let (alice, bob) = initial_tx_creation_with(&mut env, &receivers)?;
+    for redirect in [&alice.redirect_tx_me, &bob.redirect_tx_me] {
+        let paid = redirect.builder.receivers()?;
+        let amount_of = |address: &Address| {
+            paid.iter()
+                .find(|r| r.address == *address)
+                .map(|r| r.amount)
+        };
+        assert_eq!(paid.len(), 2, "{paid:?}");
+        let [first, second] = [0, 1].map(|i| amount_of(&receivers[i].0));
+        let (first, second) = (first.expect("paid"), second.expect("paid"));
+        assert!(first > second * 2, "{paid:?}");
+    }
+    bob.warning_tx_me.broadcast(&bob.ctx)?;
+    env.mine_block()?;
+    alice.redirect_tx_me.broadcast(&alice.ctx)?;
+    env.mine_block()?;
     Ok(())
 }
 

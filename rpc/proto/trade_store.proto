@@ -41,6 +41,9 @@ message TradeRecord {
   // payout. Absent for the buyer and in records written before it; the Swap Tx is then due at
   // the cutoff only.
   optional uint32 seller_released_tip = 20;
+  // The Custom Payout Tx, finalized with the peer's verified signatures, stored before it is
+  // sent (ADR-0006 D5). Absent until CustomCloseTrade verified them, and in older records.
+  optional bytes custom_payout_signed_tx = 22;
 }
 
 // Block counts, each at most 65535.

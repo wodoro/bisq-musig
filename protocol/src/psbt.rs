@@ -573,6 +573,13 @@ mod tests {
         ) -> wallet::error::Result<Transaction> {
             self.wallet.build_cpfp_child(request)
         }
+        fn forget_conflicted_tx(
+            &mut self,
+            txid: bdk_wallet::bitcoin::Txid,
+        ) -> wallet::error::Result<()> {
+            self.wallet.forget_conflicted_tx(txid)
+        }
+
         fn build_reclaim_tx(
             &mut self,
             coins: &[OutPoint],

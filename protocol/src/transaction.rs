@@ -9,7 +9,7 @@ use bdk_wallet::bitcoin::taproot::{Signature, TAPROOT_ANNEX_PREFIX};
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, OutPoint, Psbt, Sequence, TapSighash, TapSighashType,
-    Transaction, TxIn, TxOut, Txid, Weight, Witness, absolute, consensus, relative,
+    Transaction, TxIn, TxOut, Txid, Weight, Witness, XOnlyPublicKey, absolute, consensus, relative,
 };
 use bdk_wallet::miniscript::DefiniteDescriptorKey;
 use bdk_wallet::miniscript::psbt::PsbtInputExt as _;
@@ -21,7 +21,7 @@ use thiserror::Error;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::receiver::ReceiverList;
-use crate::{psbt, timelocks};
+use crate::{custom_payout, psbt, timelocks};
 
 /// TRUC (BIP 431), so that the Redirect Tx and its fee-bumping child are a package no third
 /// party can pin with a large descendant (ADR-0001 D6 (e), INV-0001-07). Proposal, release-gated
@@ -922,16 +922,21 @@ impl CustomPayoutTxBuilder {
         Some([buyer_payout, seller_payout])
     }
 
-    pub fn compute_unsigned_tx(&mut self) -> Result<&mut Self> {
+    /// The weight of the signed tx, which its fee pays for: the fixed weight of a payout to two
+    /// P2TR outputs, corrected for payout addresses that in exceptional cases are not P2TR.
+    pub fn signed_tx_weight(&self) -> Result<Weight> {
         const P2TR_SPK_WEIGHT: Weight = Weight::from_wu(34 * 4);
         let buyer_payout_spk = self.buyer_payout_address()?.script_pubkey();
         let seller_payout_spk = self.seller_payout_address()?.script_pubkey();
-
-        // In exceptional cases, the payout addresses may not in fact be P2TR, so correct for that
-        // in the final tx weight estimate and resultant tx fee & payout amounts.
-        let signed_tx_weight = SIGNED_CUSTOM_PAYOUT_TX_WEIGHT
+        Ok(SIGNED_CUSTOM_PAYOUT_TX_WEIGHT
             + Weight::from_wu_usize(buyer_payout_spk.len() * 4) - P2TR_SPK_WEIGHT
-            + Weight::from_wu_usize(seller_payout_spk.len() * 4) - P2TR_SPK_WEIGHT;
+            + Weight::from_wu_usize(seller_payout_spk.len() * 4) - P2TR_SPK_WEIGHT)
+    }
+
+    pub fn compute_unsigned_tx(&mut self) -> Result<&mut Self> {
+        let buyer_payout_spk = self.buyer_payout_address()?.script_pubkey();
+        let seller_payout_spk = self.seller_payout_address()?.script_pubkey();
+        let signed_tx_weight = self.signed_tx_weight()?;
 
         let [buyer_payout_amount, seller_payout_amount] = Self::payout_amounts(
             self.inputs()?.map(|input| input.prevout.value),
@@ -954,6 +959,8 @@ impl CustomPayoutTxBuilder {
             output: vec![buyer_payout, seller_payout],
         };
         tx.check_no_dust_outputs()?;
+        tx.check_standard_output_scripts()?;
+        tx.check_standard_weight()?;
         let mut psbt = Psbt::from_unsigned_tx(tx).expect("tx is unsigned by construction");
         psbt.inputs[0].witness_utxo = Some(self.buyer_input()?.prevout.clone());
         psbt.inputs[1].witness_utxo = Some(self.seller_input()?.prevout.clone());
@@ -972,11 +979,47 @@ impl CustomPayoutTxBuilder {
         Ok(self)
     }
 
-    pub fn combine_psbts(&mut self, other: Psbt) -> Result<&mut Self> {
-        self.psbt.as_mut().ok_or(TransactionErrorKind::MissingTransaction)?.combine(other)?;
-        Ok(self)
+    /// A copy of this builder with `seller_payout_amount_excluding_fee` and `fee_rate` in place of
+    /// ours, its unsigned tx computed and nothing signed: a draft that changes nothing here, so a
+    /// payout that does not build leaves this builder as it was (ADR-0006 D4).
+    pub fn draft(
+        &self,
+        seller_payout_amount_excluding_fee: Amount,
+        fee_rate: FeeRate,
+    ) -> Result<Self> {
+        let mut parts = self.to_parts();
+        parts.seller_payout_amount_excluding_fee = Some(seller_payout_amount_excluding_fee);
+        parts.fee_rate = Some(fee_rate);
+        parts.psbt = None;
+        let mut draft = Self::from_parts(parts);
+        draft.compute_unsigned_tx()?;
+        Ok(draft)
     }
 
+    /// The signed tx from our signed PSBT and the peer's two signatures; see
+    /// [`custom_payout::finalize`].
+    pub fn finalize_with_peer_signatures(
+        &self,
+        peers_psbt: &Psbt,
+        my_key: &XOnlyPublicKey,
+        peer_key: &XOnlyPublicKey,
+    ) -> Result<Transaction> {
+        custom_payout::finalize(self.psbt()?, peers_psbt, my_key, peer_key)
+    }
+
+    /// See [`custom_payout::verify_signed`].
+    pub fn verify_signed_tx(&self, tx: &Transaction) -> Result<()> {
+        custom_payout::verify_signed(self.psbt()?, tx)
+    }
+
+    /// See [`custom_payout::verify_own_signatures`].
+    pub fn verify_own_signatures(&self, my_key: &XOnlyPublicKey) -> Result<()> {
+        custom_payout::verify_own_signatures(self.psbt()?, my_key)
+    }
+
+    /// The signed tx of a PSBT that this builder signed with both traders' keys itself, as a test
+    /// or a single-process driver can. A peer's PSBT is never merged in: it goes through
+    /// [`Self::finalize_with_peer_signatures`] (ADR-0006 D5).
     pub fn signed_tx(&self) -> Result<Transaction> { psbt::extract_signed_tx(self.psbt()?) }
 }
 
@@ -1028,6 +1071,8 @@ pub enum TransactionErrorKind {
     InvalidSignature(usize),
     #[error("the claim leaf and the internal key do not give the escrow's output key")]
     ClaimLeafMismatch,
+    #[error("the peer's PSBT {0}")]
+    UntrustedPsbt(&'static str),
     AddressParse(#[from] bdk_wallet::bitcoin::address::ParseError),
     Taproot(#[from] bdk_wallet::bitcoin::sighash::TaprootError),
     InputsIndex(#[from] bdk_wallet::bitcoin::transaction::InputsIndexError),
@@ -1049,6 +1094,8 @@ mod tests {
 
     use bdk_wallet::bitcoin::consensus;
     use bdk_wallet::bitcoin::hex::test_hex_unwrap as hex;
+    use bdk_wallet::bitcoin::secp256k1::schnorr;
+    use bdk_wallet::bitcoin::taproot::TapLeafHash;
     use const_format::str_index;
     use rand::SeedableRng as _;
     use rand_chacha::ChaCha20Rng;
@@ -1690,6 +1737,469 @@ mod tests {
 
         let signed_tx = builder0.signed_tx()?;
         assert_eq!(SIGNED_CUSTOM_PAYOUT_TX_WEIGHT, signed_tx.weight());
+        Ok(())
+    }
+
+    /// The buyer's and the seller's builder of the payout above, each signed by its own wallet
+    /// only, and the buyer's and the seller's leaf key.
+    fn custom_payout_signed_apart() -> Result<([CustomPayoutTxBuilder; 2], [XOnlyPublicKey; 2])> {
+        custom_payout_signed_apart_with(|_| Ok(()))
+    }
+
+    /// As [`custom_payout_signed_apart`], with `change` applied to both builders before they
+    /// are signed.
+    //noinspection SpellCheckingInspection
+    fn custom_payout_signed_apart_with(
+        change: impl Fn(&mut CustomPayoutTxBuilder) -> Result<()>,
+    ) -> Result<([CustomPayoutTxBuilder; 2], [XOnlyPublicKey; 2])> {
+        let mut buyer_wallet = bdk_wallet::test_utils::get_funded_wallet_single(
+            "tr(cPZzKuNmpuUjD1e8jUU4PVzy2b5LngbSip8mBsxf4e7rSFZVb4Uh)",
+        )
+        .0;
+        let mut seller_wallet = bdk_wallet::test_utils::get_funded_wallet_single(
+            "tr(cNaQCDwmmh4dS9LzCgVtyy1e1xjCJ21GUDHe9K98nzb689JvinGV)",
+        )
+        .0;
+        let mut buyer =
+            filled_unsigned_custom_payout_tx_builder(&filled_deposit_tx_builder(true)?)?;
+        let mut seller =
+            filled_unsigned_custom_payout_tx_builder(&filled_deposit_tx_builder(true)?)?;
+        change(&mut buyer)?;
+        change(&mut seller)?;
+        buyer.sign_partial(&mut buyer_wallet)?;
+        seller.sign_partial(&mut seller_wallet)?;
+        let keys = [
+            "51494dc22e24a32fe9dcfbd7e85faf345fa1df296fb49d156e859ef345201295"
+                .parse()
+                .unwrap(),
+            "fcba7ecf41bc7e1be4ee122d9d22e3333671eb0a3a87b5cdf099d59874e1940f"
+                .parse()
+                .unwrap(),
+        ];
+        for (builder, key) in [(&buyer, keys[0]), (&seller, keys[1])] {
+            let input = &builder.psbt()?.inputs[0];
+            assert!(
+                input.final_script_witness.is_none(),
+                "one signature finalizes nothing"
+            );
+            assert_eq!(
+                input
+                    .tap_script_sigs
+                    .keys()
+                    .map(|k| k.0)
+                    .collect::<Vec<_>>(),
+                [key]
+            );
+        }
+        Ok(([buyer, seller], keys))
+    }
+
+    #[test]
+    fn both_traders_finalize_the_same_custom_payout_from_the_peers_signatures_alone() -> Result<()>
+    {
+        // INV-0006-02, the protocol part: either side, in either order, gets the same bytes.
+        let ([buyer, seller], [buyer_key, seller_key]) = custom_payout_signed_apart()?;
+        let by_buyer =
+            buyer.finalize_with_peer_signatures(seller.psbt()?, &buyer_key, &seller_key)?;
+        let by_seller =
+            seller.finalize_with_peer_signatures(buyer.psbt()?, &seller_key, &buyer_key)?;
+        assert_eq!(
+            consensus::serialize(&by_buyer),
+            consensus::serialize(&by_seller)
+        );
+        assert_eq!(
+            by_buyer.compute_txid(),
+            buyer.psbt()?.unsigned_tx.compute_txid()
+        );
+        assert_eq!(SIGNED_CUSTOM_PAYOUT_TX_WEIGHT, by_buyer.weight());
+        buyer.verify_signed_tx(&by_buyer)?;
+        seller.verify_signed_tx(&by_buyer)?;
+        for (index, input) in by_buyer.input.iter().enumerate() {
+            let [seller_sig, buyer_sig] = [0, 1].map(|i| input.witness.nth(i).unwrap().to_vec());
+            let sig = |builder: &CustomPayoutTxBuilder| {
+                builder.psbt().unwrap().inputs[index]
+                    .tap_script_sigs
+                    .values()
+                    .next()
+                    .unwrap()
+                    .serialize()
+                    .to_vec()
+            };
+            assert_eq!(
+                (seller_sig, buyer_sig),
+                (sig(&seller), sig(&buyer)),
+                "input {index}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one row per refused case")]
+    fn a_peer_psbt_with_anything_but_its_two_signatures_is_refused() -> Result<()> {
+        // INV-0006-01, the protocol part: each case fails with a typed error and gives no tx.
+        type Change = Box<dyn Fn(&mut Psbt)>;
+        let ([buyer, seller], [buyer_key, seller_key]) = custom_payout_signed_apart()?;
+        let peer = seller.psbt()?;
+        let own_sig = *buyer.psbt()?.inputs[0]
+            .tap_script_sigs
+            .values()
+            .next()
+            .unwrap();
+        let leaf_hash = peer.inputs[0].tap_script_sigs.keys().next().unwrap().1;
+        let tampered = |change: &dyn Fn(&mut Psbt)| {
+            let mut psbt = peer.clone();
+            change(&mut psbt);
+            buyer.finalize_with_peer_signatures(&psbt, &buyer_key, &seller_key)
+        };
+        let script = bdk_wallet::bitcoin::ScriptBuf::from_bytes(vec![0x51]);
+        let untrusted: [(&str, Change); 8] = [
+            (
+                "final witness",
+                Box::new(|p| {
+                    p.inputs[0].final_script_witness = Some(Witness::from_slice(&[[1u8; 64]]));
+                }),
+            ),
+            (
+                "final script sig",
+                Box::new(move |p| {
+                    p.inputs[1].final_script_sig = Some(script.clone());
+                }),
+            ),
+            (
+                "own key",
+                Box::new(move |p| {
+                    p.inputs[0]
+                        .tap_script_sigs
+                        .insert((buyer_key, leaf_hash), own_sig);
+                }),
+            ),
+            (
+                "no peer signature",
+                Box::new(|p| p.inputs[1].tap_script_sigs.clear()),
+            ),
+            (
+                "a second signature",
+                Box::new(move |p| {
+                    p.inputs[0]
+                        .tap_script_sigs
+                        .insert((seller_key, TapLeafHash::all_zeros()), own_sig);
+                }),
+            ),
+            (
+                "explicit sighash",
+                Box::new(|p| {
+                    for sig in p.inputs[0].tap_script_sigs.values_mut() {
+                        sig.sighash_type = TapSighashType::All;
+                    }
+                }),
+            ),
+            (
+                "another leaf",
+                Box::new(|p| {
+                    for (script, _) in p.inputs[0].tap_scripts.values_mut() {
+                        script.push_opcode(bdk_wallet::bitcoin::opcodes::OP_TRUE);
+                    }
+                }),
+            ),
+            (
+                "another unsigned tx",
+                Box::new(|p| p.unsigned_tx.output[1].value -= Amount::ONE_SAT),
+            ),
+        ];
+        for (case, change) in untrusted {
+            let result = tampered(&*change);
+            assert!(
+                matches!(result, Err(TransactionErrorKind::UntrustedPsbt(_))),
+                "{case}: {result:?}"
+            );
+        }
+        let invalid: [(&str, Change, usize); 2] = [
+            // The peer's signature of the other input: valid, but for another sighash.
+            (
+                "swapped",
+                Box::new(|p| {
+                    let other = *p.inputs[1].tap_script_sigs.values().next().unwrap();
+                    for sig in p.inputs[0].tap_script_sigs.values_mut() {
+                        *sig = other;
+                    }
+                }),
+                0,
+            ),
+            (
+                "flipped",
+                Box::new(|p| {
+                    for sig in p.inputs[1].tap_script_sigs.values_mut() {
+                        let mut bytes = sig.signature.serialize();
+                        bytes[63] ^= 1;
+                        sig.signature = schnorr::Signature::from_slice(&bytes).unwrap();
+                    }
+                }),
+                1,
+            ),
+        ];
+        for (case, change, index) in invalid {
+            let result = tampered(&*change);
+            assert!(
+                matches!(result, Err(TransactionErrorKind::InvalidSignature(i)) if i == index),
+                "{case}: {result:?}"
+            );
+        }
+        let big = vec![0u8; custom_payout::MAX_PEER_PSBT_BYTES + 1];
+        assert!(matches!(
+            custom_payout::parse_peer_psbt(&big),
+            Err(TransactionErrorKind::UntrustedPsbt(_))
+        ));
+        assert!(matches!(custom_payout::parse_peer_psbt(&peer.serialize()), Ok(p) if p == *peer));
+        // Untouched, it finalizes.
+        tampered(&|_| {})?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_signed_custom_payout_tx_is_verified_in_full() -> Result<()> {
+        let ([buyer, seller], [buyer_key, seller_key]) = custom_payout_signed_apart()?;
+        let tx = buyer.finalize_with_peer_signatures(seller.psbt()?, &buyer_key, &seller_key)?;
+        let altered = |change: &dyn Fn(&mut Vec<Vec<u8>>)| {
+            let mut tx = tx.clone();
+            let mut items = tx.input[1].witness.to_vec();
+            change(&mut items);
+            tx.input[1].witness = Witness::from_slice(&items);
+            buyer.verify_signed_tx(&tx)
+        };
+        assert!(matches!(
+            altered(&|w| w[0][10] ^= 1),
+            Err(TransactionErrorKind::InvalidSignature(1))
+        ));
+        assert!(matches!(
+            altered(&|w| w.swap(0, 1)),
+            Err(TransactionErrorKind::InvalidSignature(1))
+        ));
+        assert!(matches!(
+            altered(&|w| w[0].push(1)),
+            Err(TransactionErrorKind::InvalidSignature(1))
+        ));
+        // A 65-byte signature with sighash byte 0x00 parses as the default type, but BIP 341
+        // refuses it.
+        assert!(matches!(
+            altered(&|w| w[1].push(0)),
+            Err(TransactionErrorKind::InvalidSignature(1))
+        ));
+        assert!(matches!(
+            altered(&|w| w[3][0] ^= 1),
+            Err(TransactionErrorKind::InvalidWitness)
+        ));
+        assert!(matches!(
+            altered(&|w| {
+                w.pop();
+            }),
+            Err(TransactionErrorKind::InvalidWitness)
+        ));
+        let mut other = tx.clone();
+        other.output[0].value -= Amount::ONE_SAT;
+        assert!(matches!(
+            buyer.verify_signed_tx(&other),
+            Err(TransactionErrorKind::ConflictingValue(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn our_own_custom_payout_signatures_are_verified_before_they_leave() -> Result<()> {
+        // ADR-0006 D4: a wallet fault is found while no signature has left, not by the peer.
+        type Change = Box<dyn Fn(&mut Psbt)>;
+        let ([buyer, seller], [buyer_key, seller_key]) = custom_payout_signed_apart()?;
+        buyer.verify_own_signatures(&buyer_key)?;
+        seller.verify_own_signatures(&seller_key)?;
+        assert!(matches!(
+            buyer.verify_own_signatures(&seller_key),
+            Err(TransactionErrorKind::MissingSignature)
+        ));
+        let own = buyer.psbt()?;
+        let leaf_hash = own.inputs[0].tap_script_sigs.keys().next().unwrap().1;
+        let cases: [(&str, Change, usize); 5] = [
+            (
+                "flipped",
+                Box::new(|p| {
+                    for sig in p.inputs[1].tap_script_sigs.values_mut() {
+                        let mut bytes = sig.signature.serialize();
+                        bytes[63] ^= 1;
+                        sig.signature = schnorr::Signature::from_slice(&bytes).unwrap();
+                    }
+                }),
+                1,
+            ),
+            (
+                "the other input's",
+                Box::new(|p| {
+                    let other = *p.inputs[1].tap_script_sigs.values().next().unwrap();
+                    for sig in p.inputs[0].tap_script_sigs.values_mut() {
+                        *sig = other;
+                    }
+                }),
+                0,
+            ),
+            (
+                "explicit sighash",
+                Box::new(|p| {
+                    for sig in p.inputs[1].tap_script_sigs.values_mut() {
+                        sig.sighash_type = TapSighashType::All;
+                    }
+                }),
+                1,
+            ),
+            (
+                "a second signature",
+                Box::new(move |p| {
+                    let sig = *p.inputs[0].tap_script_sigs.values().next().unwrap();
+                    p.inputs[0]
+                        .tap_script_sigs
+                        .insert((seller_key, leaf_hash), sig);
+                }),
+                0,
+            ),
+            (
+                "finalized",
+                Box::new(|p| {
+                    p.inputs[1].final_script_witness = Some(Witness::from_slice(&[[1u8; 64]]));
+                }),
+                1,
+            ),
+        ];
+        for (case, change, index) in cases {
+            let mut psbt = own.clone();
+            change(&mut psbt);
+            let result = custom_payout::verify_own_signatures(&psbt, &buyer_key);
+            assert!(
+                matches!(result, Err(TransactionErrorKind::InvalidSignature(i)) if i == index),
+                "{case}: {result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_custom_payout_to_other_standard_scripts_pays_the_fee_of_its_weight() -> Result<()> {
+        // The fee follows the weight of the signed tx for each standard output type, and a
+        // payout to another script, outside the five types the deposit allows, is not built, so
+        // nothing is signed for it.
+        use bdk_wallet::bitcoin::hashes::Hash as _;
+        use bdk_wallet::bitcoin::{
+            PubkeyHash, ScriptBuf, ScriptHash, WPubkeyHash, WScriptHash, WitnessProgram,
+            WitnessVersion,
+        };
+        let scripts = [
+            ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([1; 20])),
+            ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array([2; 20])),
+            ScriptBuf::new_p2sh(&ScriptHash::from_byte_array([3; 20])),
+            ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array([4; 32])),
+        ];
+        for (buyers, sellers) in scripts.iter().zip(scripts.iter().rev()) {
+            let [buyers_address, sellers_address] =
+                [buyers, sellers].map(|s| Address::from_script(s, Network::Regtest).unwrap());
+            let ([buyer, seller], [buyer_key, seller_key]) =
+                custom_payout_signed_apart_with(|builder| {
+                    // The setters keep the first value, so the builder is made anew.
+                    let mut parts = builder.to_parts();
+                    parts.buyer_payout_address = Some(buyers_address.clone());
+                    parts.seller_payout_address = Some(sellers_address.clone());
+                    parts.psbt = None;
+                    *builder = CustomPayoutTxBuilder::from_parts(parts);
+                    builder.compute_unsigned_tx()?;
+                    Ok(())
+                })?;
+            let tx =
+                buyer.finalize_with_peer_signatures(seller.psbt()?, &buyer_key, &seller_key)?;
+            let p2tr_output = Weight::from_wu(34 * 4);
+            let expected = SIGNED_CUSTOM_PAYOUT_TX_WEIGHT - p2tr_output - p2tr_output
+                + Weight::from_wu_usize(buyers.len() * 4)
+                + Weight::from_wu_usize(sellers.len() * 4);
+            assert_eq!(tx.weight(), expected, "{buyers:?} and {sellers:?}");
+            assert_eq!(
+                buyer.signed_tx_weight()?,
+                expected,
+                "{buyers:?} and {sellers:?}"
+            );
+            let fee = buyer.psbt()?.fee().unwrap();
+            assert_eq!(
+                Some(fee),
+                buyer.fee_rate()?.checked_mul_by_weight(tx.weight()),
+                "{buyers:?} and {sellers:?}"
+            );
+            assert_eq!(tx.output[0].script_pubkey, *buyers);
+            assert_eq!(tx.output[1].script_pubkey, *sellers);
+        }
+        let program = WitnessProgram::new(WitnessVersion::V2, &[5; 32]).unwrap();
+        let other_type =
+            Address::from_script(&ScriptBuf::new_witness_program(&program), Network::Regtest)
+                .unwrap();
+        let mut parts =
+            filled_unsigned_custom_payout_tx_builder(&filled_deposit_tx_builder(true)?)?.to_parts();
+        parts.seller_payout_address = Some(other_type);
+        let base = CustomPayoutTxBuilder::from_parts(parts);
+        assert!(matches!(
+            base.draft(
+                Amount::from_sat(1_000_000),
+                FeeRate::from_sat_per_kwu(1_000)
+            ),
+            Err(TransactionErrorKind::NonstandardOutputScript(1))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_custom_payout_draft_splits_the_fee_or_builds_nothing() -> Result<()> {
+        // INV-0006-05: seller output s - floor(F/2), buyer output BP + SP - seller output - F,
+        // F = ceil(rate x 1182 / 1000); dust or underflow is a typed error and changes nothing.
+        let base = filled_unsigned_custom_payout_tx_builder(&filled_deposit_tx_builder(true)?)?;
+        let total: Amount = base.inputs()?.iter().map(|i| i.prevout.value).sum();
+        for rate in [250, 1_000, 2_252, 25_000, 250_000] {
+            let fee_rate = FeeRate::from_sat_per_kwu(rate);
+            let fee = Amount::from_sat((rate * 1182).div_ceil(1000));
+            for s in [
+                Amount::from_sat(1_000_000),
+                total / 2,
+                total - Amount::from_sat(1_000_000),
+            ] {
+                let draft = base.draft(s, fee_rate)?;
+                let out = &draft.psbt()?.unsigned_tx.output;
+                assert_eq!(out[1].value, s - fee / 2, "rate {rate}, s {s}");
+                assert_eq!(
+                    out[0].value,
+                    total - out[1].value - fee,
+                    "rate {rate}, s {s}"
+                );
+                assert_eq!(
+                    out[0].script_pubkey,
+                    base.buyer_payout_address()?.script_pubkey()
+                );
+                assert_eq!(
+                    out[1].script_pubkey,
+                    base.seller_payout_address()?.script_pubkey()
+                );
+            }
+        }
+        let fee_rate = FeeRate::from_sat_per_kwu(1_000);
+        assert!(matches!(
+            base.draft(Amount::from_sat(100), fee_rate),
+            Err(TransactionErrorKind::Overflow)
+        ));
+        assert!(matches!(
+            base.draft(Amount::from_sat(900), fee_rate),
+            Err(TransactionErrorKind::DustOutput(_, 1))
+        ));
+        assert!(matches!(
+            base.draft(total, fee_rate),
+            Err(TransactionErrorKind::Overflow)
+        ));
+        assert!(matches!(
+            base.draft(total - Amount::from_sat(800), fee_rate),
+            Err(TransactionErrorKind::DustOutput(_, 0))
+        ));
+        assert_eq!(
+            base.to_parts(),
+            filled_unsigned_custom_payout_tx_builder(&filled_deposit_tx_builder(true)?)?.to_parts()
+        );
         Ok(())
     }
 

@@ -221,7 +221,10 @@ struct PenaltyTx {
 
 #[derive(Default)]
 struct CustomPayoutTx {
+    /// Holds our signed PSBT once `SignCustomPayoutTx` signed, and nothing before.
     builder: CustomPayoutTxBuilder,
+    /// Finalized with the peer's verified signatures, before it is sent (ADR-0006 D5).
+    signed_tx: Option<Transaction>,
 }
 
 pub struct ExchangedKeys<'a, S: Storage> {
@@ -954,6 +957,7 @@ impl TradeModel {
     /// refused here, before any nonce of the trade.
     pub fn init_my_half_deposit_psbt(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<()> {
         let reserve = self.redirect_reserve_amount()?;
+        let fee_rate = *self.deposit_tx.builder.fee_rate()?;
         let am_buyer = self.am_buyer();
         let builder = &mut self.deposit_tx.builder;
         let made = if am_buyer {
@@ -968,10 +972,13 @@ impl TradeModel {
         match (made, reserve) {
             (
                 Err(TransactionErrorKind::Wallet(WalletErrorKind::CreateTx(
-                    CreateTxError::CoinSelection(_),
+                    CreateTxError::CoinSelection(short),
                 ))),
                 Some(reserve),
-            ) => Err(ProtocolErrorKind::NoFundsForRedirectReserve { reserve }),
+            ) => Err(ProtocolErrorKind::NoFundsForRedirectReserve {
+                reserve,
+                missing: top_up(short.needed, short.available, fee_rate),
+            }),
             (made, _) => Ok(made?),
         }
     }
@@ -1603,9 +1610,19 @@ impl TradeModel {
     /// adaptor signature reveals completes the key of BP, which is imported into the wallet, and
     /// the trade closes `Forced`. Safe to call again after a failure at any step: the share is
     /// set at most once, and a Penalty Tx fee rate set earlier through `CloseTrade` is kept.
+    ///
+    /// A buyer that closed on its Custom Payout Tx, still unconfirmed when the Swap Tx confirmed
+    /// instead, takes the share and imports the key the same way, then sets
+    /// [`TradeErrorState::ConflictingSwap`] with the evidence and its one jump to
+    /// `TradeClosed(Forced)` (ADR-0006 D5): without the share its payout stays locked for good.
+    ///
+    /// Either way, a buyer that signed a custom payout has the wallet forget it: it spends BP too
+    /// and can no longer confirm, and a wallet that recorded it at its broadcast would count BP
+    /// spent by it for good, as no compact block filter sync reports a tx evicted.
     pub fn close_on_swap_tx(
         &mut self,
         swap_tx: &Transaction,
+        block: BlockHash,
         wallet: &mut dyn ProtocolWalletApi,
     ) -> Result<()> {
         if self.penalty_tx.builder.fee_rate().is_err() {
@@ -1615,8 +1632,39 @@ impl TradeModel {
         self.recover_seller_private_key_share_for_buyer_output(swap_tx)?;
         self.aggregate_private_keys_for_my_output()?;
         self.compute_signed_penalty_tx()?;
-        self.close_trade(ClosureType::Forced, wallet)?;
+        let prv_key = *self.keys.my_payout_ctx_mut().aggregated_key()?.prv_key()?;
+        // The import seeds BP's wallet with the txs the wallet holds, so it goes first; both go
+        // before the close, so that a failure leaves the trade open for the next sync.
+        self.import_my_payout_key(prv_key, wallet)?;
+        if let Some((payout, ..)) = self.custom_payout() {
+            wallet.forget_conflicted_tx(payout.compute_txid())?;
+        }
+        let Some(target) = self.state.conflicting_swap_target(self.am_buyer()) else {
+            self.close_trade(ClosureType::Forced, wallet)?;
+            return Ok(());
+        };
+        // From our signed PSBT: a trade closed on the payout's first confirmation, which a reorg
+        // then took, holds no finalized tx.
+        let own_txid = self
+            .custom_payout()
+            .map(|(tx, ..)| tx.compute_txid())
+            .ok_or(TransactionErrorKind::MissingTransaction)?;
+        let confirmed_txid = swap_tx.compute_txid();
+        warn!(trade_id = self.trade_id, %own_txid, %confirmed_txid, replaced = ?self.error_state,
+            "The seller's Swap Tx confirmed instead of our Custom Payout Tx.");
+        self.error_state = Some(TradeErrorState::ConflictingSwap {
+            own_txid,
+            confirmed_txid,
+            block,
+        });
+        self.state = target;
         Ok(())
+    }
+
+    /// Whether a Swap Tx on chain still closes the trade: the buyer's, while open, or closed on
+    /// a Custom Payout Tx that the Swap Tx beat ([`Self::close_on_swap_tx`]).
+    pub const fn closes_on_swap_tx(&self) -> bool {
+        self.am_buyer() && (!self.is_closed() || self.state.conflicting_swap_target(true).is_some())
     }
 
     pub const fn is_closed(&self) -> bool {
@@ -1832,6 +1880,46 @@ impl TradeModel {
             Err(ProtocolErrorKind::IllegalStateTransition { .. }) => Ok(false),
             changed => changed,
         }
+    }
+
+    /// Records the Custom Payout Tx `txid`, confirmed in `block` (ADR-0006 D5): a trade in
+    /// `CustomPayoutSigned` closes with it, as the trader that did not finalize it learns of it
+    /// only from the chain. From our own Warning state, where our Warning Tx lost the race to the
+    /// payout signed before, it sets [`TradeErrorState::ConflictingCustomPayout`] and takes the
+    /// one jump that authorises. Any other state stays. Returns whether the model changed; the
+    /// same facts again change nothing.
+    ///
+    /// A script path spend of both BP and SP needs our signature, so a txid other than that of
+    /// our signed PSBT is still a custom payout of this trade (one signed again after a restore,
+    /// say): in `CustomPayoutSigned` it closes the trade as well, as nothing else can once BP and
+    /// SP are spent, and is logged. A trade restored from a backup taken before its signature
+    /// stays in its state, as ADR-0004 detects no stale store: from `TradeClosed(Forced)` after
+    /// its Swap Tx lost, say, with its payout share paid all the same and its queued Swap Tx
+    /// dropped with an alert once the payout is final. The one error state slot (ADR-0004 D6)
+    /// takes the newer evidence; the replaced one is logged.
+    pub fn record_custom_payout(&mut self, txid: Txid, block: BlockHash) -> Result<bool> {
+        let signed = self.custom_payout().map(|(tx, ..)| tx.compute_txid());
+        if signed != Some(txid) {
+            warn!(trade_id = self.trade_id, confirmed_txid = %txid, signed_txid = ?signed,
+                "A custom payout other than the one we signed confirmed.");
+        }
+        if let Some(target) = self.state.conflicting_custom_payout_target(self.am_buyer()) {
+            let own_txid = self.my_warning_tx()?.tx.compute_txid();
+            warn!(trade_id = self.trade_id, %own_txid, confirmed_txid = %txid,
+                replaced = ?self.error_state,
+                "The Custom Payout Tx confirmed instead of our Warning Tx.");
+            self.error_state = Some(TradeErrorState::ConflictingCustomPayout {
+                own_txid,
+                confirmed_txid: txid,
+                block,
+            });
+            self.state = target;
+            return Ok(true);
+        }
+        if self.state != TradeState::CustomPayoutSigned {
+            return Ok(false);
+        }
+        self.update_state(TradeState::TradeClosed(ClosureType::Custom))
     }
 
     /// The closure that a confirmed spend of a Warning Tx escrow means (ADR-0004 D6): a Redirect
@@ -2099,11 +2187,6 @@ impl TradeModel {
                 self.signed_penalty_tx()?;
                 self.import_my_payout_key(prv_key, wallet)?;
             }
-            ClosureType::Custom => {
-                // `CustomCloseTrade` queues the Custom Payout Tx as for the Swap Tx (RW-24); the
-                // outbox drops it once it, or a conflicting spend, is final.
-                self.custom_payout_tx.builder.signed_tx()?;
-            }
             _ => return Err(ProtocolErrorKind::UnsupportedClosureType(closure_type)),
         }
         self.update_state(TradeState::TradeClosed(closure_type))
@@ -2140,54 +2223,212 @@ impl TradeModel {
         }
     }
 
-    pub fn set_custom_payout_tx_fee_rate(&mut self, fee_rate: FeeRate) -> Result<()> {
-        self.custom_payout_tx
-            .builder
-            .try_set_fee_rate(check_fee_rate(fee_rate)?)?;
-        Ok(())
-    }
-
-    pub fn set_sellers_custom_payout_amount_excluding_fee(&mut self, amount: Amount) -> Result<()> {
-        let amount = check_amount(amount, "seller's custom payout amount")?;
-        self.custom_payout_tx
-            .builder
-            .try_set_seller_payout_amount_excluding_fee(amount)?;
-        Ok(())
-    }
-
-    pub fn compute_custom_payout_tx(&mut self) -> Result<()> {
-        self.custom_payout_tx.builder
-            .set_buyer_input(self.deposit_tx.builder.buyer_payout()?.clone())
-            .set_seller_input(self.deposit_tx.builder.seller_payout()?.clone())
+    /// The Custom Payout Tx that pays the seller `seller_amount` less half the fee at `fee_rate`,
+    /// unsigned and stored nowhere (RP-17), or why there is none: a rate outside the floor and
+    /// cap, a fee above the presigned budget of BP + SP (ADR-0006 D3), or an output that would be
+    /// dust or negative (D2).
+    pub fn custom_payout_draft(
+        &self,
+        seller_amount: Amount,
+        fee_rate: FeeRate,
+    ) -> Result<CustomPayoutTxBuilder> {
+        let seller_amount = check_amount(seller_amount, "seller's custom payout amount")?;
+        let fee_rate = check_fee_rate(fee_rate)?;
+        let [buyer_payout, seller_payout] = [
+            self.deposit_tx.builder.buyer_payout()?,
+            self.deposit_tx.builder.seller_payout()?,
+        ];
+        let mut base = CustomPayoutTxBuilder::from_parts(self.custom_payout_tx.builder.to_parts());
+        base.set_buyer_input(buyer_payout.clone())
+            .set_seller_input(seller_payout.clone())
             .set_buyer_payout_address(self.buyer_txs.claim.builder.payout_address()?.clone())
-            .set_seller_payout_address(self.seller_txs.claim.builder.payout_address()?.clone())
-            .compute_unsigned_tx()?;
-        Ok(())
+            .set_seller_payout_address(self.seller_txs.claim.builder.payout_address()?.clone());
+        let draft = base.draft(seller_amount, fee_rate).map_err(|e| match e {
+            TransactionErrorKind::DustOutput(..)
+            | TransactionErrorKind::Overflow
+            | TransactionErrorKind::NonstandardOutputScript(_)
+            | TransactionErrorKind::NonstandardTxWeight(_) => {
+                ProtocolErrorKind::PayoutNotBuildable(e)
+            }
+            e => e.into(),
+        })?;
+        let total = buyer_payout
+            .prevout
+            .value
+            .checked_add(seller_payout.prevout.value)
+            .ok_or(TransactionErrorKind::Overflow)?;
+        let paid = draft
+            .psbt()?
+            .unsigned_tx
+            .output
+            .iter()
+            .map(|o| o.value)
+            .try_fold(Amount::ZERO, Amount::checked_add)
+            .ok_or(TransactionErrorKind::Overflow)?;
+        let fee = total
+            .checked_sub(paid)
+            .ok_or(TransactionErrorKind::Overflow)?;
+        fees::check_budget(fee, total, fees::PRESIGNED_FEE_BUDGET_BPS).map_err(|e| match e {
+            fees::FeeError::BudgetExceeded { fee, budget } => {
+                ProtocolErrorKind::CustomPayoutFeeOverBudget { fee, budget }
+            }
+            _ => ProtocolErrorKind::OutOfBounds("fee rate"),
+        })?;
+        Ok(draft)
     }
 
-    /// Refused while an error state is set (INV-0004-10): the chain may hold a tx the payout
-    /// conflicts with.
-    pub fn sign_custom_payout_psbt(&mut self, wallet: &mut dyn ProtocolWalletApi) -> Result<bool> {
+    /// The unsigned tx, fee and signed weight of [`Self::custom_payout_draft`], for
+    /// `PreviewCustomPayoutTx` (RP-17): in any state from `Deposit` on, as it signs and stores
+    /// nothing.
+    pub fn preview_custom_payout(
+        &self,
+        seller_amount: Amount,
+        fee_rate: FeeRate,
+    ) -> Result<(Transaction, Amount, Weight)> {
+        if self.state == TradeState::Init {
+            return Err(ProtocolErrorKind::AccessDenied);
+        }
+        let draft = self.custom_payout_draft(seller_amount, fee_rate)?;
+        let tx = draft.psbt()?.unsigned_tx.clone();
+        let fee = draft
+            .psbt()?
+            .fee()
+            .map_err(|_| TransactionErrorKind::Overflow)?;
+        Ok((tx, fee, draft.signed_tx_weight()?))
+    }
+
+    /// Our stored Custom Payout PSBT, for a request with the values we signed (ADR-0006 D4), in
+    /// any state once signed, as the step store replays it within one run (ADR-0009 D4); or
+    /// `None` while the trade may still sign one, in `Deposit` and `BuyerReadyToRelease`. Other
+    /// values once signed are a conflict, as a second signed version would be a second payout
+    /// the peer could broadcast, and every other state is illegal (D1).
+    pub fn custom_payout_replay(
+        &self,
+        seller_amount: Amount,
+        fee_rate: FeeRate,
+    ) -> Result<Option<Psbt>> {
+        let builder = &self.custom_payout_tx.builder;
+        let Ok(psbt) = builder.psbt() else {
+            access!(self, Deposit | BuyerReadyToRelease)?;
+            return Ok(None);
+        };
+        if *builder.seller_payout_amount_excluding_fee()? != seller_amount
+            || *builder.fee_rate()? != fee_rate
+        {
+            return Err(ProtocolErrorKind::ConflictingValue("custom payout"));
+        }
+        Ok(Some(psbt.clone()))
+    }
+
+    /// Signs [`Self::custom_payout_draft`] of these values with our wallet and moves to
+    /// `CustomPayoutSigned` (ADR-0006 D1, D4): only from `Deposit` or `BuyerReadyToRelease` and
+    /// with no error state (INV-0004-10). Nothing is stored unless both building and signing
+    /// succeeded, so a failed request changes nothing and one with other values may follow.
+    pub fn sign_custom_payout(
+        &mut self,
+        seller_amount: Amount,
+        fee_rate: FeeRate,
+        wallet: &mut dyn ProtocolWalletApi,
+    ) -> Result<Psbt> {
         if self.error_state.is_some() {
             return Err(ProtocolErrorKind::InErrorState);
         }
-        self.custom_payout_tx.builder.sign_partial(wallet)?;
-        self.update_state(TradeState::CustomPayoutSigned)
+        access!(self, Deposit | BuyerReadyToRelease)?;
+        let my_key = self
+            .keys
+            .my_multisig_script_key
+            .ok_or(ProtocolErrorKind::MissingScriptKey)?;
+        let mut draft = self.custom_payout_draft(seller_amount, fee_rate)?;
+        draft.sign_partial(wallet)?;
+        // Our valid signature of each input and no more, or the payout can never be finalized;
+        // checked while it has not left, as no other version may be signed (D4).
+        draft
+            .verify_own_signatures(&my_key)
+            .map_err(ProtocolErrorKind::OwnSignatureInvalid)?;
+        let psbt = draft.psbt()?.clone();
+        self.update_state(TradeState::CustomPayoutSigned)?;
+        self.custom_payout_tx = CustomPayoutTx {
+            builder: draft,
+            signed_tx: None,
+        };
+        Ok(psbt)
     }
 
+    /// Our signed Custom Payout PSBT, which the peer finalizes with.
+    #[cfg(test)]
     pub fn custom_payout_psbt(&self) -> Result<&Psbt> {
         access!(self, CustomPayoutSigned | TradeClosed(Custom))?;
         Ok(self.custom_payout_tx.builder.psbt()?)
     }
 
-    pub fn combine_custom_payout_psbts(&mut self, other: Psbt) -> Result<()> {
-        self.custom_payout_tx.builder.combine_psbts(other)?;
-        Ok(())
+    /// The signed Custom Payout Tx from our signature and the peer's two in `peers_psbt`, all
+    /// verified (ADR-0006 D5, see [`CustomPayoutTxBuilder::finalize_with_peer_signatures`]),
+    /// stored before anything sends it. A peer PSBT that gives another signed tx than the stored
+    /// one is a conflict. The trade stays in `CustomPayoutSigned` until the tx reached the
+    /// network ([`Self::close_with_custom_payout`]).
+    pub fn finalize_custom_payout(&mut self, peers_psbt: &Psbt) -> Result<Transaction> {
+        let tx = self.custom_payout_finalized_with(peers_psbt)?;
+        match &self.custom_payout_tx.signed_tx {
+            Some(stored) if *stored != tx => {
+                return Err(ProtocolErrorKind::ConflictingValue("custom payout tx"));
+            }
+            Some(_) => {}
+            None => self.custom_payout_tx.signed_tx = Some(tx.clone()),
+        }
+        Ok(tx)
     }
 
-    pub fn signed_custom_payout_tx(&self) -> Result<Transaction> {
+    /// Fails as [`Self::finalize_custom_payout`] would for `peers_psbt`, and stores nothing: the
+    /// check that a tampered PSBT gets before any earlier answer may be replayed.
+    pub fn check_peers_custom_payout_psbt(&self, peers_psbt: &Psbt) -> Result<()> {
+        self.custom_payout_finalized_with(peers_psbt).map(drop)
+    }
+
+    fn custom_payout_finalized_with(&self, peers_psbt: &Psbt) -> Result<Transaction> {
         access!(self, CustomPayoutSigned | TradeClosed(Custom))?;
-        Ok(self.custom_payout_tx.builder.signed_tx()?)
+        let [my_key, peer_key] = [
+            self.keys.my_multisig_script_key,
+            self.keys.peers_multisig_script_key,
+        ]
+        .map(|key| key.ok_or(ProtocolErrorKind::MissingScriptKey));
+        Ok(self
+            .custom_payout_tx
+            .builder
+            .finalize_with_peer_signatures(peers_psbt, &my_key?, &peer_key?)?)
+    }
+
+    /// The Custom Payout Tx that [`Self::finalize_custom_payout`] stored.
+    pub fn signed_custom_payout_tx(&self) -> Result<&Transaction> {
+        self.custom_payout_tx
+            .signed_tx
+            .as_ref()
+            .ok_or(ProtocolErrorKind::Transaction(
+                TransactionErrorKind::MissingTransaction,
+            ))
+    }
+
+    /// Closes the trade with its stored Custom Payout Tx, once the tx reached the network
+    /// (ADR-0006 D5). A trade closed already, or one that posted or saw a Warning Tx since,
+    /// stays as it is: the chain decides which spend confirms, and the driver follows it (D7).
+    pub fn close_with_custom_payout(&mut self) -> Result<bool> {
+        self.signed_custom_payout_tx()?;
+        if self.state != TradeState::CustomPayoutSigned {
+            return Ok(false);
+        }
+        self.update_state(TradeState::TradeClosed(ClosureType::Custom))
+    }
+
+    /// Our Custom Payout Tx once signed: its unsigned tx, its fee rate, and whether the signed
+    /// tx is stored.
+    pub fn custom_payout(&self) -> Option<(&Transaction, FeeRate, bool)> {
+        let builder = &self.custom_payout_tx.builder;
+        let psbt = builder.psbt().ok()?;
+        let fee_rate = *builder.fee_rate().ok()?;
+        Some((
+            &psbt.unsigned_tx,
+            fee_rate,
+            self.custom_payout_tx.signed_tx.is_some(),
+        ))
     }
 }
 
@@ -2358,6 +2599,24 @@ pub struct OwnWarningTx {
     pub anchor_vout: u32,
 }
 
+/// The weight one more wallet coin adds as an input: the input itself and a P2WPKH witness, the
+/// largest the trade wallet's own coins need (a P2TR key-path witness is smaller).
+const TOP_UP_INPUT_WEIGHT: Weight = Weight::from_wu(4 * 41 + 1 + 108);
+
+/// What one new coin must hold for a funding attempt that coin selection found `available` of
+/// `needed` short of to succeed (RP-30): the shortfall plus the fee, at the deposit's
+/// `fee_rate`, of the input that the coin adds.
+fn top_up(needed: Amount, available: Amount, fee_rate: FeeRate) -> Amount {
+    let input_fee = fee_rate
+        .fee_wu(TOP_UP_INPUT_WEIGHT)
+        .unwrap_or(Amount::MAX_MONEY);
+    needed
+        .checked_sub(available)
+        .unwrap_or(Amount::ZERO)
+        .checked_add(input_fee)
+        .unwrap_or(Amount::MAX_MONEY)
+}
+
 #[derive(Error, Debug)]
 #[error(transparent)]
 #[non_exhaustive]
@@ -2393,6 +2652,15 @@ pub enum ProtocolErrorKind {
         field: &'static str,
         rate: FeeRate,
     },
+    #[error("the custom payout cannot be built: {0}")]
+    PayoutNotBuildable(TransactionErrorKind),
+    #[error("our wallet's custom payout signature is not one a peer can finalize with: {0}")]
+    OwnSignatureInvalid(TransactionErrorKind),
+    #[error("the custom payout would pay {fee} in fees, above its budget of {budget}")]
+    CustomPayoutFeeOverBudget {
+        fee: Amount,
+        budget: Amount,
+    },
     #[error("the presigned txs would pay {fee} in fees, above their budget of {budget}")]
     FeeBudgetExceeded {
         fee: Amount,
@@ -2421,9 +2689,13 @@ pub enum ProtocolErrorKind {
         count: usize,
         bound: u32,
     },
-    #[error("the wallet cannot fund the deposit, its fee and the Redirect reserve of {reserve}")]
+    #[error(
+        "the wallet cannot fund the deposit, its fee and the Redirect reserve of {reserve}: \
+         {missing} more is needed"
+    )]
     NoFundsForRedirectReserve {
         reserve: Amount,
+        missing: Amount,
     },
     AddressParse(#[from] bdk_wallet::bitcoin::address::ParseError),
     Transaction(#[from] TransactionErrorKind),

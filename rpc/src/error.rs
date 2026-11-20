@@ -13,7 +13,7 @@ use tonic::codegen::Bytes;
 use tonic::{Code, Status};
 use wallet::error::WalletErrorKind;
 
-pub use crate::pb::musigd::{ErrorDetail, Outcome, Reason};
+pub use crate::pb::musigd::{ErrorDetail, Outcome, Reason, ReserveShortfall};
 use crate::protocol::ProtocolErrorKind;
 
 /// The `google.protobuf.Any` type URL of [`ErrorDetail`].
@@ -65,7 +65,8 @@ pub const fn class(reason: Reason) -> (Code, Outcome) {
         | R::InsufficientFunds
         | R::FeeEstimateStale
         | R::TradeUnreconciled
-        | R::FeesTooHigh => (Code::FailedPrecondition, NotAppliedRetryable),
+        | R::FeesTooHigh
+        | R::DepositReclaiming => (Code::FailedPrecondition, NotAppliedRetryable),
         R::IllegalState
         | R::ConflictingReplay
         | R::SetupAborted
@@ -134,6 +135,21 @@ impl DaemonError {
     #[must_use]
     pub fn with_field(mut self, field: &str) -> Self {
         self.detail.field = Some(field.to_owned());
+        self
+    }
+
+    /// The Redirect reserve R and what the wallet lacks besides it (RP-30), for
+    /// `INSUFFICIENT_FUNDS` from `GetNonceShares`.
+    #[must_use]
+    pub fn with_reserve_shortfall(
+        mut self,
+        reserve: bdk_wallet::bitcoin::Amount,
+        missing: bdk_wallet::bitcoin::Amount,
+    ) -> Self {
+        self.detail.reserve_shortfall = Some(ReserveShortfall {
+            reserve: reserve.to_sat(),
+            missing: missing.to_sat(),
+        });
         self
     }
 
@@ -240,7 +256,9 @@ pub(crate) const fn protocol_reason(error: &ProtocolErrorKind) -> Reason {
         | P::InErrorState => Reason::IllegalState,
         P::ConflictingValue(_) => Reason::ConflictingReplay,
         P::FeeRateMismatch { .. } => Reason::FeeRateMismatch,
-        P::OutOfBounds(_) | P::AddressParse(_) => Reason::InvalidRequest,
+        P::OutOfBounds(_) | P::AddressParse(_) | P::CustomPayoutFeeOverBudget { .. } => {
+            Reason::InvalidRequest
+        }
         P::PayoutKeyMismatch
         | P::MissingSwapTxOutputsHash
         | P::SwapTxSighashMismatch
@@ -252,7 +270,10 @@ pub(crate) const fn protocol_reason(error: &ProtocolErrorKind) -> Reason {
         | P::TooManyRedirectReceivers { .. } => Reason::InvalidReceiverList,
         P::NoFundsForRedirectReserve { .. } => Reason::InsufficientFunds,
         P::FeeBudgetExceeded { .. } => Reason::InvalidTradeParameters,
-        P::MiswiredSigningContext | P::UnsupportedClosureType(_) => Reason::InternalError,
+        P::PayoutNotBuildable(_) => Reason::PayoutNotBuildable,
+        P::MiswiredSigningContext | P::UnsupportedClosureType(_) | P::OwnSignatureInvalid(_) => {
+            Reason::InternalError
+        }
         P::Transaction(e) => transaction_reason(e),
         P::Multisig(e) => multisig_reason(e),
         P::Wallet(e) => wallet_reason(e),
@@ -277,8 +298,10 @@ const fn transaction_reason(error: &TransactionErrorKind) -> Reason {
         | T::MissingTransaction
         | T::MissingSignature => Reason::IllegalState,
         T::ConflictingValue(_) => Reason::ConflictingReplay,
-        // `Psbt` comes only from combining our PSBT with the peer's.
-        T::InvalidWitness | T::InvalidPsbt | T::Psbt(_) => Reason::PeerPsbtInvalid,
+        // `Psbt` and `UntrustedPsbt` come only from the peer's PSBT.
+        T::InvalidWitness | T::InvalidPsbt | T::Psbt(_) | T::UntrustedPsbt(_) => {
+            Reason::PeerPsbtInvalid
+        }
         // `SigFromSlice`: a witness signature of a peer's or a chain tx that does not parse.
         T::InvalidSignature(_) | T::SigFromSlice(_) => Reason::PeerSignatureInvalid,
         T::NonstandardOutputScript(_) | T::AddressParse(_) => Reason::InvalidPeerData,
@@ -410,6 +433,12 @@ impl From<ProtocolErrorKind> for DaemonError {
             ProtocolErrorKind::FeeRateMismatch { field, .. } => {
                 Self::new(reason, description).with_field(field)
             }
+            ProtocolErrorKind::CustomPayoutFeeOverBudget { .. } => {
+                Self::new(reason, description).with_field("feeRate")
+            }
+            ProtocolErrorKind::NoFundsForRedirectReserve { reserve, missing } => {
+                Self::new(reason, description).with_reserve_shortfall(reserve, missing)
+            }
             _ => Self::new(reason, description),
         }
     }
@@ -455,6 +484,7 @@ mod tests {
                     R::FeeEstimateStale,
                     R::TradeUnreconciled,
                     R::FeesTooHigh,
+                    R::DepositReclaiming,
                 ],
                 C::FailedPrecondition,
                 O::NotAppliedRetryable,
@@ -750,6 +780,7 @@ mod tests {
             (
                 P::NoFundsForRedirectReserve {
                     reserve: bdk_wallet::bitcoin::Amount::from_sat(24_725),
+                    missing: bdk_wallet::bitcoin::Amount::ONE_SAT,
                 },
                 Reason::InsufficientFunds,
             ),
@@ -761,6 +792,10 @@ mod tests {
                 Reason::InvalidTradeParameters,
             ),
             (P::MiswiredSigningContext, Reason::InternalError),
+            (
+                P::OwnSignatureInvalid(T::InvalidSignature(0)),
+                Reason::InternalError,
+            ),
             (
                 P::UnsupportedClosureType(ClosureType::Custom),
                 Reason::InternalError,
@@ -779,6 +814,10 @@ mod tests {
             (P::Transaction(T::Overflow), Reason::InvalidTradeParameters),
             (P::Transaction(T::InvalidWitness), Reason::PeerPsbtInvalid),
             (P::Transaction(T::InvalidPsbt), Reason::PeerPsbtInvalid),
+            (
+                P::Transaction(T::UntrustedPsbt("adds a leaf")),
+                Reason::PeerPsbtInvalid,
+            ),
             (
                 P::Transaction(T::ConflictingValue("fee_rate")),
                 Reason::ConflictingReplay,

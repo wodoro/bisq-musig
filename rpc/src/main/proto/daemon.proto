@@ -86,6 +86,21 @@ message ErrorDetail {
   optional string field = 5;
   // A fixed reason name for a quarantined trade, such as "lock poisoned".
   optional string cause = 6;
+  // INSUFFICIENT_FUNDS from GetNonceShares when the wallet cannot fund the deposit, its fee and
+  // the Redirect reserve (ADR-0003 D4 (e)); absent for every other error.
+  optional ReserveShortfall reserveShortfall = 7;
+}
+
+// Sats; the trade amounts are the request's.
+message ReserveShortfall {
+  // R, the Redirect reserve the half deposit PSBT would carry.
+  uint64 reserve = 1;
+  // What one new confirmed coin must hold for the same request to succeed: what the wallet's
+  // coin selection lacked for the deposit, its fee and the reserve together, plus the fee, at the
+  // deposit's rate, of the one input the coin adds (sized for a P2WPKH witness, which covers a
+  // P2TR one). Funding it with several coins adds one input fee per extra coin, and a change of
+  // the wallet's coins in between changes the answer.
+  uint64 missing = 2;
 }
 
 enum Outcome {
@@ -172,6 +187,11 @@ enum Reason {
   // 44 and 45 are taken by WP-06b.
   // FAILED_PRECONDITION, permanent: PublishDepositTx from the deposit deadline on
   // (TradeStatus.depositDeadline) with the Deposit Tx in no block, when the daemon reclaims this
-  // trader's deposit inputs instead.
+  // trader's deposit inputs instead; SignCustomPayoutTx for a new signature once
+  // TradeStatus.depositTimeout reads RECLAIMED, so the Deposit Tx can never confirm.
   REASON_DEPOSIT_TIMED_OUT = 46;
+  // FAILED_PRECONDITION, retryable: SignCustomPayoutTx for a new signature while
+  // TradeStatus.depositTimeout reads RECLAIMING. The retries end: the Deposit Tx confirms after
+  // all and the same request signs, or the reclaim is final and the answer is DEPOSIT_TIMED_OUT.
+  REASON_DEPOSIT_RECLAIMING = 47;
 }

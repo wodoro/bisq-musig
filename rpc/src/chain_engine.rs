@@ -375,6 +375,43 @@ struct Registry {
     refusals: BTreeMap<Txid, Refusal>,
     /// Restored entries to submit at the next sync, without waiting for a new block.
     resubmit_due: bool,
+    /// The outcome of each tx's last submission in this run, until its spend is final or the tx
+    /// is forgotten. A tx dropped as invalid keeps its entry, which tells why it went.
+    last_sends: BTreeMap<Txid, SendOutcome>,
+}
+
+/// What the last submission of a tx tells of it, for a status (RD-20).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SendOutcome {
+    /// A node took it, knew it already, or a peer was handed it.
+    Sent,
+    /// A node refused it: a conflict, spent or unknown inputs, a fee too low, or invalid.
+    Refused,
+    /// Not known: a lock not met yet, a transport error or a timeout.
+    Unknown,
+}
+
+#[expect(
+    clippy::match_same_arms,
+    reason = "every variant is named, so that only one added later reaches the wildcard"
+)]
+impl SendOutcome {
+    pub(crate) const fn of(outcome: &BroadcastOutcome) -> Self {
+        match outcome {
+            BroadcastOutcome::Accepted
+            | BroadcastOutcome::AlreadyInMempool
+            | BroadcastOutcome::AlreadyConfirmed
+            | BroadcastOutcome::Relayed => Self::Sent,
+            BroadcastOutcome::FeeTooLow
+            | BroadcastOutcome::Conflict
+            | BroadcastOutcome::MissingInputs
+            | BroadcastOutcome::PackagesUnsupported
+            | BroadcastOutcome::Invalid(_) => Self::Refused,
+            BroadcastOutcome::NotYetValid { .. } | BroadcastOutcome::Unknown(_) => Self::Unknown,
+            // `BroadcastOutcome` is `#[non_exhaustive]`: a later variant claims nothing.
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// A queued tx that no node took at the last `blocks` resubmissions in a row: it was refused, or
@@ -540,6 +577,15 @@ impl ChainEngine {
         }
     }
 
+    /// The Custom Payout txid registered for `trade_id`.
+    #[cfg(test)]
+    pub(crate) fn custom_payout_of(&self, trade_id: &str) -> Option<Txid> {
+        self.registry()
+            .trades
+            .get(trade_id)
+            .and_then(|trade| trade.txids.custom_payout)
+    }
+
     fn status_sender(&self, trade_id: &str) -> watch::Sender<Option<TradeChainStatus>> {
         let mut statuses = self.statuses.lock().unwrap_or_else(PoisonError::into_inner);
         statuses
@@ -682,9 +728,27 @@ impl ChainEngine {
         Ok(())
     }
 
+    /// Records the outcome of a submission of `txid` made outside the engine, such as a closing
+    /// tx that the trade wallet sent. An unknown outcome keeps a known one: a timeout says
+    /// nothing about what a node did with the tx before.
+    pub(crate) fn note_send(&self, txid: Txid, outcome: SendOutcome) {
+        let mut registry = self.registry();
+        let known = registry.last_sends.get(&txid).copied();
+        if outcome != SendOutcome::Unknown || known.is_none() {
+            registry.last_sends.insert(txid, outcome);
+        }
+    }
+
+    /// The outcome of the last submission of `txid` in this run, by the engine or one noted with
+    /// [`Self::note_send`]; `None` before any, after a restart, and once its spend is final.
+    pub(crate) fn last_send(&self, txid: Txid) -> Option<SendOutcome> {
+        self.registry().last_sends.get(&txid).copied()
+    }
+
     /// Takes a tx out of the outbox, as one the network refused for good.
     pub fn forget(&self, txid: Txid) {
         self.outbox.remove(txid);
+        self.registry().last_sends.remove(&txid);
     }
 
     /// Puts `entry` into the outbox, then submits it (write-ahead, D8): a crash between the
@@ -707,6 +771,7 @@ impl ChainEngine {
         )
         .await;
         info!(trade_id = entry.trade_id, %txid, ?submitted, "Broadcast.");
+        self.note_send(txid, SendOutcome::of(&submitted.outcome));
         self.drop_if_invalid(&entry, &submitted.outcome);
         Ok(submitted)
     }
@@ -887,7 +952,10 @@ impl ChainEngine {
                 |fact| matches!(fact, WatchFact::Seen(f) | WatchFact::Final(f) if f.txid == txid),
             );
             match own_spend.or_else(|| watcher.fact(&WatchKey::Txid(txid))) {
-                Some(WatchFact::Final(_)) => self.outbox.remove(txid),
+                Some(WatchFact::Final(_)) => {
+                    self.outbox.remove(txid);
+                    self.registry().last_sends.remove(&txid);
+                }
                 Some(WatchFact::Seen(_)) => {
                     self.registry().refusals.remove(&txid);
                 }
@@ -909,6 +977,7 @@ impl ChainEngine {
                     warn!(trade_id = entry.trade_id, %txid, ?outcome, "Resubmission refused.");
                 }
                 self.count_refusal(entry, &outcome);
+                self.note_send(entry.txid(), SendOutcome::of(&outcome));
                 self.drop_if_invalid(entry, &outcome);
             }
         }

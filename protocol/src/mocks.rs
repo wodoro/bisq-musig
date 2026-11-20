@@ -4,7 +4,7 @@ use bdk_wallet::bitcoin::taproot::Signature;
 use bdk_wallet::bitcoin::transaction::Version;
 use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Sequence, TapSighashType,
-    Transaction, TxIn, TxOut, VarInt, Weight, Witness, XOnlyPublicKey, absolute, psbt,
+    Transaction, TxIn, TxOut, Txid, VarInt, Weight, Witness, XOnlyPublicKey, absolute, psbt,
 };
 use bdk_wallet::miniscript::descriptor::TapTree;
 use musig2::secp::Scalar;
@@ -208,6 +208,11 @@ impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWallet
         Err(WalletErrorKind::Generic(
             "MockTradeWallet builds no CPFP child: use a test wallet with coins".into(),
         ))
+    }
+
+    /// The mock records no txs, so there is nothing to forget.
+    fn forget_conflicted_tx(&mut self, _txid: Txid) -> wallet::error::Result<()> {
+        Ok(())
     }
 
     fn build_reclaim_tx(

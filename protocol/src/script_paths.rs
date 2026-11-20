@@ -69,7 +69,10 @@ fn single_path_merkle_root(script: ScriptBuf) -> Result<TapNodeHash> {
         .root_hash())
 }
 
-fn multisig_script(buyer_pub_key: &XOnlyPublicKey, seller_pub_key: &XOnlyPublicKey) -> ScriptBuf {
+pub(crate) fn multisig_script(
+    buyer_pub_key: &XOnlyPublicKey,
+    seller_pub_key: &XOnlyPublicKey,
+) -> ScriptBuf {
     // Comes from miniscript policy: format!("and(pk({buyer_pub_key}),pk({seller_pub_key}))")
     // which compiles to miniscript: format!("and_v(v:pk({buyer_pub_key}),pk({seller_pub_key}))")
     script::Builder::new()

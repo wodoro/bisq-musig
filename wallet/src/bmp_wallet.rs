@@ -1760,6 +1760,20 @@ impl ProtocolWalletApi for BMPWallet {
         Ok(child)
     }
 
+    /// Abandons `txid` in every graph, as [`Self::abandon_transaction`] does, and saves that.
+    fn forget_conflicted_tx(&mut self, txid: Txid) -> Result<()> {
+        match self.abandon_transaction(txid) {
+            Ok(forgotten) => {
+                if !forgotten.is_empty() {
+                    tracing::warn!(%txid, ?forgotten, "A competing spend confirmed: tx no longer pending.");
+                }
+                Ok(())
+            }
+            Err(WalletErrorKind::TransactionNotFound(_)) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// From the HD wallet's coins and those of imported keys, such as an earlier trade's payout
     /// that funded the deposit; the change address it reveals is persisted.
     fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction> {

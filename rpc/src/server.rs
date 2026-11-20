@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_wallet::bitcoin::hashes::Hash as _;
-use bdk_wallet::bitcoin::{Amount, FeeRate, Network, Psbt, Transaction, Txid, consensus};
+use bdk_wallet::bitcoin::{Amount, FeeRate, Network, Psbt, Transaction, Txid, Weight, consensus};
 use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::serde_json;
 use chain::observe::Submission;
@@ -16,6 +16,7 @@ use drop_stream::DropStreamExt as _;
 use futures_util::stream::{self, BoxStream, Stream, StreamExt as _, TryStream, TryStreamExt as _};
 use prost::Message;
 use protocol::chain_watch::{Party, SpendClass, WatchedOutput};
+use protocol::custom_payout;
 use protocol::fees::{self, BumpInput, FeeRateRange};
 use protocol::state::{ClosureType, TradeErrorState, TradeState};
 use protocol::timelocks::TimelockParams;
@@ -30,8 +31,10 @@ use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::bmp_wallet_service::{BroadcastRejected, status_from};
-use crate::chain_driver::{ChainDriver, deposit_timeout, swap_due_tip};
-use crate::chain_engine::{ChainEngine, OutboxEntry, Submitted, TradeChainStatus};
+use crate::chain_driver::{ChainDriver, custom_payout_send_state, deposit_timeout, swap_due_tip};
+use crate::chain_engine::{
+    ChainEngine, OutboxEntry, STALE_ALERT, SendOutcome, Submitted, TradeChainStatus,
+};
 use crate::durable_trades::DurableTrades;
 use crate::error::{self, DaemonError, Outcome, Reason};
 use crate::fee_estimate::{FeeEstimate, FeeEstimator};
@@ -39,15 +42,15 @@ use crate::pb::convert::{CheckInSignedRange as _, SentNonceShares, TryProtoInto}
 pub use crate::pb::musigrpc::musig_server::MusigServer;
 use crate::pb::musigrpc::{
     BumpFeeRequest, BumpFeeResponse, CloseTradeRequest, CloseTradeResponse,
-    CustomCloseTradeRequest, CustomCloseTradeResponse, CustomPayoutPsbt, CustomPayoutPsbtRequest,
-    DepositPsbt, DepositTxSignatureRequest, FeeRateBounds, FeeRateNegotiation,
-    GetTradeStatusRequest, NonceSharesMessage, NonceSharesRequest, PartialSignaturesMessage,
-    PartialSignaturesRequest, PubKeySharesRequest, PubKeySharesResponse, PublishDepositTxRequest,
-    PublishWarningTxRequest, PublishWarningTxResponse, SetFeeRateEstimateRequest,
-    SetFeeRateEstimateResponse, SubscribeTradeChainStatusRequest,
-    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, SwapTxSignatureResponse,
-    TradeChainStatus as TradeChainStatusProto, TradeOutputSpend, TradeStatus, TxConfirmationStatus,
-    TxKind, musig_server,
+    CustomCloseTradeRequest, CustomCloseTradeResponse, CustomPayoutPreview, CustomPayoutPsbt,
+    CustomPayoutPsbtRequest, CustomPayoutStatus, DepositPsbt, DepositTxSignatureRequest,
+    FeeRateBounds, FeeRateNegotiation, GetTradeStatusRequest, NonceSharesMessage,
+    NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest, PubKeySharesRequest,
+    PubKeySharesResponse, PublishDepositTxRequest, PublishWarningTxRequest,
+    PublishWarningTxResponse, SetFeeRateEstimateRequest, SetFeeRateEstimateResponse,
+    SubscribeTradeChainStatusRequest, SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest,
+    SwapTxSignatureResponse, TradeChainStatus as TradeChainStatusProto, TradeOutputSpend,
+    TradeStatus, TxConfirmationStatus, TxKind, musig_server,
 };
 pub use crate::pb::walletrpc::wallet_server::WalletServer;
 use crate::pb::walletrpc::{
@@ -265,6 +268,14 @@ impl MusigImpl {
             .map_err(|e| outbox_failure(trade_id, &e))
     }
 
+    /// The node's relay floor, if there is a chain engine and it knows one.
+    async fn relay_floor(&self) -> Option<FeeRate> {
+        match &self.chain_engine {
+            Some(engine) => engine.relay_floor().await,
+            None => None,
+        }
+    }
+
     fn trade_wallet(&self) -> Result<&Arc<dyn TradeWallet>> {
         let trade_wallet = self.trade_wallet.as_ref().ok_or_else(|| {
             error::status(
@@ -458,6 +469,14 @@ async fn broadcast_trade_tx(
     }
     let published = trade_wallet.publish(tx).await;
     let refused = matches!(&published, Err(e) if e.downcast_ref::<BroadcastRejected>().is_some());
+    if let Some(engine) = chain_engine {
+        let outcome = match &published {
+            Ok(_) => SendOutcome::Sent,
+            Err(_) if refused => SendOutcome::Refused,
+            Err(_) => SendOutcome::Unknown,
+        };
+        engine.note_send(entry.txid(), outcome);
+    }
     if let (true, Some(engine), true) = (refused, engine, forget_if_refused) {
         engine.forget(entry.txid());
     }
@@ -774,8 +793,9 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   prepared tx fee floor (`protocol::fees::FEE_RATE_FLOOR`);
 /// - a chain engine watches every open trade on the default compact-filter backend (ADR-0005 D3
 ///   (a)), not only behind `--chain-watch` on a Bitcoin Core node, and that backend gives
-///   `PublishWarningTx` a relay floor, or the maintainers decide on a static one: without a floor
-///   the step refuses every Warning Tx (`CHAIN_BACKEND_UNAVAILABLE`, WP-04b);
+///   `PublishWarningTx` and `SignCustomPayoutTx` a relay floor, or the maintainers decide on a
+///   static one: without a floor the steps refuse every Warning Tx and every new custom payout
+///   signature (`CHAIN_BACKEND_UNAVAILABLE`, WP-04b, ADR-0006 D4);
 /// - the Redirect reserve of ADR-0003 D4 (e) is proven on the default compact-filter backend: the
 ///   reserve child confirms through `submitpackage` on a Bitcoin Core node (INV-0003-11), and a
 ///   Core node takes the chain driver's replacement of that child while its parent is in the
@@ -799,6 +819,16 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   ADR calls fund-safe without it); and a daemon without a chain engine pays and holds no
 ///   reserve, as nothing would spend or release it, while a hold taken under an engine stays until
 ///   a daemon with one opens the store again;
+/// - the custom payout of ADR-0006 is run past the maintainers and bisq2 (WP-12e, WP-14): a daemon
+///   without a chain engine signs it without seeing the Deposit Tx confirmed or BP and SP unspent
+///   (D1), as it has no chain view; the fee rate is the request's, within the floor, the cap, the
+///   presigned budget and the node's relay floor, not the prepared rate of D3 (RP-17, ADR-0006
+///   amendment), so both clients must send the same one or their txids differ, and nothing binds it
+///   to the live fee estimate (ADR-0006 Open point 10); the peer's PSBT is verified against our own
+///   signed PSBT only, and a trader that never calls `CustomCloseTrade` closes at one confirmation,
+///   with no alert while the payout is unconfirmed past the warning lock (D5 residual risk); and no
+///   RPC lets an arbitrator see a trade's chain (`GetTxStatus`, ADR-0005 D9, ADR-0006 D9), whose
+///   gate stays closed;
 /// - the Swap Tx's CPFP child is bumped again as the market moves, by the chain driver or by
 ///   `BumpFee` (which needs a Swap Tx kind, a proto addition for the bisq2 sync), or the
 ///   maintainers accept the residual (ADR-0002 D4): today the driver builds the child once, at the
@@ -1248,6 +1278,21 @@ impl musig_server::Musig for MusigImpl {
                             .to_owned(),
                         swap_due_tip: swap_due_tip(&trade_model, chain.as_ref()),
                         trade_id,
+                        custom_payout: trade_model.custom_payout().map(
+                            |(tx, fee_rate, finalized)| CustomPayoutStatus {
+                                tx_id: tx.compute_txid().to_string(),
+                                buyers_payout_amount_including_fee: output_sats(tx, 0),
+                                sellers_payout_amount_including_fee: output_sats(tx, 1),
+                                fee_rate: fee_rate.to_sat_per_kwu(),
+                                finalized,
+                                send_state: custom_payout_send_state(
+                                    &trade_model,
+                                    chain.as_ref(),
+                                    engine.as_deref(),
+                                )
+                                .to_owned(),
+                            },
+                        ),
                     })
                 })
                 .await;
@@ -1622,55 +1667,254 @@ impl musig_server::Musig for MusigImpl {
     }
 
     #[instrument(skip_all)]
+    async fn preview_custom_payout_tx(
+        &self,
+        request: Request<CustomPayoutPsbtRequest>,
+    ) -> Result<Response<CustomPayoutPreview>> {
+        handle_request_async(request, |request| async move {
+            self.trades_ready().await?;
+            let trade_model = self.trade_model(&request.trade_id)?;
+            let relay_floor = self.relay_floor().await;
+            // Off the async workers, as a step may hold the trade during wallet work.
+            run_blocking(move || {
+                let (seller_amount, fee_rate) = custom_payout_values(&request)?;
+                let (tx, fee, weight) = lock_trade_model(&trade_model)?
+                    .preview_custom_payout(seller_amount, fee_rate)?;
+                if let Some(floor) = relay_floor {
+                    check_custom_payout_relay_floor(fee, weight, floor)?;
+                }
+                Ok(CustomPayoutPreview {
+                    tx_id: tx.compute_txid().to_string(),
+                    buyers_payout_amount_including_fee: output_sats(&tx, 0),
+                    sellers_payout_amount_including_fee: output_sats(&tx, 1),
+                    fee: fee.to_sat(),
+                })
+            })
+            .await
+        })
+        .await
+    }
+
+    #[instrument(skip_all)]
     async fn sign_custom_payout_tx(
         &self,
         request: Request<CustomPayoutPsbtRequest>,
     ) -> Result<Response<CustomPayoutPsbt>> {
+        let engine = self.chain_engine.clone();
+        // Read before the wallet and the trade are locked, as for `PublishWarningTx`.
+        let relay_floor = self.relay_floor().await;
         self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
-            trade_model.set_sellers_custom_payout_amount_excluding_fee(
-                Amount::from_sat(request.sellers_payout_amount_excluding_fee.check_in_signed_range()?))?;
-            trade_model.set_custom_payout_tx_fee_rate(
-                FeeRate::from_sat_per_kwu(request.fee_rate.check_in_signed_range()?))?;
-            trade_model.compute_custom_payout_tx()?;
-            trade_model.sign_custom_payout_psbt(wallet)?;
-            let psbt = trade_model.custom_payout_psbt()?;
-
+            let (seller_amount, fee_rate) = custom_payout_values(&request)?;
+            // The stored PSBT, after a restart too, as the step store keeps responses in memory.
+            // A replay is never refused for a floor that rose since: it signs nothing.
+            let psbt =
+                if let Some(psbt) = trade_model.custom_payout_replay(seller_amount, fee_rate)? {
+                    psbt
+                } else {
+                    if let Some(engine) = &engine {
+                        let status = engine.subscribe(&request.trade_id).borrow().clone();
+                        let queued = engine.queued_for(&request.trade_id);
+                        let timed_out = deposit_timeout(trade_model, status.as_ref(), &queued);
+                        check_custom_payout_inputs(status.as_ref(), timed_out)?;
+                        // Without a floor nothing tells that the node takes the payout, as for
+                        // `PublishWarningTx`; a daemon without an engine has none to ask.
+                        let floor = relay_floor.ok_or_else(|| {
+                            error::status(
+                                Reason::ChainBackendUnavailable,
+                                "the node gave no relay floor for the Custom Payout Tx",
+                            )
+                        })?;
+                        let (_, fee, weight) =
+                            trade_model.preview_custom_payout(seller_amount, fee_rate)?;
+                        check_custom_payout_relay_floor(fee, weight, floor)?;
+                    }
+                    trade_model.sign_custom_payout(seller_amount, fee_rate, wallet)?
+                };
+            let txid = psbt.unsigned_tx.compute_txid();
+            if let Some(engine) = &engine {
+                // The engine knows the payout by its txid from its first signature on, so that
+                // the peer's finalization is classified at once.
+                engine.set_custom_payout(&request.trade_id, txid);
+            }
             Ok(CustomPayoutPsbt {
                 psbt: psbt.serialize(),
-                tx_id: psbt.unsigned_tx.compute_txid().to_string(),
-                buyers_payout_amount_including_fee: psbt.unsigned_tx.output[0].value.to_sat(),
-                sellers_payout_amount_including_fee: psbt.unsigned_tx.output[1].value.to_sat(),
+                tx_id: txid.to_string(),
+                buyers_payout_amount_including_fee: output_sats(&psbt.unsigned_tx, 0),
+                sellers_payout_amount_including_fee: output_sats(&psbt.unsigned_tx, 1),
             })
-        }).await
+        })
+        .await
     }
 
+    /// ADR-0006 D5 in three parts. The step verifies the peer's signatures, stores the signed tx
+    /// and queues it; it signs nothing, so the wallet is not locked, and nothing of the peer's
+    /// PSBT reaches it. The broadcast follows on every call, a replayed one included. The trade
+    /// closes only once the tx reached the network or is known to it: a failed broadcast leaves
+    /// it in `CustomPayoutSigned`, where the retry, or the payout's first confirmation, closes it.
+    ///
+    /// Before the step, the network gate of every step that sends a trade tx, and the peer's PSBT
+    /// in full: the step's replay digest leaves out what the step does not use, so without this
+    /// a tampered PSBT would get an earlier success within a run and a refusal after a restart.
     #[instrument(skip_all)]
     async fn custom_close_trade(
         &self,
         request: Request<CustomCloseTradeRequest>,
     ) -> Result<Response<CustomCloseTradeResponse>> {
         let trade_id = request.get_ref().trade_id.clone();
+        self.trades_ready().await?;
+        self.trade_wallet()?;
+        // A degraded trade is refused as the step refuses it, whatever the PSBT holds.
+        refuse_if_degraded(&self.durable, &trade_id)?;
+        let trade_model = self.trade_model(&trade_id)?;
+        let peers_psbt = request.get_ref().peers_custom_payout_psbt.clone();
+        run_blocking(move || {
+            let peers_psbt =
+                custom_payout::parse_peer_psbt(&peers_psbt).map_err(ProtocolErrorKind::from)?;
+            lock_trade_model(&trade_model)?.check_peers_custom_payout_psbt(&peers_psbt)?;
+            Ok(())
+        })
+        .await?;
         let engine = self.chain_engine.clone();
-        let response = self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
-            let peers_psbt = request.peers_custom_payout_psbt.try_proto_into()?;
-            trade_model.combine_custom_payout_psbts(peers_psbt)?;
-            // Sign custom payout PSBT again to finalize it:
-            trade_model.sign_custom_payout_psbt(wallet)?;
-            trade_model.close_trade(ClosureType::Custom, wallet)?;
-            let custom_payout_tx = trade_model.signed_custom_payout_tx()?;
-            if let Some(engine) = &engine {
-                engine.set_custom_payout(&request.trade_id, custom_payout_tx.compute_txid());
-            }
-            Self::queue_closing_tx(engine.as_deref(), &request.trade_id, &custom_payout_tx)?;
-
-            Ok(CustomCloseTradeResponse { custom_payout_tx: consensus::serialize(&custom_payout_tx) })
-        }).await?;
-        // As for the forced close: broadcast after the step, again on every retry.
-        let custom_payout_tx = decode_own_tx(&response.get_ref().custom_payout_tx)?;
-        self.broadcast_closing_tx(trade_id, custom_payout_tx)
+        let durable = Arc::clone(&self.durable);
+        let response = self
+            .handle_musig_request(request, move |request, trade_model| {
+                let peers_psbt = custom_payout::parse_peer_psbt(&request.peers_custom_payout_psbt)
+                    .map_err(ProtocolErrorKind::from)?;
+                let tx = trade_model.finalize_custom_payout(&peers_psbt)?;
+                if let Some(engine) = &engine {
+                    engine.set_custom_payout(&request.trade_id, tx.compute_txid());
+                }
+                // Stored before it is queued, and queued before it is sent (ADR-0005 D8): a
+                // request cancelled after the step leaves a tx that the engine resubmits.
+                durable.commit(trade_model)?;
+                Self::queue_closing_tx(engine.as_deref(), &request.trade_id, &tx)?;
+                Ok(CustomCloseTradeResponse {
+                    custom_payout_tx: consensus::serialize(&tx),
+                })
+            })
             .await?;
+        let custom_payout_tx = decode_own_tx(&response.get_ref().custom_payout_tx)?;
+        self.broadcast_closing_tx(trade_id.clone(), custom_payout_tx)
+            .await?;
+        let trade_model = self.trade_model(&trade_id)?;
+        let durable = Arc::clone(&self.durable);
+        run_blocking(move || {
+            let mut trade_model = lock_trade_model(&trade_model)?;
+            if trade_model.close_with_custom_payout()? {
+                durable.finish(&mut trade_model, Ok(()))?;
+            }
+            Ok(())
+        })
+        .await?;
         Ok(response)
     }
+}
+
+/// The seller amount and fee rate of a custom payout request.
+fn custom_payout_values(request: &CustomPayoutPsbtRequest) -> Result<(Amount, FeeRate)> {
+    Ok((
+        Amount::from_sat(
+            request
+                .sellers_payout_amount_excluding_fee
+                .check_in_signed_range()?,
+        ),
+        FeeRate::from_sat_per_kwu(request.fee_rate.check_in_signed_range()?),
+    ))
+}
+
+/// The value of output `index` of one of our own custom payout txs, which has two.
+fn output_sats(tx: &Transaction, index: usize) -> u64 {
+    tx.output.get(index).map_or(0, |o| o.value.to_sat())
+}
+
+/// Refuses a new custom payout signature unless the chain engine has seen the Deposit Tx in a
+/// block and neither deposit payout spent nor the deposit conflicted (ADR-0006 D1): a signature
+/// leaves for good, and over spent inputs no payout can confirm. A status the engine marked
+/// stale is no evidence either way. The check reads the engine's last sync: a spend that lands
+/// between it and the signature is not seen, and the signature is then useless, not unsafe, as
+/// the driver answers the peer's Warning Tx as for any signed trade.
+///
+/// `deposit_timeout` is the trade's `TradeStatus.depositTimeout`. While it reads `RECLAIMING`
+/// the daemon reclaims our deposit inputs (ADR-0005 D7), but the Deposit Tx, which the peer
+/// holds, may still confirm: `DEPOSIT_RECLAIMING`, retryable. Once it reads `RECLAIMED` the
+/// deposit can never confirm: `DEPOSIT_TIMED_OUT`, permanent, as `PublishDepositTx` answers. A
+/// deposit input that another tx spent is `INPUTS_SPENT` whether or not the Deposit Tx is in a
+/// block, as it then can never be.
+pub(crate) fn check_custom_payout_inputs(
+    status: Option<&TradeChainStatus>,
+    deposit_timeout: &str,
+) -> Result<()> {
+    let not_yet = |why: &str| Err(error::status(Reason::TxNotYetValid, why));
+    let Some(status) = status else {
+        return not_yet("the chain engine has not synced this trade yet");
+    };
+    if status.alerts.iter().any(|alert| alert == STALE_ALERT) {
+        return Err(error::status(
+            Reason::ChainBackendUnavailable,
+            "the chain source is not answering, so the payout's inputs may be spent",
+        ));
+    }
+    match deposit_timeout {
+        "" => {}
+        "RECLAIMED" => {
+            return Err(error::status(
+                Reason::DepositTimedOut,
+                "the deposit timed out: its inputs are reclaimed for good",
+            ));
+        }
+        _ => {
+            return Err(error::status(
+                Reason::DepositReclaiming,
+                format!(
+                    "the deposit timed out ({deposit_timeout}): its inputs are being reclaimed, \
+                     unless the Deposit Tx confirms first"
+                ),
+            ));
+        }
+    }
+    let taken = status.spends.iter().find(|spend| {
+        matches!(
+            spend.watched,
+            WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout
+        ) || spend.class == SpendClass::DepositConflicted
+    });
+    match taken {
+        Some(spend) => Err(error::status(
+            Reason::InputsSpent,
+            format!(
+                "a {} spend took an input of the Custom Payout Tx",
+                spend_class_name(spend.class)
+            ),
+        )),
+        None if status.deposit.block_height.is_none() => not_yet("the Deposit Tx is not confirmed"),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a new custom payout signature, and its preview, whose fee is below what the node's
+/// relay floor, which holds its mempool minimum, asks of a tx of `weight`: the node would not
+/// take the tx, and a signature leaves for good (ADR-0006 D4). A node prices the virtual size
+/// rounded up, so a rate just at the floor can pay a satoshi too little.
+fn check_custom_payout_relay_floor(
+    fee: Amount,
+    weight: Weight,
+    relay_floor: FeeRate,
+) -> Result<()> {
+    let vsize = weight.to_vbytes_ceil();
+    let needed = relay_floor.fee_vb(vsize);
+    if needed.is_some_and(|needed| fee >= needed) {
+        return Ok(());
+    }
+    Err(DaemonError::new(
+        Reason::FeeTooLow,
+        format!(
+            "the fee of {} sat is below the node's relay floor of {} sat/kwu for {vsize} vB",
+            fee.to_sat(),
+            relay_floor.to_sat_per_kwu()
+        ),
+    )
+    .with_field("feeRate")
+    .into())
 }
 
 /// The engine's snapshots of a trade's chain status, the latest at once, then one per sync that
@@ -1874,12 +2118,18 @@ pub struct WalletImpl {
 #[tonic::async_trait]
 impl wallet_server::Wallet for WalletImpl {
     #[instrument(skip_all)]
-    async fn wallet_balance(&self, request: Request<WalletBalanceRequest>) -> Result<Response<WalletBalanceResponse>> {
+    async fn wallet_balance(
+        &self,
+        request: Request<WalletBalanceRequest>,
+    ) -> Result<Response<WalletBalanceResponse>> {
         handle_request(request, |_request| Ok(self.wallet_service.balance().into()))
     }
 
     #[instrument(skip_all)]
-    async fn new_address(&self, request: Request<NewAddressRequest>) -> Result<Response<NewAddressResponse>> {
+    async fn new_address(
+        &self,
+        request: Request<NewAddressRequest>,
+    ) -> Result<Response<NewAddressResponse>> {
         handle_request(request, |_request| {
             let address = self.wallet_service.reveal_next_address();
 
@@ -1891,9 +2141,15 @@ impl wallet_server::Wallet for WalletImpl {
     }
 
     #[instrument(skip_all)]
-    async fn list_unspent(&self, request: Request<ListUnspentRequest>) -> Result<Response<ListUnspentResponse>> {
+    async fn list_unspent(
+        &self,
+        request: Request<ListUnspentRequest>,
+    ) -> Result<Response<ListUnspentResponse>> {
         handle_request(request, |_request| {
-            let utxos: Vec<_> = self.wallet_service.list_unspent().into_iter()
+            let utxos: Vec<_> = self
+                .wallet_service
+                .list_unspent()
+                .into_iter()
                 .map(Into::into)
                 .collect();
 
@@ -1910,8 +2166,10 @@ impl wallet_server::Wallet for WalletImpl {
     ) -> Result<Response<Self::RegisterConfidenceNtfnStream>> {
         handle_request(request, move |request| {
             let txid = request.tx_id.try_proto_into()?;
-            let conf_events = self.wallet_service.get_tx_confidence_stream(txid)
-                .map(|o| Ok(o.map_or_default(Into::into)))
+            let conf_events = self
+                .wallet_service
+                .get_tx_confidence_stream(txid)
+                .map(|o| Ok(o.map(Into::into).unwrap_or_default()))
                 .box_traced();
 
             Ok(conf_events)
@@ -3245,6 +3503,150 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one scenario: the driver's close, then the late G before and after a restart"
+    )]
+    async fn a_late_g_after_the_drivers_own_forced_close_is_illegal_state_and_stays_forced() {
+        // RP-29, WP-06c decision 5, which bisq2 WP-12e relies on: once the chain driver sent the
+        // seller's due Swap Tx and closed the trade Forced, the buyer's late G gets ILLEGAL_STATE,
+        // permanent, the same on a repeat and after a restart, and the trade stays Forced. The
+        // share is kept all the same (a received secret is committed before the transition is
+        // tried, ADR-0004 D3), as the Swap Tx no longer needs it.
+        use crate::protocol::trade_tests::{Trade, trade_with_signed_swap_tx};
+        let mut trade = trade_with_signed_swap_tx().unwrap();
+        trade.seller.model.set_seller_ready_to_release().unwrap();
+        let f = *trade
+            .seller
+            .model
+            .my_private_key_share_for_peer_output()
+            .unwrap();
+        Trade::close_with(&mut trade.buyer, f).unwrap();
+        let g = trade
+            .buyer
+            .model
+            .my_private_key_share_for_peer_output()
+            .unwrap()
+            .serialize()
+            .to_vec();
+        let deposit_tx = trade
+            .buyer
+            .model
+            .signed_deposit_tx_with(trade.seller.model.deposit_psbt().unwrap().clone())
+            .unwrap();
+        let mut seller = trade.seller;
+        let trade_id = seller.model.trade_id().to_owned();
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            Arc::clone(&chain) as _,
+            Arc::new(MemoryOutbox::default()),
+            0,
+        ));
+        engine.track(&trade_id, seller.model.tracked_trade(0).unwrap());
+        chain.mine_with(vec![deposit_tx]);
+        seller.model.record_release_tip(chain.tip().height);
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(seller.model));
+        let driver = ChainDriver {
+            engine: Arc::clone(&engine),
+            trade_models: Arc::clone(&trade_models),
+            trade_wallet: None,
+            durable: Arc::default(),
+            fee_estimator: Arc::default(),
+            memory: crate::chain_driver::DriverMemory::default(),
+        };
+        driver.sync_once().await.unwrap();
+        assert!(chain.submissions().is_empty(), "not due yet");
+        chain.mine();
+        driver.sync_once().await.unwrap();
+        // J9-S-5: the close is the driver's own send of the due Swap Tx, no CloseTrade's: the one
+        // tx sent is the one that reveals the seller's share to the buyer, and it is queued.
+        let sent: Vec<_> = chain
+            .submissions()
+            .iter()
+            .map(|s| s.main_tx().clone())
+            .collect();
+        let [swap_tx] = sent.as_slice() else {
+            panic!("one tx sent: {sent:?}");
+        };
+        assert!(
+            trade.buyer.model.reveals_sellers_share(swap_tx),
+            "the Swap Tx"
+        );
+        assert!(
+            engine.is_queued(swap_tx.compute_txid()),
+            "the driver queued the Swap Tx"
+        );
+        let musig = MusigImpl {
+            trade_models,
+            steps: Arc::default(),
+            trade_wallet: Some(Arc::new(TestTradeWallet::new(seller.wallet))),
+            chain_engine: Some(engine),
+            durable: Arc::default(),
+            fee_estimator: Arc::default(),
+        };
+        assert_eq!(
+            state_of(&musig),
+            TradeState::TradeClosed(ClosureType::Forced),
+            "the driver's own close"
+        );
+        let late_g = || {
+            Request::new(CloseTradeRequest {
+                trade_id: trade_id.clone(),
+                my_output_peers_prv_key_share: Some(g.clone()),
+                ..CloseTradeRequest::default()
+            })
+        };
+        let (restarted, _) = {
+            for call in ["first", "repeat"] {
+                let refused = musig.close_trade(late_g()).await.expect_err(call);
+                assert_eq!(
+                    refusal(&refused),
+                    (Reason::IllegalState, Outcome::NotAppliedPermanent, None),
+                    "{call}: {refused}"
+                );
+                assert_eq!(
+                    state_of(&musig),
+                    TradeState::TradeClosed(ClosureType::Forced),
+                    "{call}"
+                );
+            }
+            let model = musig.trade_model(&trade_id).unwrap();
+            assert!(
+                model
+                    .lock()
+                    .unwrap()
+                    .peer_private_key_share_for_my_output()
+                    .is_some()
+            );
+            restarted(&musig, &trade_id)
+        };
+        let refused = restarted
+            .close_trade(late_g())
+            .await
+            .expect_err("after a restart");
+        assert_eq!(
+            refusal(&refused),
+            (Reason::IllegalState, Outcome::NotAppliedPermanent, None),
+            "after a restart: {refused}"
+        );
+        assert_eq!(
+            state_of(&restarted),
+            TradeState::TradeClosed(ClosureType::Forced)
+        );
+        let model = restarted.trade_model(&trade_id).unwrap();
+        assert!(
+            model
+                .lock()
+                .unwrap()
+                .peer_private_key_share_for_my_output()
+                .is_some(),
+            "the share survived the record"
+        );
+    }
+
+    #[tokio::test]
     async fn a_forced_close_queues_the_swap_tx_as_it_closes_and_a_retry_publishes_it() {
         // INV-0005-11 on the handler: the state change and the queue entry are one step.
         let (musig, engine, outbox) = seller_ready_to_close(true);
@@ -3629,6 +4031,58 @@ mod tests {
         );
         assert_eq!(chain.submissions(), vec![single]);
         assert_eq!(state_of(&musig), TradeState::SellersWarning);
+    }
+
+    #[tokio::test]
+    async fn a_trader_whose_peer_stalls_after_both_signed_a_custom_payout_posts_its_warning() {
+        // DR-02, ADR-0006 D6: nothing automatic follows a stalled custom payout, and the own
+        // Warning Tx stays the way out of `CustomPayoutSigned`. Once posted, the trade takes no
+        // custom close and signs no other payout; the signed one only replays (ADR-0009 D4).
+        let (musig, chain, _) = seller_to_post_a_warning(Some(kwu(1_000)), SPARE).await;
+        // Above the relay floor, which 1,000 sat/kwu misses (see the D1 test below).
+        let signed = musig
+            .sign_custom_payout_tx(custom_payout_request("SellerAsTaker", 100_000, 1_100))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(state_of(&musig), TradeState::CustomPayoutSigned);
+        assert_eq!(
+            chain.submissions(),
+            vec![],
+            "nothing is sent while the peer stalls"
+        );
+        musig.publish_warning_tx(publish_warning()).await.unwrap();
+        assert_eq!(state_of(&musig), TradeState::SellersWarning);
+        let refused = musig
+            .custom_close_trade(custom_close("SellerAsTaker", &signed.psbt))
+            .await
+            .expect_err("our Warning Tx is out");
+        assert_eq!(reason_of(&refused), Reason::IllegalState, "{refused}");
+        let replayed = musig
+            .sign_custom_payout_tx(custom_payout_request("SellerAsTaker", 100_000, 1_100))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(replayed, signed);
+        let refused = musig
+            .sign_custom_payout_tx(custom_payout_request("SellerAsTaker", 120_000, 1_100))
+            .await
+            .expect_err("our Warning Tx is out");
+        assert_eq!(reason_of(&refused), Reason::ConflictingReplay, "{refused}");
+        assert_eq!(state_of(&musig), TradeState::SellersWarning);
+        // The same answers after a restart, from the record, with no step stored.
+        let (restarted, _) = restarted(&musig, "SellerAsTaker");
+        let replayed = restarted
+            .sign_custom_payout_tx(custom_payout_request("SellerAsTaker", 100_000, 1_100))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(replayed, signed);
+        let refused = restarted
+            .sign_custom_payout_tx(custom_payout_request("SellerAsTaker", 120_000, 1_100))
+            .await
+            .expect_err("other values");
+        assert_eq!(reason_of(&refused), Reason::ConflictingReplay, "{refused}");
     }
 
     #[tokio::test]
@@ -4156,6 +4610,327 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sign_custom_payout_tx_waits_for_a_confirmed_deposit_and_refuses_spent_inputs() {
+        // ADR-0006 D1, INV-0006-07 (the daemon's part): with a chain engine a new signature needs
+        // the Deposit Tx in a block and BP and SP unspent, all checked before the wallet is asked,
+        // and a refusal changes nothing.
+        struct NoKeys;
+        impl TradeOracle for NoKeys {
+            fn holds_seller_payout_key(&self, _: &str) -> bool {
+                false
+            }
+
+            fn reveals_sellers_share(&self, _: &str, _: &Transaction) -> bool {
+                false
+            }
+        }
+        let request = || custom_payout_request("SellerAsTaker", 100_000, 1_001);
+        for deposit in [DepositAt::Unsynced, DepositAt::Unconfirmed] {
+            let outbox = Arc::new(MemoryOutbox::default());
+            let mut posting = Posting::new(Some(kwu(1_000)), Amount::ZERO, deposit, outbox).await;
+            let musig = posting.daemon();
+            let refused = musig
+                .sign_custom_payout_tx(request())
+                .await
+                .expect_err("no confirmed deposit");
+            assert_eq!(reason_of(&refused), Reason::TxNotYetValid, "{refused}");
+            assert_eq!(state_of(&musig), TradeState::Deposit);
+        }
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting =
+            Posting::new(Some(kwu(1_000)), Amount::ZERO, DepositAt::Buried(0), outbox).await;
+        // The engine sees the spend before the driver acts on it, so the trade is in Deposit.
+        posting.chain.mine_with(vec![posting.peer_warning.clone()]);
+        posting.engine.sync(&NoKeys).await.unwrap();
+        let musig = posting.daemon();
+        let refused = musig
+            .sign_custom_payout_tx(request())
+            .await
+            .expect_err("the peer's Warning Tx spent BP and SP");
+        assert_eq!(reason_of(&refused), Reason::InputsSpent, "{refused}");
+        assert_eq!(state_of(&musig), TradeState::Deposit);
+
+        // Under the node's relay floor of 1,000 sat/kwu the node would not take the payout, so
+        // neither a preview nor a signature is given. A node prices the vsize rounded up: at the
+        // floor's own rate the 1,182 wu pay 1,182 sat, and the 296 vB need 1,184, which 1,001
+        // sat/kwu pays. A stale status shows no unspent input.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting =
+            Posting::new(Some(kwu(1_000)), Amount::ZERO, DepositAt::Buried(0), outbox).await;
+        let musig = posting.daemon();
+        let below = || custom_payout_request("SellerAsTaker", 100_000, 1_000);
+        let refused = musig
+            .preview_custom_payout_tx(below())
+            .await
+            .expect_err("below the relay floor");
+        assert_eq!(reason_of(&refused), Reason::FeeTooLow, "{refused}");
+        let refused = musig
+            .sign_custom_payout_tx(below())
+            .await
+            .expect_err("below the relay floor");
+        assert_eq!(reason_of(&refused), Reason::FeeTooLow, "{refused}");
+        let detail = error::detail(&refused).expect("a detail");
+        assert_eq!(detail.field.as_deref(), Some("feeRate"));
+        let preview = musig
+            .preview_custom_payout_tx(request())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(preview.fee, 1_184);
+        posting.engine.mark_stale();
+        let refused = musig
+            .sign_custom_payout_tx(request())
+            .await
+            .expect_err("a stale chain status");
+        assert_eq!(
+            reason_of(&refused),
+            Reason::ChainBackendUnavailable,
+            "{refused}"
+        );
+        assert_eq!(state_of(&musig), TradeState::Deposit);
+        posting.engine.sync(&NoKeys).await.unwrap();
+        musig.sign_custom_payout_tx(request()).await.unwrap();
+        assert_eq!(state_of(&musig), TradeState::CustomPayoutSigned);
+
+        // A node that gives no relay floor gets no new signature, retryably: the preview, which
+        // signs nothing, still answers.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting = Posting::new(None, Amount::ZERO, DepositAt::Buried(0), outbox).await;
+        let musig = posting.daemon();
+        musig.preview_custom_payout_tx(request()).await.unwrap();
+        let refused = musig
+            .sign_custom_payout_tx(request())
+            .await
+            .expect_err("no relay floor");
+        assert_eq!(
+            reason_of(&refused),
+            Reason::ChainBackendUnavailable,
+            "{refused}"
+        );
+        assert_eq!(state_of(&musig), TradeState::Deposit);
+        posting.chain.set_relay_floor(Some(kwu(1_000)));
+        musig.sign_custom_payout_tx(request()).await.unwrap();
+        assert_eq!(state_of(&musig), TradeState::CustomPayoutSigned);
+    }
+
+    #[test]
+    fn a_custom_payout_pays_the_relay_floor_of_its_vsize_rounded_up() {
+        // A node asks a fee of the floor times the vsize rounded up: 2 sat/vB of 296 vB is 592
+        // sat, while 500 sat/kwu of 1,182 wu is 591.
+        let weight = protocol::transaction::SIGNED_CUSTOM_PAYOUT_TX_WEIGHT;
+        let floor = kwu(500);
+        let fee = floor.checked_mul_by_weight(weight).unwrap();
+        assert_eq!(fee, Amount::from_sat(591));
+        let refused = check_custom_payout_relay_floor(fee, weight, floor).unwrap_err();
+        assert_eq!(reason_of(&refused), Reason::FeeTooLow, "{refused}");
+        check_custom_payout_relay_floor(Amount::from_sat(592), weight, floor).unwrap();
+        let refused =
+            check_custom_payout_relay_floor(Amount::MAX_MONEY, weight, kwu(u64::MAX)).unwrap_err();
+        assert_eq!(reason_of(&refused), Reason::FeeTooLow, "{refused}");
+    }
+
+    #[test]
+    fn every_spend_of_a_custom_payout_input_refuses_a_new_signature() {
+        // ADR-0006 D1: any spend of BP or SP, whoever made it, and a conflicted deposit refuse a
+        // signature; a spend of an escrow alone does not, as only BP and SP are its inputs.
+        use crate::chain_engine::{SpendStatus, TxChainStatus};
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        let status = |spends: Vec<(WatchedOutput, SpendClass)>| TradeChainStatus {
+            revision: 0,
+            tip_height: 100,
+            deposit: TxChainStatus {
+                txid: Txid::all_zeros(),
+                confirmations: 10,
+                block_height: Some(90),
+            },
+            spends: spends
+                .into_iter()
+                .map(|(watched, class)| SpendStatus {
+                    watched,
+                    class,
+                    tx: Arc::new(tx.clone()),
+                    txid: tx.compute_txid(),
+                    confirmations: 0,
+                    block: chain::observe::BlockRef {
+                        height: 100,
+                        hash: BlockHash::all_zeros(),
+                    },
+                })
+                .collect(),
+            alerts: vec![],
+        };
+        for watched in [WatchedOutput::BuyerPayout, WatchedOutput::SellerPayout] {
+            for class in [
+                SpendClass::Warning(Party::Buyer),
+                SpendClass::Warning(Party::Seller),
+                SpendClass::Swap,
+                SpendClass::CustomPayout,
+                SpendClass::PayoutSweep(Party::Buyer),
+                SpendClass::UnknownSpend,
+            ] {
+                let refused = check_custom_payout_inputs(Some(&status(vec![(watched, class)])), "")
+                    .expect_err("a spent input");
+                assert_eq!(
+                    reason_of(&refused),
+                    Reason::InputsSpent,
+                    "{watched:?} {class:?}"
+                );
+            }
+        }
+        let conflicted = status(vec![(
+            WatchedOutput::DepositInput,
+            SpendClass::DepositConflicted,
+        )]);
+        let refused = check_custom_payout_inputs(Some(&conflicted), "").expect_err("conflicted");
+        assert_eq!(reason_of(&refused), Reason::InputsSpent);
+        let escrow_only = status(vec![(
+            WatchedOutput::Escrow(Party::Seller),
+            SpendClass::Claim(Party::Seller),
+        )]);
+        check_custom_payout_inputs(Some(&escrow_only), "").unwrap();
+        check_custom_payout_inputs(Some(&status(vec![])), "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_timing_out_deposit_refuses_a_new_custom_payout_signature_until_it_is_settled() {
+        // WP-06c with WP-09 (ADR-0005 D7, ADR-0006 D1, J9-S-1): past its deadline, or with our
+        // own input spent by our reclaim, a Deposit Tx in no block may still confirm (the peer
+        // holds it), so the refusal is DEPOSIT_RECLAIMING, retryable. Once that spend is final
+        // the deposit can never confirm: DEPOSIT_TIMED_OUT, permanent, as for PublishDepositTx.
+        // A spend of the peer's input is INPUTS_SPENT. Nothing is signed and the state stays.
+        let request = || custom_payout_request("SellerAsTaker", 100_000, 1_001);
+        let spend_of = |outpoint| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                previous_output: outpoint,
+                ..Default::default()
+            }],
+            output: vec![],
+        };
+        for case in ["deadline", "own input", "own input final", "peer input"] {
+            let outbox = Arc::new(MemoryOutbox::default());
+            let mut posting = Posting::new(
+                Some(kwu(1_000)),
+                Amount::ZERO,
+                DepositAt::Unconfirmed,
+                outbox,
+            )
+            .await;
+            let model = posting
+                .trade_models
+                .get_trade_model(&posting.trade_id)
+                .unwrap();
+            let start = posting.chain.tip().height;
+            let (deadline, own, peers) = {
+                let mut model = model.lock().unwrap();
+                model.set_deposit_clock_for_test(Some(start));
+                let own = model.my_deposit_inputs().unwrap();
+                let inputs = &model.deposit_psbt().unwrap().unsigned_tx.input;
+                let peers: Vec<_> = inputs
+                    .iter()
+                    .map(|i| i.previous_output)
+                    .filter(|o| !own.contains(o))
+                    .collect();
+                (model.reclaim_deadline().unwrap(), own, peers)
+            };
+            let musig = posting.daemon();
+            let expected = match case {
+                "deadline" => {
+                    posting.chain.mine_blocks(deadline - start - 1);
+                    posting.engine.sync(&NoSwapTx).await.unwrap();
+                    let refused = musig
+                        .sign_custom_payout_tx(request())
+                        .await
+                        .expect_err("before the deadline");
+                    assert_eq!(reason_of(&refused), Reason::TxNotYetValid, "{refused}");
+                    posting.chain.mine();
+                    (Reason::DepositReclaiming, Outcome::NotAppliedRetryable)
+                }
+                "own input" => {
+                    posting.chain.mine_with(vec![spend_of(own[0])]);
+                    (Reason::DepositReclaiming, Outcome::NotAppliedRetryable)
+                }
+                "own input final" => {
+                    posting.chain.mine_with(vec![spend_of(own[0])]);
+                    posting
+                        .chain
+                        .mine_blocks(protocol::chain_watch::FINAL_DEPTH - 1);
+                    (Reason::DepositTimedOut, Outcome::NotAppliedPermanent)
+                }
+                _ => {
+                    posting.chain.mine_with(vec![spend_of(peers[0])]);
+                    (Reason::InputsSpent, Outcome::NotAppliedPermanent)
+                }
+            };
+            posting.engine.sync(&NoSwapTx).await.unwrap();
+            let refused = musig
+                .sign_custom_payout_tx(request())
+                .await
+                .expect_err(case);
+            let (reason, outcome) = expected;
+            assert_eq!(reason_of(&refused), reason, "{case}: {refused}");
+            let detail = error::detail(&refused).map(|d| d.outcome());
+            assert_eq!(detail, Some(outcome), "{case}");
+            assert_eq!(state_of(&musig), TradeState::Deposit, "{case}");
+            assert!(
+                model.lock().unwrap().custom_payout().is_none(),
+                "{case}: nothing signed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deposit_tx_that_confirms_after_its_deadline_lifts_the_custom_payout_refusal() {
+        // A Deposit Tx that still confirms after its deadline ends the timeout (depositTimeout
+        // reads empty again), so the refusal at the deadline is retryable, and the same request
+        // then signs.
+        let request = || custom_payout_request("SellerAsTaker", 100_000, 1_001);
+        let outbox = Arc::new(MemoryOutbox::default());
+        let (mut posting, deposit_tx) =
+            Posting::build(false, Some(kwu(1_000)), Amount::ZERO, outbox);
+        posting.driver.sync_once().await.unwrap();
+        let model = posting
+            .trade_models
+            .get_trade_model(&posting.trade_id)
+            .unwrap();
+        let start = posting.chain.tip().height;
+        let deadline = {
+            let mut model = model.lock().unwrap();
+            model.set_deposit_clock_for_test(Some(start));
+            model.reclaim_deadline().unwrap()
+        };
+        let musig = posting.daemon();
+        posting.chain.mine_blocks(deadline - start);
+        posting.engine.sync(&NoSwapTx).await.unwrap();
+        let refused = musig
+            .sign_custom_payout_tx(request())
+            .await
+            .expect_err("timed out");
+        assert_eq!(
+            refusal(&refused),
+            (
+                Reason::DepositReclaiming,
+                Outcome::NotAppliedRetryable,
+                None
+            ),
+            "{refused}"
+        );
+        posting.chain.mine_with(vec![deposit_tx]);
+        posting.engine.sync(&NoSwapTx).await.unwrap();
+        musig
+            .sign_custom_payout_tx(request())
+            .await
+            .expect("the late Deposit Tx in a block");
+        assert!(model.lock().unwrap().custom_payout().is_some());
+    }
+
+    #[tokio::test]
     async fn our_warning_state_is_stored_before_the_warning_is_queued() -> anyhow::Result<()> {
         // ADR-0004 D3 and ADR-0005 D8 on a daemon with a trade store: the queue fails after the
         // commit, so the stored record, which the failed step goes back to, is our own Warning
@@ -4617,19 +5392,596 @@ mod tests {
         assert_eq!(wallet.published(), vec![swap_tx.clone(), swap_tx]);
     }
 
+    /// A trade in `Deposit` on two daemons without a chain engine, the buyer's first, each with
+    /// its trade wallet and trade id.
+    fn custom_payout_daemons() -> [(MusigImpl, Arc<TestTradeWallet>, String); 2] {
+        let trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
+        let daemon = |trader: crate::protocol::trade_tests::Trader| {
+            let trade_id = trader.model.trade_id().to_owned();
+            let (musig, wallet) = seller_without_an_engine(trader);
+            (musig, wallet, trade_id)
+        };
+        [daemon(trade.buyer), daemon(trade.seller)]
+    }
+
+    /// `musig` after a restart without a chain engine: its trade from the encoded record, an empty
+    /// step store, and a wallet without the trade's keys whose sends succeed.
+    fn restarted(musig: &MusigImpl, trade_id: &str) -> (MusigImpl, Arc<TestTradeWallet>) {
+        use crate::protocol::trade_tests::TestWallet;
+        let record = musig
+            .trade_model(trade_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .encode_record();
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(TradeModel::decode_record(&record).unwrap()));
+        let wallet = Arc::new(TestTradeWallet {
+            failed: std::sync::atomic::AtomicBool::new(true),
+            ..TestTradeWallet::new(TestWallet::funded(7))
+        });
+        let restarted = MusigImpl {
+            trade_models,
+            steps: Arc::default(),
+            trade_wallet: Some(Arc::clone(&wallet) as _),
+            chain_engine: None,
+            durable: Arc::default(),
+            fee_estimator: Arc::default(),
+        };
+        (restarted, wallet)
+    }
+
+    #[tokio::test]
+    async fn sign_swap_tx_releases_no_f_once_the_seller_signed_a_custom_payout() {
+        // J9-S-6, the SignSwapTx contract: a seller with the buyer's Swap Tx signature that then
+        // signed a custom payout gets ILLEGAL_STATE, permanent, for sellerReadyToRelease, and no
+        // key share; the trade stays CustomPayoutSigned, also on a repeat.
+        let mut trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
+        trade.release_swap_partial_signature().unwrap();
+        let seller = &mut trade.seller;
+        seller
+            .model
+            .sign_custom_payout(Amount::from_sat(100_000), kwu(1_000), &mut seller.wallet)
+            .unwrap();
+        let trade_id = trade.seller.model.trade_id().to_owned();
+        let (musig, _) = seller_without_an_engine(trade.seller);
+        for call in ["first", "repeat"] {
+            let refused = musig
+                .sign_swap_tx(Request::new(SwapTxSignatureRequest {
+                    trade_id: trade_id.clone(),
+                    seller_ready_to_release: true,
+                    ..SwapTxSignatureRequest::default()
+                }))
+                .await
+                .expect_err(call);
+            assert_eq!(
+                refusal(&refused),
+                (Reason::IllegalState, Outcome::NotAppliedPermanent, None),
+                "{call}: {refused}"
+            );
+            assert_eq!(
+                trade_state(&musig, &trade_id),
+                TradeState::CustomPayoutSigned,
+                "{call}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_custom_close_whose_queue_fails_sends_nothing_and_stays_signed() {
+        // ADR-0006 D5, ADR-0005 D8: the signed tx is queued before it is sent, so a queue that
+        // fails sends nothing and leaves the trade in CustomPayoutSigned; the retry queues the tx
+        // once, sends it and closes.
+        let [(buyer, _, buyer_id), (mut seller, seller_wallet, seller_id)] =
+            custom_payout_daemons();
+        let request = |id: &str| custom_payout_request(id, 100_000, 1_000);
+        let from_buyer = buyer
+            .sign_custom_payout_tx(request(&buyer_id))
+            .await
+            .unwrap()
+            .into_inner();
+        seller
+            .sign_custom_payout_tx(request(&seller_id))
+            .await
+            .unwrap();
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let outbox = Arc::new(FlakyOutbox::default());
+        seller.chain_engine = Some(Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            Arc::clone(&chain) as _,
+            Arc::clone(&outbox) as _,
+            0,
+        )));
+        outbox
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let failed = seller
+            .custom_close_trade(custom_close(&seller_id, &from_buyer.psbt))
+            .await
+            .expect_err("the queue fails");
+        assert_eq!(reason_of(&failed), Reason::StoreFailure, "{failed}");
+        assert_eq!(
+            trade_state(&seller, &seller_id),
+            TradeState::CustomPayoutSigned
+        );
+        assert_eq!(seller_wallet.published(), vec![], "nothing sent");
+        assert_eq!(outbox.entries(), vec![]);
+
+        outbox
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // The queue failed before anything was sent, so this is the wallet's first send, whose
+        // outcome is unknown on this test wallet: the trade stays signed, and the retry closes.
+        let unknown = seller
+            .custom_close_trade(custom_close(&seller_id, &from_buyer.psbt))
+            .await
+            .expect_err("the first send has an unknown outcome");
+        assert_eq!(reason_of(&unknown), Reason::BroadcastFailed, "{unknown}");
+        assert_eq!(
+            trade_state(&seller, &seller_id),
+            TradeState::CustomPayoutSigned
+        );
+        let closed = seller
+            .custom_close_trade(custom_close(&seller_id, &from_buyer.psbt))
+            .await
+            .unwrap();
+        let tx: Transaction =
+            consensus::deserialize(&closed.into_inner().custom_payout_tx).unwrap();
+        assert_eq!(outbox.entries().len(), 1, "queued once");
+        assert_eq!(outbox.entries()[0].txid(), tx.compute_txid());
+        assert_eq!(
+            trade_state(&seller, &seller_id),
+            TradeState::TradeClosed(ClosureType::Custom)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custom_payout_step_whose_commit_fails_changes_nothing_and_is_retried()
+    -> anyhow::Result<()> {
+        // ADR-0006 D4 and D5 with ADR-0004 D3: a signature whose commit fails is not returned and
+        // leaves the trade in Deposit; a custom close whose commit of the signed tx fails stores
+        // no tx, queues and sends nothing (the commit comes first) and leaves CustomPayoutSigned.
+        // Each retry goes through, the close also after a restart over the same store.
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::{TestWallet, Trade};
+
+        let dir = tempfile::tempdir()?;
+        let mut trade = Trade::set_up(true)?;
+        let buyer = &mut trade.buyer;
+        let (amount, rate) = (Amount::from_sat(100_000), FeeRate::from_sat_per_kwu(1_000));
+        buyer
+            .model
+            .sign_custom_payout(amount, rate, &mut buyer.wallet)?;
+        let buyers_psbt = buyer.model.custom_payout_psbt()?.serialize();
+        let seller_id = trade.seller.model.trade_id().to_owned();
+        let wallet = Arc::new(StoreWallet::new(std::mem::replace(
+            &mut trade.seller.wallet,
+            TestWallet::funded(9),
+        )));
+        let daemon = || {
+            MusigImpl::with_trade_wallet(Arc::clone(&wallet) as _)
+                .with_trade_store(dir.path().to_path_buf(), Arc::default())
+        };
+        let musig = daemon();
+        musig.trades_ready().await?;
+        musig.durable.commit(&trade.seller.model)?;
+        musig.trade_models.add_trade_model(trade.seller.model);
+        let request = || custom_payout_request(&seller_id, 100_000, 1_000);
+
+        let store = musig.durable.store().expect("open");
+        store.fail_commits()?;
+        let failed = musig
+            .sign_custom_payout_tx(request())
+            .await
+            .expect_err("the commit fails");
+        assert_eq!(reason_of(&failed), Reason::StoreFailure, "{failed}");
+        assert_eq!(trade_state(&musig, &seller_id), TradeState::Deposit);
+        assert_eq!(custom_payout_status(&musig, &seller_id).await, None);
+        store.heal_commits()?;
+        let signed = musig.sign_custom_payout_tx(request()).await?.into_inner();
+        assert_eq!(
+            trade_state(&musig, &seller_id),
+            TradeState::CustomPayoutSigned
+        );
+
+        store.fail_commits()?;
+        let failed = musig
+            .custom_close_trade(custom_close(&seller_id, &buyers_psbt))
+            .await
+            .expect_err("the commit fails");
+        assert_eq!(reason_of(&failed), Reason::StoreFailure, "{failed}");
+        assert_eq!(
+            trade_state(&musig, &seller_id),
+            TradeState::CustomPayoutSigned
+        );
+        let status = custom_payout_status(&musig, &seller_id).await;
+        assert!(status.is_some_and(|s| !s.finalized), "no signed tx stored");
+        drop((store, musig));
+
+        let musig = daemon();
+        musig.trades_ready().await?;
+        let replayed = musig.sign_custom_payout_tx(request()).await?.into_inner();
+        assert_eq!(replayed, signed, "the committed signature, from the record");
+        musig
+            .custom_close_trade(custom_close(&seller_id, &buyers_psbt))
+            .await?;
+        assert_eq!(
+            trade_state(&musig, &seller_id),
+            TradeState::TradeClosed(ClosureType::Custom)
+        );
+        let status = custom_payout_status(&musig, &seller_id).await;
+        assert!(status.is_some_and(|s| s.finalized));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_custom_payout_signatures_sign_one_version() {
+        // ADR-0006 D4, ADR-0009 D4: two overlapping requests with other values, as a client that
+        // lost a response and changed its mind sends them, give one signed version; the other is
+        // a conflict, whichever came first.
+        let [_, (seller, _, seller_id)] = custom_payout_daemons();
+        let (first, second) = tokio::join!(
+            seller.sign_custom_payout_tx(custom_payout_request(&seller_id, 100_000, 1_000)),
+            seller.sign_custom_payout_tx(custom_payout_request(&seller_id, 120_000, 1_000)),
+        );
+        let (signed, refused) = match (first, second) {
+            (Ok(signed), Err(refused)) | (Err(refused), Ok(signed)) => (signed, refused),
+            other => panic!("one signature and one conflict: {other:?}"),
+        };
+        assert_eq!(reason_of(&refused), Reason::ConflictingReplay, "{refused}");
+        let stored = seller
+            .trade_model(&seller_id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .custom_payout()
+            .map(|(tx, ..)| tx.compute_txid().to_string());
+        assert_eq!(stored, Some(signed.into_inner().tx_id));
+    }
+
+    fn custom_payout_request(
+        trade_id: &str,
+        seller_amount: u64,
+        fee_rate: u64,
+    ) -> Request<CustomPayoutPsbtRequest> {
+        Request::new(CustomPayoutPsbtRequest {
+            trade_id: trade_id.to_owned(),
+            sellers_payout_amount_excluding_fee: seller_amount,
+            fee_rate,
+        })
+    }
+
+    fn custom_close(trade_id: &str, peers_psbt: &[u8]) -> Request<CustomCloseTradeRequest> {
+        Request::new(CustomCloseTradeRequest {
+            trade_id: trade_id.to_owned(),
+            peers_custom_payout_psbt: peers_psbt.to_vec(),
+        })
+    }
+
+    fn trade_state(musig: &MusigImpl, trade_id: &str) -> TradeState {
+        musig.trade_model(trade_id).unwrap().lock().unwrap().state()
+    }
+
+    async fn custom_payout_status(musig: &MusigImpl, trade_id: &str) -> Option<CustomPayoutStatus> {
+        musig
+            .get_trade_status(Request::new(GetTradeStatusRequest {
+                trade_id: trade_id.to_owned(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .custom_payout
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines, reason = "one row per refused peer PSBT")]
+    async fn a_custom_close_takes_only_the_peers_verified_signatures_and_closes_once_sent() {
+        // INV-0006-01 and -02 on the handler (ADR-0006 D5, Defect 1): each tampered peer PSBT is
+        // refused with its typed error, and the trade stays in CustomPayoutSigned with nothing
+        // sent. The untouched PSBT finalizes the same bytes on both sides, under the txid both
+        // signatures returned. The first send has an unknown outcome on these wallets, so the
+        // trade closes only at the retry that sends it. The step takes no wallet (its handler
+        // has none to take), so the test wallet stands for the BMP wallet in every row.
+        use Reason::{PeerPsbtInvalid, PeerSignatureInvalid};
+        use bdk_wallet::bitcoin::opcodes::OP_TRUE;
+        use bdk_wallet::bitcoin::{Psbt, ScriptBuf, TapSighashType, Witness};
+        type Change = Box<dyn Fn(&mut Psbt)>;
+        let [(buyer, _, buyer_id), (seller, seller_wallet, seller_id)] = custom_payout_daemons();
+        let from_buyer = buyer
+            .sign_custom_payout_tx(custom_payout_request(&buyer_id, 100_000, 1_000))
+            .await
+            .unwrap()
+            .into_inner();
+        let from_seller = seller
+            .sign_custom_payout_tx(custom_payout_request(&seller_id, 100_000, 1_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(from_buyer.tx_id, from_seller.tx_id, "one payout");
+        let peer = Psbt::deserialize(&from_buyer.psbt).unwrap();
+        let sellers = Psbt::deserialize(&from_seller.psbt).unwrap();
+        let (&seller_leaf, &seller_sig) = sellers.inputs[0].tap_script_sigs.iter().next().unwrap();
+        let cases: [(&str, Change, Reason); 7] = [
+            (
+                "final witness",
+                Box::new(|p| {
+                    p.inputs[0].final_script_witness = Some(Witness::from_slice(&[[1u8; 64]]));
+                }),
+                PeerPsbtInvalid,
+            ),
+            (
+                "final script sig",
+                Box::new(|p| {
+                    p.inputs[1].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+                }),
+                PeerPsbtInvalid,
+            ),
+            (
+                "our own key",
+                Box::new(move |p| {
+                    p.inputs[0].tap_script_sigs.insert(seller_leaf, seller_sig);
+                }),
+                PeerPsbtInvalid,
+            ),
+            (
+                "explicit sighash",
+                Box::new(|p| {
+                    for sig in p.inputs[1].tap_script_sigs.values_mut() {
+                        sig.sighash_type = TapSighashType::All;
+                    }
+                }),
+                PeerPsbtInvalid,
+            ),
+            (
+                "signature of the other input",
+                Box::new(|p| {
+                    let other = *p.inputs[1].tap_script_sigs.values().next().unwrap();
+                    for sig in p.inputs[0].tap_script_sigs.values_mut() {
+                        *sig = other;
+                    }
+                }),
+                PeerSignatureInvalid,
+            ),
+            (
+                "added leaf",
+                Box::new(|p| {
+                    for (script, _) in p.inputs[0].tap_scripts.values_mut() {
+                        script.push_opcode(OP_TRUE);
+                    }
+                }),
+                PeerPsbtInvalid,
+            ),
+            (
+                "other unsigned tx",
+                Box::new(|p| p.unsigned_tx.output[0].value -= Amount::ONE_SAT),
+                PeerPsbtInvalid,
+            ),
+        ];
+        let mut refused_psbts: Vec<(&str, Vec<u8>, Reason)> = cases
+            .iter()
+            .map(|(case, change, reason)| {
+                let mut psbt = peer.clone();
+                change(&mut psbt);
+                (*case, psbt.serialize(), *reason)
+            })
+            .collect();
+        refused_psbts.push(("above 4096 bytes", vec![0; 4_097], PeerPsbtInvalid));
+        refused_psbts.push(("not a PSBT", vec![1, 2, 3], PeerPsbtInvalid));
+        for (case, bytes, reason) in refused_psbts {
+            let refused = seller
+                .custom_close_trade(custom_close(&seller_id, &bytes))
+                .await
+                .expect_err(case);
+            assert_eq!(reason_of(&refused), reason, "{case}: {refused}");
+            assert_eq!(
+                trade_state(&seller, &seller_id),
+                TradeState::CustomPayoutSigned,
+                "{case}"
+            );
+        }
+        assert_eq!(seller_wallet.published(), vec![], "nothing sent");
+
+        let first = seller
+            .custom_close_trade(custom_close(&seller_id, &from_buyer.psbt))
+            .await
+            .expect_err("the first send has an unknown outcome");
+        assert_eq!(reason_of(&first), Reason::BroadcastFailed, "{first}");
+        assert_eq!(
+            trade_state(&seller, &seller_id),
+            TradeState::CustomPayoutSigned,
+            "not closed before the tx reached the network"
+        );
+        let closed = seller
+            .custom_close_trade(custom_close(&seller_id, &from_buyer.psbt))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            trade_state(&seller, &seller_id),
+            TradeState::TradeClosed(ClosureType::Custom)
+        );
+        let tx: Transaction = consensus::deserialize(&closed.custom_payout_tx).unwrap();
+        assert_eq!(tx.compute_txid().to_string(), from_seller.tx_id);
+        assert_eq!(seller_wallet.published(), vec![tx.clone(), tx.clone()]);
+        let again = seller
+            .custom_close_trade(custom_close(&seller_id, &from_buyer.psbt))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again, closed, "a repeated call returns the same bytes");
+        // A tampered PSBT gets the refusal it gets after a restart, not the stored success,
+        // although the replay digest of the step leaves out its final witness.
+        let mut tampered = peer.clone();
+        tampered.inputs[0].final_script_witness = Some(Witness::from_slice(&[[1u8; 64]]));
+        let refused = seller
+            .custom_close_trade(custom_close(&seller_id, &tampered.serialize()))
+            .await
+            .expect_err("final witness within the run");
+        assert_eq!(reason_of(&refused), PeerPsbtInvalid, "{refused}");
+
+        buyer
+            .custom_close_trade(custom_close(&buyer_id, &from_seller.psbt))
+            .await
+            .expect_err("the first send has an unknown outcome");
+        let buyers = buyer
+            .custom_close_trade(custom_close(&buyer_id, &from_seller.psbt))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(buyers, closed, "the same bytes in the other order");
+
+        // After a restart, with no step stored: the same PSBT returns the same bytes and sends
+        // them again, and a tampered one is still refused, on the closed trade.
+        let (seller_again, wallet_again) = restarted(&seller, &seller_id);
+        let mut tampered = peer.clone();
+        tampered.inputs[0].final_script_witness = Some(Witness::from_slice(&[[1u8; 64]]));
+        let refused = seller_again
+            .custom_close_trade(custom_close(&seller_id, &tampered.serialize()))
+            .await
+            .expect_err("final witness after a restart");
+        assert_eq!(reason_of(&refused), PeerPsbtInvalid, "{refused}");
+        let replayed = seller_again
+            .custom_close_trade(custom_close(&seller_id, &from_buyer.psbt))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(replayed, closed);
+        assert_eq!(wallet_again.published(), vec![tx]);
+        assert_eq!(
+            trade_state(&seller_again, &seller_id),
+            TradeState::TradeClosed(ClosureType::Custom)
+        );
+        let status = custom_payout_status(&seller, &seller_id).await;
+        assert_eq!(
+            status,
+            Some(CustomPayoutStatus {
+                tx_id: from_seller.tx_id.clone(),
+                buyers_payout_amount_including_fee: from_seller.buyers_payout_amount_including_fee,
+                sellers_payout_amount_including_fee: from_seller
+                    .sellers_payout_amount_including_fee,
+                fee_rate: 1_000,
+                finalized: true,
+                // Closed after the send, on a daemon without an engine.
+                send_state: "SENT".to_owned(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_custom_payout_tx_builds_before_it_stores_and_signs_one_version_only() {
+        // INV-0006-03, RP-17: a request that does not build or whose rate is out of bounds fails
+        // and leaves the trade as it was, so a readjusted one signs its own values, which the
+        // preview showed. Once signed, the same values replay the stored PSBT, also on a restart
+        // over a wallet without the trade's keys, which could not sign it again, and any other
+        // values are a conflict.
+        let [(buyer, _, id), _] = custom_payout_daemons();
+        let request = |amount, rate| custom_payout_request(&id, amount, rate);
+        // BP + SP = 260,000 sat; at 1,000 sat/kwu the fee is 1,182 sat and the seller pays 591.
+        for (amount, rate, reason) in [
+            (259_100, 1_000, Reason::PayoutNotBuildable),
+            (259_900, 1_000, Reason::PayoutNotBuildable),
+            (500, 1_000, Reason::PayoutNotBuildable),
+            (100_000, 100, Reason::InvalidRequest),
+            (100_000, 20_000, Reason::InvalidRequest),
+        ] {
+            let case = format!("{amount} sat at {rate} sat/kwu");
+            let refused = buyer
+                .sign_custom_payout_tx(request(amount, rate))
+                .await
+                .expect_err(&case);
+            assert_eq!(reason_of(&refused), reason, "{case}: {refused}");
+            let previewed = buyer
+                .preview_custom_payout_tx(request(amount, rate))
+                .await
+                .expect_err(&case);
+            assert_eq!(reason_of(&previewed), reason, "{case}: {previewed}");
+            assert_eq!(trade_state(&buyer, &id), TradeState::Deposit, "{case}");
+        }
+        let over_budget = buyer
+            .sign_custom_payout_tx(request(100_000, 20_000))
+            .await
+            .expect_err("above 5% of BP + SP");
+        assert_eq!(refusal(&over_budget).2.as_deref(), Some("feeRate"));
+        assert_eq!(custom_payout_status(&buyer, &id).await, None);
+
+        let preview = buyer
+            .preview_custom_payout_tx(request(120_000, 2_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(preview.fee, 2_364);
+        assert_eq!(preview.sellers_payout_amount_including_fee, 120_000 - 1_182);
+        assert_eq!(
+            preview.buyers_payout_amount_including_fee,
+            260_000 - (120_000 - 1_182) - 2_364
+        );
+        // A preview stores and signs nothing: another one, then a signature of the first values.
+        assert_eq!(trade_state(&buyer, &id), TradeState::Deposit);
+        assert_eq!(custom_payout_status(&buyer, &id).await, None);
+        let other = buyer
+            .preview_custom_payout_tx(request(130_000, 2_500))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(other.tx_id, preview.tx_id);
+        assert_eq!(trade_state(&buyer, &id), TradeState::Deposit);
+        let signed = buyer
+            .sign_custom_payout_tx(request(120_000, 2_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (
+                signed.tx_id.as_str(),
+                signed.buyers_payout_amount_including_fee,
+                signed.sellers_payout_amount_including_fee
+            ),
+            (
+                preview.tx_id.as_str(),
+                preview.buyers_payout_amount_including_fee,
+                preview.sellers_payout_amount_including_fee
+            )
+        );
+        let replayed = buyer
+            .sign_custom_payout_tx(request(120_000, 2_000))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(replayed, signed);
+
+        let (restarted, _) = restarted(&buyer, &id);
+        for musig in [&buyer, &restarted] {
+            let replayed = musig
+                .sign_custom_payout_tx(request(120_000, 2_000))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(replayed, signed, "the stored PSBT, signed once");
+            for (amount, rate) in [(120_001, 2_000), (120_000, 2_001), (100_000, 1_000)] {
+                let refused = musig
+                    .sign_custom_payout_tx(request(amount, rate))
+                    .await
+                    .expect_err("other values");
+                assert_eq!(reason_of(&refused), Reason::ConflictingReplay, "{refused}");
+            }
+            assert_eq!(trade_state(musig, &id), TradeState::CustomPayoutSigned);
+            let status = custom_payout_status(musig, &id).await.expect("signed");
+            assert_eq!(
+                (status.tx_id, status.fee_rate, status.finalized),
+                (signed.tx_id.clone(), 2_000, false)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn without_an_engine_a_custom_close_publishes_the_custom_payout_tx_on_every_call() {
         let mut trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
         for trader in [&mut trade.buyer, &mut trade.seller] {
-            let model = &mut trader.model;
-            model
-                .set_sellers_custom_payout_amount_excluding_fee(Amount::from_sat(100_000))
+            let (amount, rate) = (Amount::from_sat(100_000), FeeRate::from_sat_per_kwu(1_000));
+            trader
+                .model
+                .sign_custom_payout(amount, rate, &mut trader.wallet)
                 .unwrap();
-            model
-                .set_custom_payout_tx_fee_rate(FeeRate::from_sat_per_kwu(1_000))
-                .unwrap();
-            model.compute_custom_payout_tx().unwrap();
-            model.sign_custom_payout_psbt(&mut trader.wallet).unwrap();
         }
         let buyers_psbt = trade.buyer.model.custom_payout_psbt().unwrap().serialize();
         let (musig, wallet) = seller_without_an_engine(trade.seller);
@@ -4644,10 +5996,14 @@ mod tests {
             .await
             .expect_err("the first publish has an unknown outcome");
         let model = musig.trade_model("SellerAsTaker").unwrap();
+        // ADR-0006 D5: not closed until the tx reached the network; the retry closes.
         let signed_custom_tx = {
             let model = model.lock().unwrap();
-            assert!(model.is_closed(), "closed before the broadcast");
-            model.signed_custom_payout_tx().unwrap()
+            assert!(
+                !model.is_closed(),
+                "not closed before the broadcast succeeded"
+            );
+            model.signed_custom_payout_tx().unwrap().clone()
         };
         let retried = musig
             .custom_close_trade(close())
@@ -4656,6 +6012,7 @@ mod tests {
             .into_inner();
         let custom_tx: Transaction = consensus::deserialize(&retried.custom_payout_tx).unwrap();
         assert_eq!(custom_tx, signed_custom_tx);
+        assert!(model.lock().unwrap().is_closed());
         assert_eq!(wallet.published(), vec![custom_tx.clone(), custom_tx]);
     }
 
@@ -5308,6 +6665,16 @@ mod tests {
         assert!(
             refused.message().contains(&reserve.to_string()),
             "{refused}"
+        );
+        // RP-30: R and the shortfall, structured. The coins fund the half without the reserve,
+        // so what is missing is part of R.
+        let shortfall = error::detail(&refused)
+            .and_then(|d| d.reserve_shortfall)
+            .expect("a structured shortfall");
+        assert_eq!(shortfall.reserve, reserve.to_sat());
+        assert!(
+            (1..=reserve.to_sat()).contains(&shortfall.missing),
+            "{shortfall:?}"
         );
         let model = maker.trade_model("t").unwrap();
         let model = lock_trade_model(&model).unwrap();

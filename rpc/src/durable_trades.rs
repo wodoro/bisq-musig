@@ -273,9 +273,6 @@ impl DurableTrades {
         match model.tracked_trade(start) {
             Ok(tracked) => {
                 engine.track(model.trade_id(), tracked);
-                if let Ok(tx) = model.signed_custom_payout_tx() {
-                    engine.set_custom_payout(model.trade_id(), tx.compute_txid());
-                }
                 true
             }
             Err(e) => {
@@ -816,6 +813,44 @@ pub(crate) mod tests {
         run.durable.open(&run.models, &wallet).await?;
         run.durable.commit(&trade.seller.model)?;
         assert_eq!(run.durable.state_seq(trade.seller.model.trade_id()), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_trade_that_signed_a_custom_payout_registers_its_txid() -> Result<()> {
+        // ADR-0006 D5, INV-0006-10: after a restart the engine knows the payout by the txid of
+        // our signed PSBT, also for a trade that signed but never finalized it.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let mut trade = Trade::set_up(true)?;
+        let seller = &mut trade.seller;
+        let (amount, rate) = (
+            Amount::from_sat(100_000),
+            bdk_wallet::bitcoin::FeeRate::from_sat_per_kwu(1_000),
+        );
+        seller
+            .model
+            .sign_custom_payout(amount, rate, &mut seller.wallet)?;
+        assert!(
+            seller.model.signed_custom_payout_tx().is_err(),
+            "not finalized"
+        );
+        let txid = seller
+            .model
+            .custom_payout()
+            .map(|(tx, ..)| tx.compute_txid());
+        assert!(txid.is_some());
+        let trade_id = seller.model.trade_id().to_owned();
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(&seller.model)?;
+        drop(run);
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        assert!(run.engine.is_tracking(&trade_id));
+        assert_eq!(run.engine.custom_payout_of(&trade_id), txid);
         Ok(())
     }
 

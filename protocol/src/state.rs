@@ -220,11 +220,40 @@ impl TradeState {
             _ => None,
         }
     }
+
+    /// The one move outside the order that [`TradeErrorState::ConflictingCustomPayout`]
+    /// authorises: from the own Warning state to `TradeClosed(Custom)`, as the Custom Payout Tx
+    /// confirmed instead of our Warning Tx (ADR-0006 D5, ADR-0004 D6). `None` in every other
+    /// state.
+    pub const fn conflicting_custom_payout_target(self, am_buyer: bool) -> Option<Self> {
+        match (self, am_buyer) {
+            (Self::BuyersWarning, true) | (Self::SellersWarning, false) => {
+                Some(Self::TradeClosed(ClosureType::Custom))
+            }
+            _ => None,
+        }
+    }
+
+    /// The one move outside the order that [`TradeErrorState::ConflictingSwap`] authorises: the
+    /// buyer's, from `TradeClosed(Custom)` to `TradeClosed(Forced)`, as the seller's Swap Tx
+    /// confirmed instead of the Custom Payout Tx the buyer sent (ADR-0006 D5). The Swap Tx
+    /// reveals the seller's key share for the buyer's payout, which only the buyer takes, so
+    /// `None` for the seller and in every other state.
+    pub const fn conflicting_swap_target(self, am_buyer: bool) -> Option<Self> {
+        match (self, am_buyer) {
+            (Self::TradeClosed(ClosureType::Custom), true) => {
+                Some(Self::TradeClosed(ClosureType::Forced))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A chain conflict that has no edge in the [`TradeState`] order, kept beside the state with its
-/// evidence (ADR-0004 D6). Only [`Self::ConflictingWarning`] moves the state, once, to
-/// [`TradeState::conflicting_warning_target`]; the others never move it.
+/// evidence (ADR-0004 D6). Only [`Self::ConflictingWarning`], [`Self::ConflictingCustomPayout`]
+/// and [`Self::ConflictingSwap`] move the state, once, to
+/// [`TradeState::conflicting_warning_target`], [`TradeState::conflicting_custom_payout_target`]
+/// and [`TradeState::conflicting_swap_target`]; the others never move it.
 ///
 /// The daemon's chain driver sets them from its evidence, and while one is set the model refuses
 /// our Warning Tx and a Custom Payout signature (INV-0004-10).
@@ -233,6 +262,18 @@ impl TradeState {
 pub enum TradeErrorState {
     /// Our Warning Tx was posted, but the peer's confirmed instead.
     ConflictingWarning {
+        own_txid: Txid,
+        confirmed_txid: Txid,
+        block: BlockHash,
+    },
+    /// Our Warning Tx was posted, but the Custom Payout Tx, signed before, confirmed instead.
+    ConflictingCustomPayout {
+        own_txid: Txid,
+        confirmed_txid: Txid,
+        block: BlockHash,
+    },
+    /// The buyer sent the Custom Payout Tx, but the seller's Swap Tx confirmed instead.
+    ConflictingSwap {
         own_txid: Txid,
         confirmed_txid: Txid,
         block: BlockHash,
@@ -258,6 +299,8 @@ impl TradeErrorState {
     pub const fn stored_name(&self) -> &'static str {
         match self {
             Self::ConflictingWarning { .. } => "ConflictingWarning",
+            Self::ConflictingCustomPayout { .. } => "ConflictingCustomPayout",
+            Self::ConflictingSwap { .. } => "ConflictingSwap",
             Self::Reorged { .. } => "Reorged",
             Self::StaleStore { .. } => "StaleStore",
         }
@@ -464,6 +507,50 @@ mod tests {
     }
 
     #[test]
+    fn a_conflicting_custom_payout_jumps_once_from_the_own_warning_to_the_custom_closure() {
+        // ADR-0006 D5: the Custom Payout Tx confirmed instead of our Warning Tx. The only other
+        // move outside the order, one way and for one role each, and none into the peer's state.
+        use TradeState::{BuyersWarning, SellersWarning, TradeClosed};
+        for state in TradeState::VALUES {
+            for am_buyer in [true, false] {
+                let target = state.conflicting_custom_payout_target(am_buyer);
+                let expected = match (state, am_buyer) {
+                    (BuyersWarning, true) | (SellersWarning, false) => {
+                        Some(TradeClosed(ClosureType::Custom))
+                    }
+                    _ => None,
+                };
+                assert_eq!(target, expected, "{state} am_buyer={am_buyer}");
+                if let Some(target) = target {
+                    assert_eq!(state.partial_cmp(&target), None, "outside the order");
+                    assert_eq!(target.conflicting_custom_payout_target(am_buyer), None);
+                    assert_eq!(target.conflicting_warning_target(am_buyer), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_conflicting_swap_jumps_once_from_the_buyers_custom_closure_to_the_forced_one() {
+        // ADR-0006 D5: the seller's Swap Tx confirmed instead of the Custom Payout Tx the buyer
+        // sent. The buyer's only move out of TradeClosed(Custom) outside the order, one way.
+        use ClosureType::{Custom, Forced};
+        use TradeState::TradeClosed;
+        for state in TradeState::VALUES {
+            for am_buyer in [true, false] {
+                let target = state.conflicting_swap_target(am_buyer);
+                let expected =
+                    (state == TradeClosed(Custom) && am_buyer).then_some(TradeClosed(Forced));
+                assert_eq!(target, expected, "{state} am_buyer={am_buyer}");
+                if let Some(target) = target {
+                    assert_eq!(state.partial_cmp(&target), None, "outside the order");
+                    assert_eq!(target.conflicting_swap_target(am_buyer), None);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_state_and_error_state_survives_its_stored_name() {
         // INV-0004-07.
         use ClosureType::Penalty;
@@ -486,6 +573,16 @@ mod tests {
                 confirmed_txid: Txid::all_zeros(),
                 block: BlockHash::all_zeros(),
             },
+            TradeErrorState::ConflictingCustomPayout {
+                own_txid: Txid::all_zeros(),
+                confirmed_txid: Txid::all_zeros(),
+                block: BlockHash::all_zeros(),
+            },
+            TradeErrorState::ConflictingSwap {
+                own_txid: Txid::all_zeros(),
+                confirmed_txid: Txid::all_zeros(),
+                block: BlockHash::all_zeros(),
+            },
             TradeErrorState::Reorged {
                 txid: Txid::all_zeros(),
                 block: BlockHash::all_zeros(),
@@ -495,7 +592,16 @@ mod tests {
             },
         ]
         .map(|e| e.stored_name());
-        assert_eq!(error_names, ["ConflictingWarning", "Reorged", "StaleStore"]);
+        assert_eq!(
+            error_names,
+            [
+                "ConflictingWarning",
+                "ConflictingCustomPayout",
+                "ConflictingSwap",
+                "Reorged",
+                "StaleStore"
+            ]
+        );
         let mut sorted = TradeState::VALUES.map(TradeState::stored_name).to_vec();
         sorted.sort_unstable();
         sorted.dedup();

@@ -12,8 +12,10 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
+use bdk_wallet::bitcoin::Psbt;
 use bdk_wallet::bitcoin::hashes::{Hash as _, sha256};
 use prost::Message;
+use protocol::custom_payout;
 use tonic::Result;
 use zeroize::Zeroizing;
 
@@ -73,7 +75,6 @@ impl_whole_request_step!(PubKeySharesRequest, Step::InitTrade);
 impl_whole_request_step!(NonceSharesRequest, Step::GetNonceShares);
 impl_whole_request_step!(DepositTxSignatureRequest, Step::SignDepositTx);
 impl_whole_request_step!(CustomPayoutPsbtRequest, Step::SignCustomPayoutTx);
-impl_whole_request_step!(CustomCloseTradeRequest, Step::CustomCloseTrade);
 impl_whole_request_step!(PublishWarningTxRequest, Step::PublishWarningTx);
 
 impl StepRequest for BumpFeeRequest {
@@ -139,6 +140,31 @@ impl StepRequest for CloseTradeRequest {
         };
         (Step::CloseTrade(branch), digest(&used))
     }
+}
+
+impl StepRequest for CustomCloseTradeRequest {
+    /// Only our unsigned tx and the peer's signatures are used (ADR-0006 D5): a PSBT that differs
+    /// in a field the step ignores is the same request. One that does not parse is used whole.
+    fn step(&self) -> (Step, sha256::Hash) {
+        let used = used_peer_psbt(&self.peers_custom_payout_psbt).map_or_else(
+            || self.clone(),
+            |psbt| Self {
+                trade_id: self.trade_id.clone(),
+                peers_custom_payout_psbt: psbt,
+            },
+        );
+        (Step::CustomCloseTrade, digest(&used))
+    }
+}
+
+/// The unsigned tx and the script signatures of a peer's custom payout PSBT, as a PSBT.
+fn used_peer_psbt(bytes: &[u8]) -> Option<Vec<u8>> {
+    let peers = custom_payout::parse_peer_psbt(bytes).ok()?;
+    let mut used = Psbt::from_unsigned_tx(peers.unsigned_tx).ok()?;
+    for (input, peers_input) in used.inputs.iter_mut().zip(peers.inputs) {
+        input.tap_script_sigs = peers_input.tap_script_sigs;
+    }
+    Some(used.serialize())
 }
 
 struct StoredStep {
@@ -248,6 +274,55 @@ mod tests {
     use crate::pb::musigrpc::{
         NonceSharesMessage, PartialSignaturesMessage, SwapTxSignatureResponse,
     };
+
+    #[test]
+    fn a_custom_close_uses_only_the_unsigned_tx_and_the_peers_signatures() {
+        // ADR-0009 D4 for CustomCloseTrade (ADR-0006 D5): a field the step ignores makes no new
+        // request, another signature does, and bytes that are no PSBT are used whole.
+        use bdk_wallet::bitcoin::taproot::{Signature, TapLeafHash};
+        use bdk_wallet::bitcoin::{
+            Amount, Psbt, ScriptBuf, Transaction, TxIn, TxOut, XOnlyPublicKey,
+        };
+        let key: XOnlyPublicKey =
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+                .parse()
+                .unwrap();
+        let tx = Transaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![],
+        };
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+        let sig = |byte| Signature::from_slice(&[byte; 64]).unwrap();
+        psbt.inputs[0]
+            .tap_script_sigs
+            .insert((key, TapLeafHash::all_zeros()), sig(1));
+        let step = |psbt: &Psbt| {
+            CustomCloseTradeRequest {
+                trade_id: "t".to_owned(),
+                peers_custom_payout_psbt: psbt.serialize(),
+            }
+            .step()
+        };
+        let mut ignored = psbt.clone();
+        ignored.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::ONE_SAT,
+            script_pubkey: ScriptBuf::new(),
+        });
+        ignored.inputs[0].tap_internal_key = Some(key);
+        assert_eq!(step(&ignored), step(&psbt));
+        let mut other = psbt.clone();
+        other.inputs[0]
+            .tap_script_sigs
+            .insert((key, TapLeafHash::all_zeros()), sig(2));
+        assert_ne!(step(&other), step(&psbt));
+        let garbage = CustomCloseTradeRequest {
+            trade_id: "t".to_owned(),
+            peers_custom_payout_psbt: vec![1, 2, 3],
+        };
+        assert_eq!(garbage.step(), (Step::CustomCloseTrade, digest(&garbage)));
+    }
 
     fn partial_signatures(
         trade_id: &str,

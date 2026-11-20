@@ -21,7 +21,9 @@ use bdk_bitcoind_rpc::bitcoincore_rpc::{Auth, Client as BitcoinCoreClient};
 use bdk_electrum::BdkElectrumClient;
 use bdk_electrum::electrum_client::Client as ElectrumClient;
 use bdk_wallet::bitcoin::Amount;
-use protocol::protocol_musig_adaptor::{BMPContext, BMPProtocol, ProtocolRole, Round1Parameter};
+use protocol::protocol_musig_adaptor::{
+    BMPContext, BMPProtocol, ProtocolRole, Round1Parameter, regtest_redirect_receivers,
+};
 use rpc::pb::bmp_protocol::bmp_protocol_service_server::{
     BmpProtocolService, BmpProtocolServiceServer,
 };
@@ -128,6 +130,7 @@ impl BmpProtocolService for BmpServiceImpl {
             role,
             Amount::from_sat(req.seller_amount_sats),
             Amount::from_sat(req.buyer_amount_sats),
+            regtest_redirect_receivers(),
         ).map_err(|e| Status::internal(e.to_string()))?;
 
         let protocol = BMPProtocol::new(context).map_err(|e| Status::internal(e.to_string()))?;

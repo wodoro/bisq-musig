@@ -1865,16 +1865,8 @@ async fn custom_payout(
         sellers_payout_amount_excluding_fee: (SELLERS_SECURITY_DEPOSIT + TRADE_AMOUNT).to_sat(),
         fee_rate: PREPARED_TX_FEE_RATE.to_sat_per_kwu(),
     };
-    let sellers = seller
-        .musig
-        .sign_custom_payout_tx(request.clone())
-        .await?
-        .into_inner();
-    let buyers = buyer
-        .musig
-        .sign_custom_payout_tx(request)
-        .await?
-        .into_inner();
+    let sellers = sign_custom_payout(seller, request.clone()).await?;
+    let buyers = sign_custom_payout(buyer, request).await?;
     assert_eq!(
         sellers.tx_id, buyers.tx_id,
         "both traders built the same tx"
@@ -1926,6 +1918,26 @@ async fn custom_payout(
     assert_eq!(watched, BTreeSet::from(["BuyerPayout", "SellerPayout"]));
     assert!(status.alerts.is_empty(), "{:?}", status.alerts);
     Ok(())
+}
+
+/// `SignCustomPayoutTx` on `daemon`, once its chain engine saw the Deposit Tx in a block
+/// (ADR-0006 D1): until its first sync of that block the step is `TX_NOT_YET_VALID`.
+async fn sign_custom_payout(
+    daemon: &mut Daemon,
+    request: CustomPayoutPsbtRequest,
+) -> anyhow::Result<CustomPayoutPsbt> {
+    for _ in 0..50 {
+        match daemon.musig.sign_custom_payout_tx(request.clone()).await {
+            Ok(response) => return Ok(response.into_inner()),
+            Err(e)
+                if rpc::error::detail(&e).is_some_and(|d| d.reason() == Reason::TxNotYetValid) =>
+            {
+                tokio::time::sleep(WALLET_POLL_PERIOD).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("the chain engine never saw the Deposit Tx confirmed")
 }
 
 /// The seller force-closes: its daemon broadcasts the Swap Tx (RD-19). The buyer's chain engine
@@ -2964,6 +2976,20 @@ async fn publish_warning_when_valid(
     t: &mut Traders,
     side: Side,
 ) -> anyhow::Result<Transaction> {
+    publish_warning_when_valid_mining(env, t, side, |env| {
+        env.mine_block()?;
+        Ok(())
+    })
+    .await
+}
+
+/// As [`publish_warning_when_valid`], each block mined by `mine`.
+async fn publish_warning_when_valid_mining(
+    env: &mut TestEnv,
+    t: &mut Traders,
+    side: Side,
+    mine: impl Fn(&mut TestEnv) -> anyhow::Result<()>,
+) -> anyhow::Result<Transaction> {
     for _ in 0..20 {
         let request = rpc::pb::musigrpc::PublishWarningTxRequest {
             trade_id: TRADE_ID.to_owned(),
@@ -2971,7 +2997,7 @@ async fn publish_warning_when_valid(
         match t.daemon(side)?.musig.publish_warning_tx(request).await {
             Ok(response) => return Ok(consensus::deserialize(&response.into_inner().warning_tx)?),
             Err(e) if e.code() == Code::FailedPrecondition || e.code() == Code::Unavailable => {
-                env.mine_block()?;
+                mine(env)?;
                 tokio::time::sleep(WALLET_POLL_PERIOD * 5).await;
             }
             Err(e) => return Err(e.into()),
@@ -3164,6 +3190,532 @@ fn mine_exactly(env: &TestEnv, txs: &[&Transaction]) -> anyhow::Result<u32> {
         ],
     )?;
     Ok(u32::try_from(env.block_count()?)?)
+}
+
+/// Mines a block without any tx, so that the mempool stays as it is.
+fn mine_empty(env: &TestEnv) -> anyhow::Result<()> {
+    mine_exactly(env, &[])?;
+    Ok(())
+}
+
+/// Mines a block of `tx` alone, which need not be in the mempool or may conflict with it, as a
+/// miner that saw it first would.
+fn mine_raw(env: &TestEnv, tx: &Transaction) -> anyhow::Result<u32> {
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let address = rpc.get_new_address(None, None)?.assume_checked();
+    let raw = consensus::serialize(tx).to_lower_hex_string();
+    let _: bdk_wallet::serde_json::Value = rpc.call(
+        "generateblock",
+        &[
+            bdk_wallet::serde_json::json!(address.to_string()),
+            bdk_wallet::serde_json::json!([raw]),
+        ],
+    )?;
+    Ok(u32::try_from(env.block_count()?)?)
+}
+
+/// The signed Custom Payout Tx of the seller's and the buyer's signed PSBT, as either daemon
+/// finalizes it.
+fn finalize_from(sellers_psbt: &Psbt, buyers_psbt: &Psbt) -> anyhow::Result<Transaction> {
+    let key = |psbt: &Psbt| {
+        psbt.inputs[0]
+            .tap_script_sigs
+            .keys()
+            .next()
+            .map(|(key, _)| *key)
+            .context("a signature")
+    };
+    Ok(protocol::custom_payout::finalize(
+        sellers_psbt,
+        buyers_psbt,
+        &key(sellers_psbt)?,
+        &key(buyers_psbt)?,
+    )?)
+}
+
+fn custom_payout_request(seller_amount: Amount, fee_rate: FeeRate) -> CustomPayoutPsbtRequest {
+    CustomPayoutPsbtRequest {
+        trade_id: TRADE_ID.to_owned(),
+        sellers_payout_amount_excluding_fee: seller_amount.to_sat(),
+        fee_rate: fee_rate.to_sat_per_kwu(),
+    }
+}
+
+fn custom_close(peers_psbt: Vec<u8>) -> CustomCloseTradeRequest {
+    CustomCloseTradeRequest {
+        trade_id: TRADE_ID.to_owned(),
+        peers_custom_payout_psbt: peers_psbt,
+    }
+}
+
+/// The deposit payouts BP and SP together, which a custom payout splits.
+fn bp_plus_sp() -> Amount {
+    TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT + SELLERS_SECURITY_DEPOSIT
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario, best read top to bottom"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_readjusted_custom_payout_is_sent_by_the_daemon_and_confirmed_across_a_restart()
+-> anyhow::Result<()> {
+    // RP-17, RD-20 and ADR-0006 D3 to D5 end to end on regtest. A first proposal would leave the
+    // buyer dust, so neither daemon signs it and nothing is stored; a readjusted split at another
+    // rate than the prepared one is previewed, then signed by both under the previewed txid. A
+    // peer PSBT with a final witness is refused on the seller's BMP wallet and changes nothing.
+    // The seller's daemon sends the payout; both daemons are killed and restarted before it
+    // confirms, and each wallet gets exactly its output, with the fee split as the preview said.
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    trade_to_confirmed_deposit(&mut env, &mut t).await?;
+
+    let dust = custom_payout_request(bp_plus_sp() - Amount::from_sat(200), PREPARED_TX_FEE_RATE);
+    for side in [Seller, Buyer] {
+        let daemon = t.daemon(side)?;
+        let refused = daemon
+            .musig
+            .preview_custom_payout_tx(dust.clone())
+            .await
+            .expect_err("the buyer's output would be dust");
+        assert_reason(&refused, Reason::PayoutNotBuildable);
+        let refused = sign_custom_payout(daemon, dust.clone())
+            .await
+            .expect_err("the buyer's output would be dust");
+        let refused = refused.downcast::<tonic::Status>()?;
+        assert_reason(&refused, Reason::PayoutNotBuildable);
+        let status = trade_status(daemon, TRADE_ID).await?;
+        assert_eq!(
+            (status.state.as_str(), status.custom_payout),
+            ("Deposit", None)
+        );
+    }
+
+    let rate = FeeRate::from_sat_per_kwu(2_500);
+    assert_ne!(rate, PREPARED_TX_FEE_RATE);
+    let seller_amount = SELLERS_SECURITY_DEPOSIT + TRADE_AMOUNT / 2;
+    let readjusted = custom_payout_request(seller_amount, rate);
+    let preview = t
+        .daemon(Buyer)?
+        .musig
+        .preview_custom_payout_tx(readjusted.clone())
+        .await?
+        .into_inner();
+    let fee = rate * Weight::from_wu(1_182);
+    assert_eq!(preview.fee, fee.to_sat());
+    let sellers_output = seller_amount - fee / 2;
+    let buyers_output = bp_plus_sp() - sellers_output - fee;
+    assert_eq!(
+        (
+            preview.buyers_payout_amount_including_fee,
+            preview.sellers_payout_amount_including_fee
+        ),
+        (buyers_output.to_sat(), sellers_output.to_sat())
+    );
+    let sellers = sign_custom_payout(t.daemon(Seller)?, readjusted.clone()).await?;
+    let buyers = sign_custom_payout(t.daemon(Buyer)?, readjusted).await?;
+    assert_eq!(
+        (&sellers.tx_id, &buyers.tx_id),
+        (&preview.tx_id, &preview.tx_id)
+    );
+
+    let mut tampered = Psbt::deserialize(&buyers.psbt)?;
+    tampered.inputs[0].final_script_witness = Some(Witness::from_slice(&[[1u8; 64]]));
+    let seller = t.daemon(Seller)?;
+    let refused = seller
+        .musig
+        .custom_close_trade(custom_close(tampered.serialize()))
+        .await
+        .expect_err("a peer PSBT with finalization data");
+    assert_reason(&refused, Reason::PeerPsbtInvalid);
+    let status = trade_status(seller, TRADE_ID).await?;
+    assert_eq!(status.state, "CustomPayoutSigned");
+    assert!(
+        !status.custom_payout.context("signed")?.finalized,
+        "nothing of the refused PSBT is kept"
+    );
+
+    // INV-0006-02 on the node: the payout both PSBTs give passes its checks, and a copy with
+    // one altered witness signature does not; the daemon then sends exactly those bytes.
+    let [sellers_psbt, buyers_psbt] = [&sellers, &buyers].map(|p| Psbt::deserialize(&p.psbt));
+    let expected = finalize_from(&sellers_psbt?, &buyers_psbt?)?;
+    let mut altered = expected.clone();
+    let mut items = altered.input[1].witness.to_vec();
+    items[0][10] ^= 1;
+    altered.input[1].witness = Witness::from_slice(&items);
+    let rpc = env.bitcoin_core_rpc_client()?;
+    for (tx, allowed) in [(&expected, true), (&altered, false)] {
+        let raw = consensus::serialize(tx).to_lower_hex_string();
+        let result: bdk_wallet::serde_json::Value =
+            rpc.call("testmempoolaccept", &[bdk_wallet::serde_json::json!([raw])])?;
+        assert_eq!(result[0]["allowed"], allowed, "{result}");
+    }
+    let closed = seller
+        .musig
+        .custom_close_trade(custom_close(buyers.psbt.clone()))
+        .await?
+        .into_inner();
+    let payout: Transaction = consensus::deserialize(&closed.custom_payout_tx)?;
+    assert_eq!(payout, expected, "the daemon sends the tx both PSBTs give");
+    let txid = payout.compute_txid();
+    assert_eq!(txid.to_string(), preview.tx_id);
+    wait_for_mempool(&env, txid, "the Custom Payout Tx").await?;
+    assert_eq!(
+        trade_status(seller, TRADE_ID).await?.state,
+        "TradeClosed:Custom"
+    );
+    assert_eq!(
+        trade_status(t.daemon(Buyer)?, TRADE_ID).await?.state,
+        "CustomPayoutSigned",
+        "the buyer has not called CustomCloseTrade"
+    );
+
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    env.mine_block()?;
+    for side in [Seller, Buyer] {
+        wait_for_state(&mut t, side, "TradeClosed:Custom").await?;
+    }
+    let info = env
+        .bitcoin_core_rpc_client()?
+        .get_raw_transaction_info(&txid, None)?;
+    ensure!(
+        info.blockhash.is_some(),
+        "the Custom Payout Tx is in a block"
+    );
+    let values: Vec<Amount> = payout.output.iter().map(|o| o.value).collect();
+    assert_eq!(values, vec![buyers_output, sellers_output]);
+    for (side, vout, amount) in [(Buyer, 0, buyers_output), (Seller, 1, sellers_output)] {
+        let utxo = wait_for_utxo(t.daemon(side)?, OutPoint::new(txid, vout)).await?;
+        assert_eq!(
+            utxo.amount,
+            amount.to_sat(),
+            "{side:?} gets exactly its output"
+        );
+    }
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    let status = trade_status(t.daemon(Buyer)?, TRADE_ID).await?;
+    let custom = status.custom_payout.context("the buyer's custom payout")?;
+    assert_eq!(
+        (custom.tx_id.as_str(), custom.fee_rate, custom.finalized),
+        (preview.tx_id.as_str(), rate.to_sat_per_kwu(), false)
+    );
+    // INV-0003-11 (2): each Redirect reserve is held until the payout is final, then released.
+    assert_reserves_held_until_final(&env, &mut t).await?;
+    Ok(())
+}
+
+/// Checks that each trader's wallet holds its Redirect reserve locked now, and that both release
+/// it once [`protocol::chain_watch::FINAL_DEPTH`] blocks more are mined.
+async fn assert_reserves_held_until_final(env: &TestEnv, t: &mut Traders) -> anyhow::Result<()> {
+    use Side::{Buyer, Seller};
+    let reserve = protocol::fees::reserve_amount(PREPARED_TX_FEE_RATE, REDIRECT_RECEIVER_BOUND)?;
+    for side in [Seller, Buyer] {
+        let locked = Amount::from_sat(t.daemon(side)?.balance().await?.locked);
+        ensure!(locked >= reserve, "{side:?} holds its reserve: {locked}");
+    }
+    for _ in 0..protocol::chain_watch::FINAL_DEPTH {
+        mine_exactly(env, &[])?;
+    }
+    for side in [Seller, Buyer] {
+        let daemon = t.daemon(side)?;
+        wait_for(&format!("{side:?}: the reserve released"), || {
+            let mut wallet = daemon.wallet.clone();
+            async move {
+                let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+                Ok((b.locked == 0).then_some(()))
+            }
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_custom_payout_mined_instead_of_a_warning_closes_both_trades_on_it() -> anyhow::Result<()>
+{
+    // DR-02, ADR-0006 D5 and D7, ADR-0004 D6 end to end on regtest: both traders signed a custom
+    // payout, but the buyer, tired of waiting, posts its Warning Tx. The seller's close then
+    // finds the node holding the conflicting Warning Tx, so the trade stays open with the
+    // payout stored and queued. A miner takes the payout instead of the Warning Tx: the
+    // seller's trade closes on it, and the buyer's leaves BuyersWarning once, with the evidence
+    // in its ConflictingCustomPayout error state. Both survive a restart.
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    // Below the Warning Tx's fee, so that the node's replacement rules keep the Warning Tx.
+    let request = custom_payout_request(
+        SELLERS_SECURITY_DEPOSIT + TRADE_AMOUNT / 2,
+        FeeRate::from_sat_per_kwu(300),
+    );
+    let sellers = sign_custom_payout(t.daemon(Seller)?, request.clone()).await?;
+    let buyers = sign_custom_payout(t.daemon(Buyer)?, request).await?;
+
+    let warning_tx = publish_warning_when_valid(&mut env, &mut t, Buyer).await?;
+    wait_for_mempool(&env, warning_tx.compute_txid(), "the Warning Tx").await?;
+    let warning_fee = bp_plus_sp() - warning_tx.output.iter().map(|o| o.value).sum::<Amount>();
+    ensure!(
+        warning_fee > FeeRate::from_sat_per_kwu(300) * Weight::from_wu(1_182),
+        "the payout could replace the Warning Tx"
+    );
+    assert_eq!(
+        trade_status(t.daemon(Buyer)?, TRADE_ID).await?.state,
+        "BuyersWarning"
+    );
+    let seller = t.daemon(Seller)?;
+    let refused = seller
+        .musig
+        .custom_close_trade(custom_close(buyers.psbt.clone()))
+        .await
+        .expect_err("the node holds the conflicting Warning Tx");
+    assert_reason(&refused, Reason::BroadcastRejected);
+    let status = trade_status(seller, TRADE_ID).await?;
+    assert_eq!(
+        status.state, "CustomPayoutSigned",
+        "not closed on a refused send"
+    );
+    assert!(status.custom_payout.context("signed")?.finalized);
+
+    // The tx a miner that saw the payout first would take, from the two signed PSBTs: the one
+    // the seller's daemon stored, which its refused send does not return.
+    let [sellers_psbt, buyers_psbt] = [&sellers, &buyers].map(|p| Psbt::deserialize(&p.psbt));
+    let payout = finalize_from(&sellers_psbt?, &buyers_psbt?)?;
+    assert_eq!(payout.compute_txid().to_string(), sellers.tx_id);
+    mine_raw(&env, &payout)?;
+    for side in [Seller, Buyer] {
+        wait_for_state(&mut t, side, "TradeClosed:Custom").await?;
+    }
+    wait_for_error_state(&mut t, Buyer, "ConflictingCustomPayout").await?;
+    wait_for_error_state(&mut t, Seller, "").await?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    ensure!(
+        rpc.get_mempool_entry(&warning_tx.compute_txid()).is_err(),
+        "the Warning Tx left the mempool"
+    );
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    let status = trade_status(t.daemon(Buyer)?, TRADE_ID).await?;
+    assert_eq!(
+        (status.state.as_str(), status.error_state.as_str()),
+        ("TradeClosed:Custom", "ConflictingCustomPayout")
+    );
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end scenario, best read top to bottom"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_tx_that_beats_a_sent_custom_payout_frees_the_buyers_payout_across_a_restart()
+-> anyhow::Result<()> {
+    // DR-02, ADR-0006 D5 and D7 end to end on regtest: after message E both traders sign a
+    // custom payout, the buyer from BuyerReadyToRelease. The seller then runs a backup taken
+    // before it signed, releases and force-closes, so its Swap Tx is in the mempool. The buyer's
+    // close sends the payout, which replaces the Swap Tx at its higher rate, and closes on it.
+    // A miner takes the Swap Tx instead: the buyer's daemon takes the seller's key share from
+    // it, imports its payout key and moves once to TradeClosed:Forced with the evidence in its
+    // ConflictingSwap error state, its wallet owning BP with exactly its amount, across a
+    // restart. Its wallet, which recorded the payout at its broadcast and syncs from compact
+    // block filters, which never report a tx evicted, forgets the payout, or BP would stay spent
+    // by it.
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    let buyer_release = t
+        .daemon(Buyer)?
+        .musig
+        .get_partial_signatures(PartialSignaturesRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_nonce_shares: None,
+            redirection_receivers: vec![],
+            buyer_ready_to_release: true,
+        })
+        .await?
+        .into_inner();
+    t.daemon(Seller)?
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: buyer_release
+                .swap_tx_input_partial_signature
+                .context("buyer must release swap sig")?,
+            seller_ready_to_release: false,
+        })
+        .await?;
+    // The seller's backup, taken before it signs the payout.
+    let backup = tempfile::tempdir()?;
+    let seller_dir = t.dirs[Seller as usize].path().to_owned();
+    t.kill(Seller);
+    copy_dir(&seller_dir, backup.path())?;
+    t.start(&env, Seller).await?;
+
+    let rate = FeeRate::from_sat_per_kwu(5_000);
+    let request = custom_payout_request(SELLERS_SECURITY_DEPOSIT + TRADE_AMOUNT / 2, rate);
+    assert_eq!(
+        trade_status(t.daemon(Buyer)?, TRADE_ID).await?.state,
+        "BuyerReadyToRelease"
+    );
+    let sellers = sign_custom_payout(t.daemon(Seller)?, request.clone()).await?;
+    let buyers = sign_custom_payout(t.daemon(Buyer)?, request).await?;
+    assert_eq!(sellers.tx_id, buyers.tx_id);
+
+    // --- The seller from its backup: it releases and force-closes ---
+    t.kill(Seller);
+    std::fs::remove_dir_all(&seller_dir)?;
+    copy_dir(backup.path(), &seller_dir)?;
+    t.start(&env, Seller).await?;
+    let seller = t.daemon(Seller)?;
+    seller
+        .musig
+        .sign_swap_tx(SwapTxSignatureRequest {
+            trade_id: TRADE_ID.to_owned(),
+            swap_tx_input_peers_partial_signature: vec![],
+            seller_ready_to_release: true,
+        })
+        .await?;
+    let forced = seller
+        .musig
+        .close_trade(CloseTradeRequest {
+            trade_id: TRADE_ID.to_owned(),
+            my_output_peers_prv_key_share: None,
+            swap_tx: None,
+            penalty_tx_fee_rate: None,
+        })
+        .await?
+        .into_inner();
+    let swap_tx: Transaction = consensus::deserialize(
+        &forced
+            .swap_tx
+            .context("a forced close returns the Swap Tx")?,
+    )?;
+    let swap_txid = swap_tx.compute_txid();
+    wait_for_mempool(&env, swap_txid, "the Swap Tx").await?;
+
+    // --- The buyer sends the payout, which replaces the Swap Tx in the mempool ---
+    let closed = t
+        .daemon(Buyer)?
+        .musig
+        .custom_close_trade(custom_close(sellers.psbt.clone()))
+        .await?
+        .into_inner();
+    let payout: Transaction = consensus::deserialize(&closed.custom_payout_tx)?;
+    let payout_txid = payout.compute_txid();
+    assert_eq!(payout_txid.to_string(), buyers.tx_id);
+    wait_for_mempool(&env, payout_txid, "the Custom Payout Tx").await?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    ensure!(
+        rpc.get_mempool_entry(&swap_txid).is_err(),
+        "the payout replaced the Swap Tx"
+    );
+    assert_eq!(
+        trade_status(t.daemon(Buyer)?, TRADE_ID).await?.state,
+        "TradeClosed:Custom"
+    );
+
+    // --- A miner takes the Swap Tx ---
+    mine_raw(&env, &swap_tx)?;
+    wait_for_state(&mut t, Buyer, "TradeClosed:Forced").await?;
+    wait_for_error_state(&mut t, Buyer, "ConflictingSwap").await?;
+    ensure!(
+        rpc.get_mempool_entry(&payout_txid).is_err(),
+        "the payout left the mempool"
+    );
+    let buyer_payout = payout.input[0].previous_output;
+    let utxo = wait_for_utxo(t.daemon(Buyer)?, buyer_payout).await?;
+    assert_eq!(
+        utxo.amount,
+        (TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).to_sat(),
+        "the buyer's wallet owns BP with the key from the Swap Tx"
+    );
+    wait_for_state(&mut t, Seller, "TradeClosed:Forced").await?;
+    t.kill_and_restart_both(&env, TRADE_ID).await?;
+    let status = trade_status(t.daemon(Buyer)?, TRADE_ID).await?;
+    assert_eq!(
+        (status.state.as_str(), status.error_state.as_str()),
+        ("TradeClosed:Forced", "ConflictingSwap")
+    );
+    let utxo = wait_for_utxo(t.daemon(Buyer)?, buyer_payout).await?;
+    assert_eq!(
+        utxo.amount,
+        (TRADE_AMOUNT + BUYERS_SECURITY_DEPOSIT).to_sat()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_warning_that_replaces_a_sent_custom_payout_is_answered_by_the_redirect()
+-> anyhow::Result<()> {
+    // INV-0006-09 on regtest: the seller sends a payout at a rate below the Warning Tx's and
+    // closes on it. Before it confirms, the buyer posts its Warning Tx, which replaces the
+    // payout in the mempool. The seller's closed trade still watches BP and SP, answers the
+    // confirmed Warning Tx with its Redirect Tx before the buyer's claim, and both trades close
+    // on the Redirect Tx. The seller's wallet, which recorded the payout at its broadcast and
+    // syncs from compact block filters, which never report a tx evicted, forgets the payout
+    // once the Warning Tx confirmed, or it would count the payout's output as its own for good.
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::new()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let deposit = trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    let request = custom_payout_request(
+        SELLERS_SECURITY_DEPOSIT + TRADE_AMOUNT / 2,
+        FeeRate::from_sat_per_kwu(300),
+    );
+    sign_custom_payout(t.daemon(Seller)?, request.clone()).await?;
+    let buyers = sign_custom_payout(t.daemon(Buyer)?, request).await?;
+    let closed = t
+        .daemon(Seller)?
+        .musig
+        .custom_close_trade(custom_close(buyers.psbt.clone()))
+        .await?
+        .into_inner();
+    let payout_txid =
+        consensus::deserialize::<Transaction>(&closed.custom_payout_tx)?.compute_txid();
+    wait_for_mempool(&env, payout_txid, "the Custom Payout Tx").await?;
+    assert_eq!(
+        trade_status(t.daemon(Seller)?, TRADE_ID).await?.state,
+        "TradeClosed:Custom"
+    );
+    // Output 1 is the seller's: its wallet counts it as pending from the broadcast on.
+    wait_for_utxo(t.daemon(Seller)?, OutPoint::new(payout_txid, 1)).await?;
+
+    // Empty blocks until the buyer's Warning Tx is valid, so that the payout stays unconfirmed.
+    let warning_tx =
+        publish_warning_when_valid_mining(&mut env, &mut t, Buyer, |env| mine_empty(env)).await?;
+    wait_for_mempool(&env, warning_tx.compute_txid(), "the Warning Tx").await?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    ensure!(
+        rpc.get_mempool_entry(&payout_txid).is_err(),
+        "the Warning Tx replaced the payout"
+    );
+    env.mine_block()?;
+    // The seller's driver waits one block past the Warning Tx's for pending messages
+    // (`REGTEST_TIMING.message_grace`, ADR-0002 D5) before it sends its Redirect Tx.
+    mine_empty(&env)?;
+    let redirect_txid: Txid = deposit.txids.sellers_redirect_tx_id.parse()?;
+    wait_for_mempool(&env, redirect_txid, "the seller's Redirect Tx").await?;
+    env.mine_block()?;
+    for side in [Seller, Buyer] {
+        wait_for_state(&mut t, side, "SellersRedirect").await?;
+    }
+    let seller_wallet = t.daemon(Seller)?.wallet.clone();
+    wait_for("the seller's wallet to forget the replaced payout", || {
+        let mut wallet = seller_wallet.clone();
+        async move {
+            let utxos = wallet
+                .list_utxos(ListUtxosRequest {})
+                .await?
+                .into_inner()
+                .utxos;
+            let payout = payout_txid.to_string();
+            Ok(utxos.iter().all(|u| u.tx_id != payout).then_some(()))
+        }
+    })
+    .await?;
+    // INV-0003-11 (2): no reserve goes before the Redirect Tx is final.
+    assert_reserves_held_until_final(&env, &mut t).await?;
+    Ok(())
 }
 
 #[expect(

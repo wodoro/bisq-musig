@@ -1,14 +1,16 @@
 use std::io::Write as _;
 use std::mem;
 use std::sync::LazyLock;
+use std::time::UNIX_EPOCH;
 
 use bdk_electrum::BdkElectrumClient;
 use bdk_electrum::bdk_core::bitcoin::bip32::Xpriv;
 use bdk_electrum::electrum_client::Client;
 use bdk_wallet::bitcoin::{
-    Address, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, XOnlyPublicKey,
-    absolute, secp256k1,
+    Address, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, Txid,
+    XOnlyPublicKey, absolute, secp256k1,
 };
+use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::coin_selection::CoinSelectionAlgorithm;
 use bdk_wallet::descriptor::{Descriptor, ExtendedDescriptor};
 use bdk_wallet::miniscript::ToPublicKey as _;
@@ -98,6 +100,16 @@ pub trait ProtocolWalletApi {
     /// a Warning Tx, so that the two confirm together at the request's target (ADR-0003 D4 (b)).
     /// The child is not broadcast nor recorded: it goes out with its parent as a package.
     fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction>;
+    /// Stops counting the unconfirmed `txid`, and what spends it, as pending, as a competing
+    /// spend of one of its inputs confirmed: no compact block filter sync reports a tx evicted,
+    /// so the coins it spends would stay spent for good. Local bookkeeping only: a tx that
+    /// confirms after all is canonical again from its block. A txid the wallet does not hold, or
+    /// no longer holds as pending, changes nothing.
+    ///
+    /// # Errors
+    /// [`WalletErrorKind::TransactionConfirmed`] while the wallet still sees it, or a tx that
+    /// spends it, confirmed, as before it synced a reorg; nothing is changed then.
+    fn forget_conflicted_tx(&mut self, txid: Txid) -> Result<()>;
     /// Builds and signs the reclaim of `coins`: one tx that spends exactly these unspent coins
     /// of this wallet, locked ones included, to a fresh change address at `fee_rate` (ADR-0005
     /// D7, see [`crate::reclaim`]). It double-spends the Deposit Tx whose inputs they are. The tx
@@ -284,6 +296,10 @@ impl ProtocolWalletApi for MemWallet {
         self.wallet.build_cpfp_child(request)
     }
 
+    fn forget_conflicted_tx(&mut self, txid: Txid) -> Result<()> {
+        self.wallet.forget_conflicted_tx(txid)
+    }
+
     fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction> {
         self.wallet.build_reclaim_tx(coins, fee_rate)
     }
@@ -367,6 +383,26 @@ impl ProtocolWalletApi for Wallet {
     fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction> {
         let locked: Vec<OutPoint> = self.list_locked_unspent().collect();
         cpfp::build_cpfp_child(self, request, &|outpoint| locked.contains(&outpoint))
+    }
+
+    /// Marks `txid` alone evicted. That covers the trait's promise: `bdk_chain` keeps no tx
+    /// canonical that spends a non-canonical one, so what spends it stops being pending too, and
+    /// a tx with a confirmed descendant is itself confirmed (transitively), so it is refused.
+    fn forget_conflicted_tx(&mut self, txid: Txid) -> Result<()> {
+        let last_seen = match self.get_tx(txid).map(|tx| tx.chain_position) {
+            None => return Ok(()),
+            Some(ChainPosition::Confirmed { .. }) => {
+                return Err(WalletErrorKind::TransactionConfirmed(txid));
+            }
+            Some(ChainPosition::Unconfirmed { last_seen, .. }) => last_seen.unwrap_or(0),
+        };
+        // A tx stays canonical while its eviction is older than its last sighting.
+        let now = UNIX_EPOCH
+            .elapsed()
+            .map_err(WalletErrorKind::generic)?
+            .as_secs();
+        self.apply_evicted_txs([(txid, now.max(last_seen))]);
+        Ok(())
     }
 
     fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction> {

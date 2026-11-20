@@ -434,7 +434,8 @@ fn own_spends<'a>(status: &'a TradeChainStatus, coins: &[OutPoint]) -> Vec<&'a S
 /// `TradeStatus.depositTimeout`: `RECLAIMED` once a tx other than the Deposit Tx spent one of
 /// our deposit inputs with [`FINAL_DEPTH`] confirmations, so the deposit can never confirm;
 /// `RECLAIMING` from the deadline at which [`due_reclaim`] reclaims, or once such a spend is seen
-/// or queued, until then; empty otherwise, also once the Deposit Tx was in a block.
+/// or queued, until then; empty otherwise, and always with the Deposit Tx in a block, as
+/// [`due_reclaim`] reads it, before the driver has withdrawn a reclaim still queued.
 pub(crate) fn deposit_timeout(
     model: &TradeModel,
     status: Option<&TradeChainStatus>,
@@ -443,6 +444,9 @@ pub(crate) fn deposit_timeout(
     let (Ok(coins), Ok(deposit_txid)) = (model.my_deposit_inputs(), model.deposit_txid()) else {
         return "";
     };
+    if status.is_some_and(|s| s.deposit.confirmations >= TRIGGER_DEPTH) {
+        return "";
+    }
     let spends = status.map(|s| own_spends(s, &coins)).unwrap_or_default();
     if spends.iter().any(|s| s.confirmations >= FINAL_DEPTH) {
         return "RECLAIMED";
