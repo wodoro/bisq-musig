@@ -57,7 +57,7 @@ Every entry is Proposed (needs maintainer ratification). An ADR that names a com
 | ADR-0009 | BT-02: Open point 13 binds any FSM that drives musigd | Open point 13 | 0c0752e; the scope document marked as to be added in 3538962, 3ab4148 |
 | ADR-0009 | SR-65: the owner-only wallet directory and files | D2, INV-0009-41 | cc7de6e |
 | ADR-0009 | Behaviour changes of `SendToAddress` and `CloseTrade`; field registry rows for `TradeStatus` field 10 and the kept `CloseTradeRequest` field 3 | D5 | 081a94d, 3538962 |
-| ADR-0008 | PM-01: effort decision on the BETA values, the date rule and release criteria 9 to 12 | Open point 1 | 770a3ec |
+| ADR-0008 | PM-01: effort decision on the BETA values, the date rule, release criteria 9 to 11 and the consent step criterion of bisq2 `activation.md` (cited by content, as that file has no number for it yet) | Open point 1 | 770a3ec; the consent step renumbered 13 in 35b0f99 (N14), then cited by content in d85d9dd |
 | ADR-0007 | PM-12: until a remainder receiver is ratified, the legacy donation addresses are not MuSig receivers, and the funds they hold are an operational matter (roles#80) | D7, Open point 4 | 6b5daf9 |
 | ADR-0007 | PM-12 review: the bisq2 section on the legacy donation addresses is named as not written yet, the `FeeReceiverService` statement as a source search, and the marker as awaiting maintainer ratification | D7, Open point 4 | 5544064 |
 | ADR-0005 | RW-07: the limits of the payment refusal rule as the harness node answers them in a test, the take-back of every other RPC error answer; the release case of the abandon guard; the bisq2 commit for "no client sends swapTx" | D8, INV-0005-16, Implementation step 4 | 42c11ae |
@@ -65,6 +65,12 @@ Every entry is Proposed (needs maintainer ratification). An ADR that names a com
 | ADR-0009 | SR-65: the mode change warning, the way forward when a mode cannot be set, the trust in a directory others could write; the -27 answer of `SendToAddress` and the bisq2 commit read | D2, D5 | 29bab92 |
 | ADR-0005 | RW-07: the bound of a payment take-back (a retry from other coins can pay twice) and the question of narrowing the take-back codes | D8, Open point 16 | 357eb25 |
 | ADR-0004 | BT-40: the Redirect reserve released at the same final spend, and the question of when to release it | D6 implementation note, Open point 13 | e1fb1dd |
+| ADR-0008 | BT-28: BETA and GA allow BTC/fiat markets only, DEV every market with a Bitcoin leg; GA altcoin markets stay excluded for now; the bisq2 code follows the GA half only with the BT-28 policy change; why DEV may stay open | D1, INV-0008-07, Open point 12, Implementation note 1 | ef52e4c, b3ef3cb |
+| ADR-0008 | BU-30: bisq2 `take-offer.md` is cited by section, not by line | Context, Already stated by maintainers, Q4, D1, D4 | ef52e4c, 99e048b, 84c216e; pinned to bisq2 08206f39ed in 29dad8b |
+| ADR-0008 | DR-17: where each D4 factor is read, the Bisq 1 signed witness system, the Fiat Payment Witness and burned BSQ not adopted, the read Discussion #4164 comments, the rejected Q4 option E, the questions to the owner, and the objection to a rate limit that passes when no oracle answers | D4, Q4, Already stated by maintainers, Open point 3 | 84c216e, 79cd20c, 85e6ee3 |
+| ADR-0008 | BT-44: proposals#478 and bisq-musig#4 as inputs; no rail-specific rule until the tiers are ratified | Open point 3 | 84c216e |
+| ADR-0002 | BT-44: proposals#297 and discussion #3582 as inputs, and what a per-market W would need | Open point 1 | a61ea45, b6e00a6 |
+| ADR-0006 | DR-08: why Q6 option B does not exist on this contract, with the daemon tests of both directions, for an unmodified seller daemon | D7 | 3b2a6fc, b433c12 |
 | ADR-0006 A1 | `PreviewCustomPayoutTx` and the RP-17 readjustment before the signature | Amendments | 53659a1 |
 | ADR-0006 A2 | D1 in the daemon: the states and chain conditions in which a signature is taken | Amendments | 53659a1 |
 | ADR-0006 A3 | D5 order and storage: verify, store, queue, send, then close | Amendments | 53659a1 |
@@ -73,6 +79,7 @@ Every entry is Proposed (needs maintainer ratification). An ADR that names a com
 | ADR-0006 A6 | `TradeStatus.customPayout` and its `sendState`, whose last known submission outcome the trade record keeps across a restart (`TradeRecord.custom_payout_last_send`, SR-57) | Amendments | 53659a1, ffac900; the restart rule changed in 4d33814 (SR-57) |
 | ADR-0006 | Custom payout fee floor | Open point 10 | da26830 |
 | ADR-0009 | `BumpFee` in the replay table, error rows for the fee wire, `FEES_TOO_HIGH`, `DEPOSIT_RECLAIMING`, the proto field registry (`feeRateNegotiation`, `reserveShortfall`) and INV-0009-10 | D3, D4, D5, Executable invariants | 4fdabfa, dbf9aa2, a92cb82, 5640e2a, 3764e74 |
+| ADR-0006, ADR-0008 | MM05 round 2: the D7 exclusion holds for a daemon that keeps its state (a restored seller is the A4 case), the devMode residual before the `GetInfo` report, criterion 8 of `activation.md` must list the consent step, an oracle quorum for a pass in Open point 3 (e) and its (b) lead-in, and the rule 7 scope of the `ProtocolSubStates.md` note | ADR-0006 D7, ADR-0008 D1, Open points 1 and 3 | b703a1a, 4ffac23, 8335039, d1f3b1c, 0bbd45f |
 
 Every commit that changed an ADR between the reconciliation (75b235a) and 14f58e0, oldest first (`git log --no-merges 75b235a..14f58e0 -- concept/decisions/<file>`). A ratification that reviews by commit needs all of them:
 

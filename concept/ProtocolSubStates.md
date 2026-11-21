@@ -48,3 +48,9 @@ Something like checkWarningKeysExchanged(...) could be called and returns true i
     The trade ends in arbitration. The daemon's `TradeState` gets no substates for it (ADR-0006 D8): the trade ends in a Redirect closure, and the arbitration process lives in bisq2's dispute states.
 12. time trigger if we posted the WarningTx and RedirectTx did not appear on chain yet.
 13. Seller or Buyer broadcast ClaimTx. Workflow ends with ClaimTx.
+
+---
+
+Status note (agent addition, not a maintainer review; added by the MuSig completion effort on 2026-11-21): this document is the 2025-04 concept of the state machine. How the Java FSM and the daemon implement each numbered substate is to be mapped in bisq2 `docs/specifications/trade/mu-sig/protocol-substates.md` (BT-45, not yet written at bisq2 67fcb205c7), which is then authoritative for what the code does; Java does not mirror the numbered substates one to one.
+
+The Warning-path triggers and responses (the concept's substates 8 to 13, with t1, the RedirectTx and the ClaimTx, plus the PenaltyTx of ADR-0001, which this concept does not name) and the seller's SwapTx when due are owned by the daemon per ADR-0005 D1, which is Proposed and contested for the automatic Redirect, Penalty and Claim (ADR-0005 Open point 6). The 24 h close timeout and the seller's keyless close fallback are owned by bisq2 (bisq2 `docs/specifications/trade/mu-sig/close-timeouts.md`, rules 1 to 6, and the seller's keyless fallback of rule 7).
