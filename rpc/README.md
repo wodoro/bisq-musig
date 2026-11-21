@@ -94,7 +94,7 @@ broadcast via the Bitcoin Core RPC connection above; on regtest with a `--wallet
 
 The chain engine watches every trade's deposit and outputs, resubmits the trade txs it sent until they are final, and closes the buyer's trade from a Swap Tx on chain. It runs on:
 
-- the Bitcoin Core RPC node with `--chain-watch` (any network; the node gets every tx and sees every watched output);
+- the Bitcoin Core RPC node with `--chain-watch` (any network; the node gets every tx and sees every watched output). The engine fetches every block from the oldest open trade's start height, so the node must not prune: `musigd` refuses a pruned node at start with exit code 78;
 - otherwise, on regtest only, compact block filters from the `--wallet-peer` peers, through a filter node apart from the wallet's own sync. Its peers see which blocks it fetches and which txs it sends. On other networks that node would download every header and filter from genesis at each start, so there nothing watches open trades without `--chain-watch`, and `musigd` warns of it.
 
 A running engine syncs every `--wallet-poll-secs` seconds (default 10), so `musigd` refuses a value of 0 then. Until the filter node has synced, trade calls that need the chain tip answer `UNAVAILABLE` with reason `CHAIN_BACKEND_UNAVAILABLE` and can be retried.
@@ -108,6 +108,12 @@ password, and addresses travel as `PubAddressInfo` messages rather than bare str
 `OpenOrCreateWalletRequest` in the proto; one that doesn't is refused with `INVALID_ARGUMENT`, whose message states the
 rules in plain English for the user. These divergences are listed at the top of the proto and are meant to be upstreamed
 into bisq2; until then, bisq2's `WalletGrpcClient` needs matching changes to talk to this service.
+
+### Where this is tracked
+
+- The bisq2-facing wallet API (`wallet.Wallet` service): [bisq-musig#180](https://github.com/bisq-network/bisq-musig/issues/180) and its sub-issues.
+- Daemon transport, authentication, errors and versioning: [ADR-0009](../concept/decisions/0009-daemon-transport-errors-distribution.md).
+- The trade protocol engine: [bisq-musig#62](https://github.com/bisq-network/bisq-musig/issues/62).
 
 ### Building and running the code
 

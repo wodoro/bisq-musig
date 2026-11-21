@@ -3,7 +3,7 @@ use std::str::FromStr as _;
 
 use base64::Engine as _;
 use bdk_kyoto::bip157::tokio;
-use bdk_kyoto::{FeeRate, TrustedPeer};
+use bdk_kyoto::{FeeRate, HashCheckpoint, TrustedPeer};
 use bdk_wallet::bitcoin::{Address, Amount, Network};
 use bdk_wallet::error::CreateTxError::OutputBelowDustLimit;
 use bdk_wallet::psbt::PsbtUtils as _;
@@ -15,6 +15,7 @@ use secp::Scalar;
 use tempfile::{TempDir, tempdir};
 use testenv::TestEnv;
 use wallet::bmp_wallet::*;
+use wallet::chain_data_source::FlooredScanner;
 use wallet::error::WalletErrorKind;
 use wallet::password::Password;
 use wallet::persisted::DBStorage;
@@ -326,6 +327,159 @@ async fn restore_and_find_the_funds_of_the_original(reopen: bool) -> anyhow::Res
         Some(RESTORE_LOOKAHEAD + 30),
         "the restored wallet must reveal up to its highest used address"
     );
+    Ok(())
+}
+
+/// A node with mature coins to pay from, so that no funding mines blocks, and a scan floor at its
+/// tip (RW-33): the scans of wallets at genesis start with the next block, as on mainnet they
+/// start after `taproot_floor`.
+fn node_with_a_floor_at_its_tip() -> anyhow::Result<(TestEnv, HashCheckpoint)> {
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    let floor = floor_at_tip(&env)?;
+    Ok((env, floor))
+}
+
+fn floor_at_tip(env: &TestEnv) -> anyhow::Result<HashCheckpoint> {
+    Ok(HashCheckpoint::new(
+        u32::try_from(env.block_count()?)?,
+        env.best_block_hash()?,
+    ))
+}
+
+fn floored(env: &TestEnv, floor: HashCheckpoint) -> FlooredScanner {
+    let peer = TrustedPeer::from_socket_addr(env.p2p_socket_addr().unwrap());
+    FlooredScanner::new(CBFScanner::new(vec![peer]), floor)
+}
+
+/// Whether the wallet's chain reached the node's tip, which it does only if the update, whose
+/// headers start above the floor, connected to the wallet's genesis checkpoint.
+fn at_node_tip(wallet: &BMPWallet, env: &TestEnv) -> anyhow::Result<bool> {
+    let tip = wallet.latest_checkpoint();
+    Ok(u64::from(tip.height()) == env.block_count()? && tip.hash() == env.best_block_hash()?)
+}
+
+/// RW-33: a restore that scans from a floor finds the funds of the original mined after it, also
+/// past both lookaheads (the repeated pass starts at the floor too), and its chain connects.
+#[tokio::test]
+async fn a_restore_from_a_scan_floor_finds_the_funds_mined_after_it() -> anyhow::Result<()> {
+    let (mut env, floor) = node_with_a_floor_at_its_tip()?;
+    let original = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let words = original.get_seed_phrase(&test_password())?;
+    let used = [3, 75, RESTORE_LOOKAHEAD - 10, RESTORE_LOOKAHEAD + 30];
+    let amount = Amount::from_sat(100_000);
+    for index in used {
+        let address = original.peek_address(KeychainKind::External, index).address;
+        env.fund_address(&address, amount)?;
+    }
+    env.mine_blocks(2)?;
+    drop(original);
+
+    let path = env.new_temp_path();
+    let mut restored = BMPWallet::restore(path.into(), &words, &test_password(), Network::Regtest)?;
+    restored.sync_all(&floored(&env, floor)).await?;
+
+    assert_eq!(restored.balance(), amount * 4);
+    assert_eq!(
+        restored.derivation_index(KeychainKind::External),
+        Some(RESTORE_LOOKAHEAD + 30)
+    );
+    assert!(at_node_tip(&restored, &env)?, "the update connected");
+    Ok(())
+}
+
+/// RW-33: a new wallet's first sync from a floor finds its funds and connects. Reopened, it
+/// syncs from its own checkpoint and not from a floor: given a floor at the block of the next
+/// payment, it still finds that payment, which a scan from the floor would skip.
+#[tokio::test]
+async fn a_new_wallet_syncs_from_a_scan_floor_and_then_from_its_checkpoint() -> anyhow::Result<()> {
+    let (mut env, floor) = node_with_a_floor_at_its_tip()?;
+    let dir = env.new_temp_path().to_path_buf();
+    let dir = dir.as_path();
+    let mut wallet = BMPWallet::new(dir.into(), &test_password(), Network::Regtest)?;
+    let address = wallet.next_unused_address(KeychainKind::External);
+    env.fund_address(&address, Amount::from_sat(100_000))?;
+    env.mine_block()?;
+    let source = floored(&env, floor);
+    wallet.sync_all(&source).await?;
+    assert_eq!(wallet.balance(), Amount::from_sat(100_000));
+    assert!(at_node_tip(&wallet, &env)?, "the update connected");
+    drop(wallet);
+
+    let mut reopened = BMPWallet::load_wallet(dir.into(), Network::Regtest, &test_password())?;
+    env.fund_address(&address, Amount::from_sat(50_000))?;
+    env.mine_block()?;
+    reopened
+        .sync_all(&floored(&env, floor_at_tip(&env)?))
+        .await?;
+    assert_eq!(reopened.balance(), Amount::from_sat(150_000));
+    assert!(at_node_tip(&reopened, &env)?);
+    Ok(())
+}
+
+/// RW-33: a new wallet whose revealed addresses run past the gap is scanned from the floor with
+/// its revealed scripts plus the lookahead, as a sync from genesis would be, so it finds funds on
+/// the last revealed address and on one in the lookahead past it.
+#[tokio::test]
+async fn a_new_wallet_finds_funds_beyond_the_gap_through_the_scan_floor() -> anyhow::Result<()> {
+    const REVEALED: u32 = 120;
+    let (mut env, floor) = node_with_a_floor_at_its_tip()?;
+    let mut wallet = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let revealed = wallet
+        .reveal_addresses_to(KeychainKind::External, REVEALED)
+        .count();
+    assert_eq!(revealed, usize::try_from(REVEALED)? + 1);
+    let amount = Amount::from_sat(100_000);
+    for index in [REVEALED, REVEALED + 40] {
+        let address = wallet.peek_address(KeychainKind::External, index).address;
+        env.fund_address(&address, amount)?;
+    }
+    env.mine_block()?;
+    wallet.sync_all(&floored(&env, floor)).await?;
+    assert_eq!(wallet.balance(), amount * 2);
+    Ok(())
+}
+
+/// RW-33: funds mined at or below the floor are not found, by a restore or a new wallet: the scan
+/// starts with the block after it. On mainnet that block is the first with Taproot active.
+#[tokio::test]
+async fn funds_at_or_below_the_scan_floor_are_not_found() -> anyhow::Result<()> {
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    let original = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let words = original.get_seed_phrase(&test_password())?;
+    let below = original.peek_address(KeychainKind::External, 0).address;
+    let after = original.peek_address(KeychainKind::External, 1).address;
+    env.fund_address(&below, Amount::from_sat(100_000))?;
+    env.mine_block()?;
+    let floor = floor_at_tip(&env)?;
+    env.fund_address(&after, Amount::from_sat(50_000))?;
+    env.mine_block()?;
+
+    let mut restored = BMPWallet::restore(
+        env.new_temp_path().into(),
+        &words,
+        &test_password(),
+        Network::Regtest,
+    )?;
+    restored.sync_all(&floored(&env, floor)).await?;
+    assert_eq!(restored.balance(), Amount::from_sat(50_000), "restore");
+
+    let mut same_keys = original;
+    same_keys.sync_all(&floored(&env, floor)).await?;
+    assert_eq!(same_keys.balance(), Amount::from_sat(50_000), "new wallet");
     Ok(())
 }
 

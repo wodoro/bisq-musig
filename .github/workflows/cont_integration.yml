@@ -20,11 +20,15 @@ jobs:
         id: filter
         uses: dorny/paths-filter@v4
         with:
+          # A change to this workflow runs every job it defines, and one to the guard script runs
+          # the rpc job, which runs it.
           filters: |
             wallet:
               - 'wallet/**'
+              - '.github/workflows/cont_integration.yml'
             protocol:
               - 'protocol/**'
+              - '.github/workflows/cont_integration.yml'
             rpc:
               - 'rpc/**'
               - 'chain/**'
@@ -33,6 +37,8 @@ jobs:
               - 'testenv/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'check-no-node-download.sh'
+              - '.github/workflows/cont_integration.yml'
 
   wallet:
     name: Build and test wallet
@@ -149,6 +155,11 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
+      # RW-29: no crate that downloads or starts a Bitcoin node or electrs outside the
+      # dev-dependencies of the daemon, where only the test harness may use one.
+      - name: No node-downloading dependency
+        run: ./check-no-node-download.sh
+
       - name: Build
         run: cargo build --locked -p chain -p rpc -p testenv
 
@@ -160,6 +171,78 @@ jobs:
       - name: Unit and Integration tests
         timeout-minutes: 90
         run: RUST_LOG=off cargo test --locked -p chain -p rpc -p testenv
+
+  # Windows x86_64 is a release target of the daemon (ADR-0009). Neither job runs a wallet, rpc or
+  # compact block filter test: those test targets need testenv, whose electrsd 0.36.1 build script
+  # uses std::os::unix unconditionally (electrsd-0.36.1/build.rs:14), so they cannot build here.
+  # Both jobs are unverified until their first upstream run. No cache action: its Windows paths
+  # are unverified too.
+  windows-chain:
+    name: Build and test chain on Windows
+    permissions:
+      contents: read
+    needs: changes
+    if: needs.changes.outputs.rpc == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+
+      # One invocation per step and package, so that feature unification never pulls in the
+      # wallet's bundled-sqlcipher, which needs OpenSSL on Windows (see windows-daemon); chain
+      # reaches rusqlite only through bdk_chain with plain bundled.
+      - name: Build
+        run: cargo build --locked -p chain
+
+      - name: Clippy
+        run: cargo clippy --locked -p chain
+
+      - name: Unit tests
+        run: cargo test --locked -p chain
+
+  # Probes the Windows release build of the daemon, expected to fail until the OpenSSL location is
+  # right, so a failure does not turn the workflow red. The wallet's bundled-sqlcipher needs
+  # OPENSSL_DIR on a Windows host and then links the system libcrypto dynamically
+  # (libsqlite3-sys-0.28.0/build.rs:66-75,149-166,196-200), which ADR-0009 D7 does not allow for
+  # a release (follow-up: a vendored or static libcrypto). The library layout under the runner's
+  # preinstalled OpenSSL is unverified. Drop continue-on-error once the job is green. A red probe
+  # does not fail the workflow, so read its result by hand; the libcrypto follow-up is tracked
+  # under RW-33.
+  windows-daemon:
+    name: Build wallet and rpc on Windows (probe)
+    permissions:
+      contents: read
+    needs: changes
+    if: needs.changes.outputs.rpc == 'true'
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+
+      # A pinned version of the Chocolatey package, which carries the upstream protoc release.
+      - name: Install dependencies
+        run: choco install protoc --version 35.1.0 -y --no-progress
+
+      - name: Build
+        env:
+          OPENSSL_DIR: 'C:\Program Files\OpenSSL'
+        run: cargo build --locked -p wallet -p rpc
+
+      - name: Clippy
+        env:
+          OPENSSL_DIR: 'C:\Program Files\OpenSSL'
+        run: cargo clippy --locked -p wallet -p rpc
 
   rpc-java:
     name: Java integration tests against musigd

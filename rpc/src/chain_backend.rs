@@ -26,6 +26,14 @@ const RPC_VERIFY_ERROR: i32 = -25;
 const RPC_VERIFY_REJECTED: i32 = -26;
 const RPC_VERIFY_ALREADY_IN_UTXO_SET: i32 = -27;
 
+/// What `getblockchaininfo` tells of the node's chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeChain {
+    pub network: Network,
+    /// Whether the node deletes old blocks (`-prune`), which it then cannot serve.
+    pub pruned: bool,
+}
+
 /// Reads the chain from, and submits txs to, a Bitcoin Core node. The blocking RPC calls run on
 /// the blocking thread pool, so they never hold up the async runtime.
 pub struct CoreRpcChain {
@@ -42,13 +50,17 @@ impl CoreRpcChain {
         }
     }
 
-    /// The network of the node's chain, to check against the wallet's.
-    pub async fn network(&self) -> Result<Network, ChainApiError> {
+    /// The node's network and whether it prunes blocks, to check before the chain engine
+    /// watches trades on it.
+    pub async fn node_chain(&self) -> Result<NodeChain, ChainApiError> {
         let info = self
             .blocking(RpcApi::get_blockchain_info)
             .await
             .map_err(backend_error)?;
-        Ok(info.chain)
+        Ok(NodeChain {
+            network: info.chain,
+            pruned: info.pruned,
+        })
     }
 
     /// Runs `call` on the blocking pool. The engine's call timeout drops this future but cannot

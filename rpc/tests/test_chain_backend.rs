@@ -3,25 +3,30 @@
 //! `FINAL_DEPTH`, and single and package submissions with the node's answers mapped.
 
 use std::collections::HashMap;
+use std::fs;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use bdk_bitcoind_rpc::bitcoincore_rpc::json::{CreateRawTransactionInput, SignRawTransactionInput};
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Client, RpcApi as _};
 use bdk_wallet::bitcoin::transaction::Version;
-use bdk_wallet::bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, Transaction, Witness};
+use bdk_wallet::bitcoin::{Amount, FeeRate, Network, OutPoint, ScriptBuf, Transaction, Witness};
 use bdk_wallet::serde_json::{Value, json};
 use chain::observe::{
     BroadcastOutcome, Broadcaster as _, ChainSource as _, ChainWatcher, Submission, Watch,
     WatchFact, WatchKey,
 };
 use protocol::chain_watch::FINAL_DEPTH;
+use rpc::auth::COOKIE_FILE;
 use rpc::chain_backend::CoreRpcChain;
 use rpc::fee_estimate::{ESTIMATE_TARGET_BLOCKS, FeeSource as _};
+use rpc::lifecycle::exit_code;
 use testenv::{TestEnv, procs};
 
 /// The bound of each test ([`procs::Watchdog::for_test`]).
-const TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
+const TEST_BOUND: Duration = Duration::from_secs(600);
 
 fn mature_coin(client: &Client) -> Result<(OutPoint, Amount)> {
     let coin = client
@@ -368,6 +373,86 @@ async fn a_parent_below_the_dynamic_mempool_minimum_goes_out_with_a_child() -> R
         BroadcastOutcome::Accepted,
         "with a child"
     );
+    Ok(())
+}
+
+/// RW-29: the backend reports an unpruned node as such, with its network.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unpruned_node_is_reported_with_its_network() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let (_env, _client, chain) = setup()?;
+    let node = chain.node_chain().await?;
+    assert_eq!(node.network, Network::Regtest);
+    assert!(!node.pruned);
+    Ok(())
+}
+
+/// Kills the process on drop, so that a failed assertion leaves no daemon behind.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Both fail only for a process that is gone already.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// RW-29: a node started with `-prune` is reported as pruned, and musigd refuses to start its
+/// chain engine on it with exit code 78, naming the pruning, before it serves anything: the
+/// engine would fail to fetch a deleted block and stop watching every trade.
+#[tokio::test(flavor = "multi_thread")]
+async fn musigd_refuses_to_watch_trades_on_a_pruned_node_with_exit_78() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut config = testenv::Config {
+        electrs: false,
+        ..testenv::Config::default()
+    };
+    // Bitcoin Core refuses -txindex beside -prune; 550 MiB is its smallest prune target.
+    config.bitcoind.args.retain(|arg| *arg != "-txindex=1");
+    config.bitcoind.args.push("-prune=550");
+    let env = TestEnv::new_with_conf(config)?;
+    let chain = CoreRpcChain::new(Arc::new(env.bitcoin_core_rpc_client()?));
+    assert!(chain.node_chain().await?.pruned);
+
+    let dir = tempfile::tempdir()?;
+    let credentials = dir.path().join("bitcoind.credentials");
+    fs::write(
+        &credentials,
+        format!("bitcoin:{}", env.bitcoin_rpc_password()),
+    )?;
+    let stderr = dir.path().join("musigd.stderr");
+    let data_dir = dir.path().join("data");
+    let mut musigd = Running(
+        Command::new(env!("CARGO_BIN_EXE_musigd"))
+            .args(["--port", "0", "--data-dir"])
+            .arg(&data_dir)
+            .arg("--bitcoin-rpc-url")
+            .arg(format!("http://127.0.0.1:{}", env.bitcoin_rpc_port()))
+            .arg("--bitcoin-rpc-credentials-file")
+            .arg(&credentials)
+            .arg("--wallet-dir")
+            .arg(dir.path().join("wallet"))
+            .arg("--chain-watch")
+            .env("RUST_LOG", "off")
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr)?)
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = musigd.0.try_wait()? {
+            break status;
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("musigd did not exit on a pruned node");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let message = fs::read_to_string(&stderr)?;
+    assert_eq!(status.code(), Some(exit_code::CONFIG.into()), "{message}");
+    assert!(message.contains("prunes"), "{message}");
+    assert!(!data_dir.join(COOKIE_FILE).exists(), "it served nothing");
     Ok(())
 }
 

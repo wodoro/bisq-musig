@@ -18,7 +18,7 @@ use rpc::auth::{self, AuthToken, BindPolicy, Cookie, InstanceId};
 use rpc::bmp_wallet_service::{
     BMPWalletServiceImpl, BitcoinCoreChainApi, BmpWalletImpl, CoreThenPeersChainApi,
 };
-use rpc::chain_backend::CoreRpcChain;
+use rpc::chain_backend::{CoreRpcChain, NodeChain};
 use rpc::chain_engine::ChainEngine;
 use rpc::daemon::{self, DaemonImpl, DaemonWallet, Services};
 use rpc::fee_estimate::FeeEstimator;
@@ -110,7 +110,9 @@ struct Cli {
     /// chain for open trades without this flag. With this flag the node is trusted with every
     /// watched output, so it should be the user's own and local, every tx goes to it only, and
     /// musigd exits at start if the node gives no tip or is on another network than the wallet.
-    /// Syncs every --wallet-poll-secs (default 10, at least 1).
+    /// The engine fetches every block from the oldest open trade's start height, so musigd also
+    /// exits at start (code 78) if the node prunes blocks. Syncs every --wallet-poll-secs
+    /// (default 10, at least 1).
     #[arg(long)]
     chain_watch: bool,
 }
@@ -126,15 +128,11 @@ async fn core_rpc_chain_engine(
     outbox: Arc<StoreOutbox>,
 ) -> Result<(Arc<ChainEngine>, Arc<FeeEstimator>), Failure> {
     let core = Arc::new(CoreRpcChain::new(Arc::clone(rpc_client)));
-    let node_network = core
-        .network()
+    let node = core
+        .node_chain()
         .await
         .map_err(|e| Failure::other(format!("--chain-watch: {e}")))?;
-    if node_network != network {
-        return Err(Failure::config(format!(
-            "--chain-watch: the Bitcoin Core node is on {node_network}, the wallet on {network}"
-        )));
-    }
+    check_node(network, node)?;
     let base_height = core
         .tip()
         .await
@@ -150,6 +148,29 @@ async fn core_rpc_chain_engine(
         base_height,
     ));
     Ok((engine, estimator))
+}
+
+/// Whether the chain engine may watch the trades of a wallet on `wallet` on `node`. It must be on
+/// the wallet's chain, and it must keep every block: the engine rescans from the start height of
+/// the oldest open trade (ADR-0005 D4) and fetches each block it scans, so a block a pruned node
+/// deleted would fail every sync and leave every trade unwatched (RW-29). Any pruning node is
+/// refused, not only one whose prune height is above an open trade's start, since its pruning
+/// can overtake a running daemon.
+fn check_node(wallet: Network, node: NodeChain) -> Result<(), Failure> {
+    if node.network != wallet {
+        return Err(Failure::config(format!(
+            "--chain-watch: the Bitcoin Core node is on {}, the wallet on {wallet}",
+            node.network
+        )));
+    }
+    if node.pruned {
+        return Err(Failure::config(
+            "--chain-watch: the Bitcoin Core node prunes its blocks, but the chain engine fetches \
+             every block from the oldest open trade's start height, so it needs an unpruned node \
+             (prune=0)",
+        ));
+    }
+    Ok(())
 }
 
 /// What the chain engine runs on.
@@ -664,6 +685,28 @@ mod tests {
                 "{chain_watch} {has_peers} {network}"
             );
         }
+    }
+
+    /// RW-29: a node on the wallet's network that keeps every block is watched; a pruned one
+    /// and one on another network are configuration errors (exit 78).
+    #[test]
+    fn the_chain_engine_refuses_a_pruned_node_and_one_on_another_network() {
+        let node = |network, pruned| NodeChain { network, pruned };
+        assert!(check_node(Network::Regtest, node(Network::Regtest, false)).is_ok());
+        assert!(check_node(Network::Bitcoin, node(Network::Bitcoin, false)).is_ok());
+
+        let pruned = check_node(Network::Signet, node(Network::Signet, true)).expect_err("pruned");
+        assert_eq!(pruned.exit_code(), exit_code::CONFIG);
+        assert!(pruned.to_string().contains("prunes"), "{pruned}");
+
+        let other = check_node(Network::Regtest, node(Network::Signet, false)).expect_err("other");
+        assert_eq!(other.exit_code(), exit_code::CONFIG);
+        assert!(
+            other
+                .to_string()
+                .contains("on signet, the wallet on regtest"),
+            "{other}"
+        );
     }
 
     #[test]
