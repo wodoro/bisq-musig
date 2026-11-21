@@ -58,6 +58,8 @@ Every entry is Proposed (needs maintainer ratification). An ADR that names a com
 | ADR-0009 | SR-65: the owner-only wallet directory and files | D2, INV-0009-41 | cc7de6e |
 | ADR-0009 | Behaviour changes of `SendToAddress` and `CloseTrade`; field registry rows for `TradeStatus` field 10 and the kept `CloseTradeRequest` field 3 | D5 | 081a94d, 3538962 |
 | ADR-0008 | PM-01: effort decision on the BETA values, the date rule and release criteria 9 to 12 | Open point 1 | 770a3ec |
+| ADR-0007 | PM-12: until a remainder receiver is ratified, the legacy donation addresses are not MuSig receivers, and the funds they hold are an operational matter (roles#80) | D7, Open point 4 | 6b5daf9 |
+| ADR-0007 | PM-12 review: the bisq2 section on the legacy donation addresses is named as not written yet, the `FeeReceiverService` statement as a source search, and the marker as awaiting maintainer ratification | D7, Open point 4 | 5544064 |
 | ADR-0005 | RW-07: the limits of the payment refusal rule as the harness node answers them in a test, the take-back of every other RPC error answer; the release case of the abandon guard; the bisq2 commit for "no client sends swapTx" | D8, INV-0005-16, Implementation step 4 | 42c11ae |
 | ADR-0004 | BT-40: the tested and the reasoned part of the daemon's answer after a deep reorg, and the named E2E tests | D6 implementation note | c34a948 |
 | ADR-0009 | SR-65: the mode change warning, the way forward when a mode cannot be set, the trust in a directory others could write; the -27 answer of `SendToAddress` and the bisq2 commit read | D2, D5 | 29bab92 |
