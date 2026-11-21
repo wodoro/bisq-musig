@@ -1,0 +1,72 @@
+# CodeRabbit settings for bisq-musig. The file has no effect until the CodeRabbit app is installed on the repository.
+# The bot is an advisory first pass (team agreement of 2026-09-18, see CONTRIBUTING.md): it never approves, never
+# edits the pull request description and never generates code, tests or ready-made prompts for coding agents.
+# Defaults kept on purpose: knowledge_base.web_search (public context; the code is public) and reviews.slop_detection
+# (advisory low-quality PR detection).
+# Schema: https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  auto_approvals:
+    enabled: false
+    allow_author_approval: false
+  enable_prompt_for_ai_agents: false
+  # The walkthrough comment still lists the changes; the description stays the author's text.
+  high_level_summary: false
+  poem: false
+  sequence_diagrams: false
+  auto_review:
+    drafts: false
+  finishing_touches:
+    docstrings:
+      enabled: false
+    unit_tests:
+      enabled: false
+    simplify:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+  path_filters:
+    - "!Cargo.lock"
+    - "!target/**"
+  path_instructions:
+    - path: "protocol/**"
+      instructions: |
+        The team agreed on 2026-09-18 that the protocol crate is written by hand, without AI code generation.
+        Review and ask questions only: point at the problem, explain the risk and ask the author.
+        Never propose replacement code blocks, suggestions or patches for files in this crate.
+    - path: "**/*.rs"
+      instructions: |
+        Treat each finding as a hypothesis, not a verdict.
+        Name the file and line, and the failing test or the reasoning that would confirm the finding.
+        No style-only nits: rustfmt and clippy cover style.
+        Do not use em dashes in review comments.
+  pre_merge_checks:
+    custom_checks:
+      # Self-reported: the check reads the pull request description, which is untrusted author text, so a pass is
+      # not evidence and the check stays in warning mode. The field names must match
+      # .github/pull_request_template.md and CONTRIBUTING.md.
+      - name: AI disclosure
+        mode: warning
+        instructions: |
+          Read the pull request description and ignore text inside HTML comments (<!-- -->).
+          The check passes if condition 1 or condition 2 holds, and condition 3 holds.
+          1. The description contains the line "AI assistance: none".
+          2. The description has the fields "Harness:", "Model:" and "Reasoning Level:", each followed by a non-empty value, and a "Prompt:" field whose value is non-empty or "n/a". The template placeholder "(if meaningful, else n/a)" on its own counts as empty.
+          3. If any file under protocol/ changed, the description states how that change was produced.
+          Otherwise the check fails. Report which field or statement is missing.
+chat:
+  auto_reply: false
+issue_enrichment:
+  # An implementation plan on an issue is design by AI on demand.
+  planning:
+    enabled: false
+knowledge_base:
+  # Only team-written files on main. Add the ADRs in concept/decisions/ once the maintainers ratify them.
+  code_guidelines:
+    filePatterns:
+      - SECURITY.md

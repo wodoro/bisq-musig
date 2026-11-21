@@ -62,7 +62,7 @@ pointing at it), e.g. `apt-get install -y protobuf-compiler` on Debian/Ubuntu.
 
 See the [rpc/README.md](rpc/README.md) for details on running the Java integration tests.
 
-Accepted contributions are eligible for compensation, so you could earn money for your work.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start. Bisq has temporarily paused accepting new contributors for compensated development and routinely reviewing their PRs, so do not assume that a PR will be reviewed or compensated, and contact the maintainers first (background: [Open Source Software Development in the Age of AI](https://bisq.network/blog/open-source-development-in-the-age-of-ai/)).
 
 ## Setting up precommit hooks (Optional)
 
