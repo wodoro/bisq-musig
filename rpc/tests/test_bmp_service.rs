@@ -10,7 +10,7 @@
 //! Run it with, for example:
 //!
 //!   ```sh
-//!   RPC_URL=http://127.0.0.1:18443 RPC_PASS=<pass> MUSIGD_PORT=50051 \
+//!   RPC_URL=http://127.0.0.1:18443 RPC_USER=bitcoin RPC_PASS=<pass> MUSIGD_PORT=50051 \
 //!       cargo test -p rpc --test test_bmp_service -- --ignored run_musigd_server --nocapture
 //!   ```
 use std::collections::HashMap;
@@ -309,8 +309,11 @@ async fn run_musigd_server() -> Result<()> {
 
     let rpc_url = std::env::var("RPC_URL").ok();
     let electrum_url = std::env::var("ELECTRUM_URL").ok();
-    let rpc_pass = Some("bitcoin");
-    let rpc_user = Some("bitcoin");
+    // Without RPC_PASS, the node's cookie file.
+    let rpc_pass = std::env::var("RPC_PASS").ok();
+    let rpc_user = rpc_pass
+        .as_ref()
+        .map(|_| std::env::var("RPC_USER").unwrap_or_else(|_| "bitcoin".to_owned()));
 
     // Create RPC client
     let rpc_client = rpc_url
@@ -319,7 +322,7 @@ async fn run_musigd_server() -> Result<()> {
             info!(rpc_url, "Connecting to external Bitcoin Core RPC");
 
             let auth = if let (Some(user), Some(pass)) = (rpc_user, rpc_pass) {
-                Auth::UserPass(user.to_owned(), pass.to_owned())
+                Auth::UserPass(user, pass)
             } else {
                 let home = std::env::var_os("HOME")
                     .map(std::path::PathBuf::from)

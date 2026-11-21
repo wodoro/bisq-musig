@@ -211,7 +211,11 @@ impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWallet
     }
 
     /// The mock records no txs, so there is nothing to forget.
-    fn forget_conflicted_tx(&mut self, _txid: Txid) -> wallet::error::Result<()> {
+    fn forget_conflicted_tx(
+        &mut self,
+        _txid: Txid,
+        _winner: &Transaction,
+    ) -> wallet::error::Result<()> {
         Ok(())
     }
 

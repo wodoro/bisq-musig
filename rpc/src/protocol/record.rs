@@ -36,6 +36,7 @@ use super::{
     AgreedFeeRates, ArbitrationTxs, ClaimTx, CustomPayoutTx, DepositTx, FeeAgreement, Keys,
     PenaltyTx, RedirectTx, Role, SwapTx, TradeModel, WarningTx,
 };
+use crate::chain_engine::SendOutcome;
 use crate::pb::trade_store as pb;
 
 /// The version of [`pb::TradeRecord`] this build writes and reads.
@@ -89,6 +90,10 @@ impl TradeModel {
             redirect_reserve_released: self.redirect_reserve_released,
             deposit_clock_tip: self.deposit_clock,
             seller_released_tip: self.released_tip,
+            custom_payout_last_send: self
+                .custom_payout_last_send
+                .and_then(send_outcome_name)
+                .map(str::to_owned),
             custom_payout_signed_tx: self
                 .custom_payout_tx
                 .signed_tx
@@ -210,7 +215,30 @@ impl TradeModel {
             redirect_reserve_released: record.redirect_reserve_released,
             deposit_clock: record.deposit_clock_tip,
             released_tip: record.seller_released_tip.filter(|_| !am_buyer),
+            custom_payout_last_send: record
+                .custom_payout_last_send
+                .as_deref()
+                .and_then(send_outcome_of),
         })
+    }
+}
+
+/// The stored name of a known send outcome; an unknown one is never stored.
+const fn send_outcome_name(outcome: SendOutcome) -> Option<&'static str> {
+    match outcome {
+        SendOutcome::Sent => Some("Sent"),
+        SendOutcome::Refused => Some("Refused"),
+        SendOutcome::Unknown => None,
+    }
+}
+
+/// A stored send outcome. Another value loads as none: the status then reads as after a restart
+/// before this field, and refusing the record would leave the trade unwatched for a hint.
+fn send_outcome_of(name: &str) -> Option<SendOutcome> {
+    match name {
+        "Sent" => Some(SendOutcome::Sent),
+        "Refused" => Some(SendOutcome::Refused),
+        _ => None,
     }
 }
 
@@ -961,7 +989,9 @@ mod tests {
     use protocol::state::{ClosureType, TradeState};
 
     use super::super::ProtocolErrorKind;
-    use super::super::trade_tests::{FEE_RATE, SECURITY_DEPOSIT, TRADE_AMOUNT, Trade};
+    use super::super::trade_tests::{
+        FEE_RATE, SECURITY_DEPOSIT, TRADE_AMOUNT, Trade, sign_custom_payout_on_both_sides,
+    };
     use super::*;
 
     type Result<T, E = anyhow::Error> = std::result::Result<T, E>;
@@ -1354,6 +1384,43 @@ mod tests {
             trade.seller.model.fee_agreement(),
             Some(&agreement(Some((1_200, 1_000))))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_custom_payouts_send_outcome_survives_a_record_round_trip() -> Result<()> {
+        // SR-57: only a known outcome of a finalized payout is kept; a record without the field,
+        // or with a value this build does not know, loads with none rather than failing.
+        let mut trade = Trade::set_up(true)?;
+        assert!(
+            !trade
+                .seller
+                .model
+                .record_custom_payout_send(SendOutcome::Sent),
+            "nothing finalized to send"
+        );
+        sign_custom_payout_on_both_sides(&mut trade)?;
+        let model = &mut trade.seller.model;
+        assert!(!model.record_custom_payout_send(SendOutcome::Unknown));
+        assert!(model.record_custom_payout_send(SendOutcome::Refused));
+        assert!(
+            !model.record_custom_payout_send(SendOutcome::Refused),
+            "no change"
+        );
+        assert_eq!(
+            restored(model)?.custom_payout_last_send(),
+            Some(SendOutcome::Refused)
+        );
+        assert!(model.record_custom_payout_send(SendOutcome::Sent));
+        let copy = restored(model)?;
+        assert_eq!(copy.custom_payout_last_send(), Some(SendOutcome::Sent));
+        assert_eq!(*copy.encode_record(), *model.encode_record());
+        for stored in [None, Some("Later".to_owned())] {
+            let mut record = model.to_record();
+            record.custom_payout_last_send = stored;
+            let copy = TradeModel::decode_record(&record.encode_to_vec())?;
+            assert_eq!(copy.custom_payout_last_send(), None);
+        }
         Ok(())
     }
 

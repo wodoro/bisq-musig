@@ -41,6 +41,10 @@ message TradeRecord {
   // payout. Absent for the buyer and in records written before it; the Swap Tx is then due at
   // the cutoff only.
   optional uint32 seller_released_tip = 20;
+  // What the last submission of the finalized Custom Payout Tx showed: "Sent" (a node or peer
+  // took it) or "Refused" (a node refused it), so that its sendState survives a restart. Absent
+  // before any known outcome and in older records; another value loads as absent.
+  optional string custom_payout_last_send = 21;
   // The Custom Payout Tx, finalized with the peer's verified signatures, stored before it is
   // sent (ADR-0006 D5). Absent until CustomCloseTrade verified them, and in older records.
   optional bytes custom_payout_signed_tx = 22;

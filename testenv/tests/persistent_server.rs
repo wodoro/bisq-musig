@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader};
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -15,8 +16,13 @@ use std::time::{Duration, Instant};
 
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Auth, Client, RpcApi as _};
 use tempfile::TempDir;
+use testenv::procs;
 
-/// A running `testenv-server` child plus the connection info it advertised on stdout.
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: Duration = Duration::from_secs(600);
+
+/// A running `testenv-server` child plus the connection info it advertised on stdout. Dropping
+/// it, also when a test panics, stops the server and the bitcoind and electrs it started.
 struct ServerHandle {
     child: Child,
     info: HashMap<String, String>,
@@ -26,16 +32,23 @@ impl ServerHandle {
     /// Spawn `testenv-server --data-dir <dir>` and block until it prints its `TESTENV_*` info
     /// (or a timeout elapses).
     fn start(data_dir: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_testenv-server"))
+        let child = Command::new(env!("CARGO_BIN_EXE_testenv-server"))
             .args(["--data-dir", data_dir.to_str().unwrap()])
             .env("RUST_LOG", "off")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            // A group of its own, with the bitcoind and electrs it starts, for `Drop` to kill.
+            .process_group(0)
             .spawn()
             .expect("failed to spawn testenv-server");
+        // From here on, a panic drops the handle and so stops the server.
+        let mut server = Self {
+            child,
+            info: HashMap::new(),
+        };
 
         // Read stdout on a background thread, forwarding each parsed `KEY=VALUE` line.
-        let stdout = child.stdout.take().expect("child stdout");
+        let stdout = server.child.stdout.take().expect("child stdout");
         let (tx, rx) = mpsc::channel::<(String, String)>();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -51,7 +64,7 @@ impl ServerHandle {
         });
 
         // Collect lines until the server signals readiness and we have the fields we need.
-        let mut info = HashMap::new();
+        let info = &mut server.info;
         let deadline = Instant::now() + Duration::from_mins(2);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -79,7 +92,7 @@ impl ServerHandle {
                 }
             }
         }
-        Self { child, info }
+        server
     }
 
     fn rpc_client(&self) -> Client {
@@ -99,27 +112,46 @@ impl ServerHandle {
 
     /// Gracefully stop the server with SIGINT and wait for it to exit, so bitcoind/electrs release
     /// the data directory cleanly before the next run reuses it.
-    fn shutdown(mut self) {
-        // SIGINT triggers the binary's ctrlc handler -> graceful shutdown.
-        let _ = Command::new("kill")
-            .args(["-INT", &self.child.id().to_string()])
-            .status();
+    fn shutdown(self) {
+        drop(self);
+    }
+}
 
-        // Give it a moment to tear bitcoind/electrs down, then make sure it's gone.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match self.child.try_wait() {
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Ok(None) => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    break;
-                }
-                Ok(Some(_)) | Err(_) => break,
+impl ServerHandle {
+    /// Whether the server exited. On Linux read from `/proc` without reaping it, so that its
+    /// pid stays reserved for its process group until `Drop` waits for it.
+    fn exited(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            !procs::runs(self.child.id())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            !matches!(self.child.try_wait(), Ok(None))
+        }
+    }
+}
+
+impl Drop for ServerHandle {
+    /// SIGINT for the server's graceful shutdown, then SIGKILL for its whole process group if it
+    /// is still running after 30 s or left anything behind.
+    fn drop(&mut self) {
+        let pid = self.child.id().to_string();
+        if !self.exited() {
+            let _ = Command::new("kill").args(["-INT", &pid]).status();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.exited() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
+        // The group's id is the server's pid. On Linux the server is not reaped before the wait
+        // below, so no other process can hold that id at the kill; elsewhere `try_wait` reaps
+        // it, and with no process of the group left the id may be another's by then.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status();
+        let _ = self.child.wait();
     }
 }
 
@@ -127,6 +159,7 @@ impl ServerHandle {
 fn testenv_server_persists_chain_across_restarts() {
     // Number of blocks beyond the initial height we mine in the first run.
     const MINED: u64 = 6;
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
 
     let data_root = TempDir::new().expect("temp dir");
     let data_dir = data_root.path().join("testenv-data");
@@ -203,4 +236,23 @@ fn testenv_server_persists_chain_across_restarts() {
 
         server.shutdown();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_panicking_test_leaves_no_testenv_server_bitcoind_or_electrs() {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    if std::env::var_os(procs::PROBE_ENV).is_some() {
+        let data_root = TempDir::new().expect("temp dir");
+        let server = ServerHandle::start(&data_root.path().join("testenv-data"));
+        let pid = server.child.id();
+        let mut pids = vec![pid];
+        pids.extend(procs::child_pids(pid));
+        procs::report_probe_pids(&pids);
+        panic!("the probe panics with its server running");
+    }
+    let name = procs::this_test().expect("test name");
+    // Past the server's 30 s for a graceful stop.
+    let pids = procs::probe_pids(&name, Duration::from_secs(40)).expect("no process left");
+    assert_eq!(pids.len(), 3, "the server, bitcoind and electrs: {pids:?}");
 }

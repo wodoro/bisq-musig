@@ -13,6 +13,7 @@ pub mod auth;
 pub mod bmp_wallet_service;
 pub mod chain_backend;
 mod chain_driver;
+pub use chain_driver::SYNC_END_LOG;
 pub mod chain_engine;
 pub mod daemon;
 mod durable_trades;

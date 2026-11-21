@@ -205,15 +205,15 @@ e.g. `TESTENV_RPC_URL`, `TESTENV_RPC_USER`, `TESTENV_RPC_PASS` and `TESTENV_P2P_
 They are started from an ignored test case in [tests/test_bmp_service.rs](tests/test_bmp_service.rs), as `musigd` doesn't serve
 the `BmpProtocolService` yet. Run these commands from the project's root directory, replacing `RPC_URL` and
 `ELECTRUM_URL` with the values printed in step 1. It's best to run them in separate terminal windows so you can monitor
-their output.
+their output. `RPC_PASS` is the `TESTENV_RPC_PASS` of step 1, a random password per run.
 
 *   Server for Bob (port 50051):
     ```sh
-    ELECTRUM_URL=127.0.0.1:33575 RPC_URL=http://127.0.0.1:46111 MUSIGD_PORT=50051 cargo test -p rpc --test test_bmp_service -- --ignored run_musigd_server --nocapture
+    ELECTRUM_URL=127.0.0.1:33575 RPC_URL=http://127.0.0.1:46111 RPC_USER=bitcoin RPC_PASS=... MUSIGD_PORT=50051 cargo test -p rpc --test test_bmp_service -- --ignored run_musigd_server --nocapture
     ```
 *   Server for Alice (port 50052):
     ```sh
-    ELECTRUM_URL=127.0.0.1:33575 RPC_URL=http://127.0.0.1:46111 MUSIGD_PORT=50052 cargo test -p rpc --test test_bmp_service -- --ignored run_musigd_server --nocapture
+    ELECTRUM_URL=127.0.0.1:33575 RPC_URL=http://127.0.0.1:46111 RPC_USER=bitcoin RPC_PASS=... MUSIGD_PORT=50052 cargo test -p rpc --test test_bmp_service -- --ignored run_musigd_server --nocapture
     ```
 
 3. **Build `musigd`:**

@@ -40,7 +40,7 @@ use crate::error::{Result, WalletErrorKind};
 use crate::password::Password;
 use crate::persisted::{BMPDatabase, BMPWalletPersister as _, DBStorage, PersistenceError};
 use crate::protocol_wallet_api::{
-    ProtocolWalletApi, WalletExt, finish_standard_psbt, internal_key_at_index,
+    ProtocolWalletApi, WalletExt, displace_with, finish_standard_psbt, internal_key_at_index,
     sign_selected_inputs_with,
 };
 use crate::reclaim;
@@ -1760,18 +1760,30 @@ impl ProtocolWalletApi for BMPWallet {
         Ok(child)
     }
 
-    /// Abandons `txid` in every graph, as [`Self::abandon_transaction`] does, and saves that.
-    fn forget_conflicted_tx(&mut self, txid: Txid) -> Result<()> {
-        match self.abandon_transaction(txid) {
-            Ok(forgotten) => {
-                if !forgotten.is_empty() {
-                    tracing::warn!(%txid, ?forgotten, "A competing spend confirmed: tx no longer pending.");
-                }
-                Ok(())
-            }
-            Err(WalletErrorKind::TransactionNotFound(_)) => Ok(()),
-            Err(e) => Err(e),
+    /// Abandons `txid` in every graph, as [`Self::abandon_transaction`] does, records `winner`
+    /// as seen in each graph that still counts `txid` pending, and saves that.
+    fn forget_conflicted_tx(&mut self, txid: Txid, winner: &Transaction) -> Result<()> {
+        let forgotten = match self.abandon_transaction(txid) {
+            Ok(forgotten) => forgotten,
+            Err(WalletErrorKind::TransactionNotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let now = UNIX_EPOCH
+            .elapsed()
+            .map_err(WalletErrorKind::generic)?
+            .as_secs();
+        let mut pending = displace_with(&mut self.wallet, txid, winner, now)?;
+        for imported in &mut self.imported_wallets {
+            pending |= displace_with(&mut imported.wallet, txid, winner, now)?;
         }
+        self.persist()?;
+        if pending {
+            return Err(WalletErrorKind::NoConflict(txid));
+        }
+        if !forgotten.is_empty() {
+            tracing::warn!(%txid, ?forgotten, "A competing spend confirmed: tx no longer pending.");
+        }
+        Ok(())
     }
 
     /// From the HD wallet's coins and those of imported keys, such as an earlier trade's payout

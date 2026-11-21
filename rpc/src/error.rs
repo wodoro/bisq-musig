@@ -401,6 +401,7 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         | W::ChainDataSource(_)
         | W::Cpfp(_)
         | W::Reclaim(_)
+        | W::NoConflict(_)
         | W::Generic(_) => Reason::InternalError,
         _ => Reason::InternalError,
     }

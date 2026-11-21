@@ -1,6 +1,6 @@
 use std::io::Write as _;
 use std::mem;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::UNIX_EPOCH;
 
 use bdk_electrum::BdkElectrumClient;
@@ -10,14 +10,14 @@ use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, OutPoint, Psbt, ScriptBuf, Transaction, Txid,
     XOnlyPublicKey, absolute, secp256k1,
 };
-use bdk_wallet::chain::ChainPosition;
+use bdk_wallet::chain::{ChainPosition, TxUpdate};
 use bdk_wallet::coin_selection::CoinSelectionAlgorithm;
 use bdk_wallet::descriptor::{Descriptor, ExtendedDescriptor};
 use bdk_wallet::miniscript::ToPublicKey as _;
 use bdk_wallet::miniscript::descriptor::TapTree;
 use bdk_wallet::miniscript::psbt::PsbtExt as _;
 use bdk_wallet::template::{Bip86, DescriptorTemplate as _};
-use bdk_wallet::{AddressInfo, KeychainKind, SignOptions, TxBuilder, TxOrdering, Wallet};
+use bdk_wallet::{AddressInfo, KeychainKind, SignOptions, TxBuilder, TxOrdering, Update, Wallet};
 use rand::RngCore as _;
 use secp::Scalar;
 
@@ -100,16 +100,22 @@ pub trait ProtocolWalletApi {
     /// a Warning Tx, so that the two confirm together at the request's target (ADR-0003 D4 (b)).
     /// The child is not broadcast nor recorded: it goes out with its parent as a package.
     fn build_cpfp_child(&mut self, request: &CpfpRequest<'_>) -> Result<Transaction>;
-    /// Stops counting the unconfirmed `txid`, and what spends it, as pending, as a competing
-    /// spend of one of its inputs confirmed: no compact block filter sync reports a tx evicted,
-    /// so the coins it spends would stay spent for good. Local bookkeeping only: a tx that
-    /// confirms after all is canonical again from its block. A txid the wallet does not hold, or
-    /// no longer holds as pending, changes nothing.
+    /// Stops counting the unconfirmed `txid`, and what spends it, as pending, as `winner`, a
+    /// competing spend of one of its inputs, confirmed: no compact block filter sync reports a
+    /// tx evicted, so the coins it spends would stay spent for good. A tx last seen in a block
+    /// that a reorg took out stays pending whatever its eviction, until a tx that conflicts with
+    /// it is canonical, so `winner` is then recorded as seen, and a wallet that persists stores
+    /// it with its own txs (each imported key's wallet too), although it may pay none of the
+    /// wallet's scripts and is in none of the wallet's tx listings. Local bookkeeping only: a tx
+    /// that confirms after all is canonical again from its block. A txid the wallet does not
+    /// hold, or no longer holds as pending, changes nothing.
     ///
     /// # Errors
     /// [`WalletErrorKind::TransactionConfirmed`] while the wallet still sees it, or a tx that
     /// spends it, confirmed, as before it synced a reorg; nothing is changed then.
-    fn forget_conflicted_tx(&mut self, txid: Txid) -> Result<()>;
+    /// [`WalletErrorKind::NoConflict`] if it stays pending, as `winner` spends none of its
+    /// inputs.
+    fn forget_conflicted_tx(&mut self, txid: Txid, winner: &Transaction) -> Result<()>;
     /// Builds and signs the reclaim of `coins`: one tx that spends exactly these unspent coins
     /// of this wallet, locked ones included, to a fresh change address at `fee_rate` (ADR-0005
     /// D7, see [`crate::reclaim`]). It double-spends the Deposit Tx whose inputs they are. The tx
@@ -296,8 +302,8 @@ impl ProtocolWalletApi for MemWallet {
         self.wallet.build_cpfp_child(request)
     }
 
-    fn forget_conflicted_tx(&mut self, txid: Txid) -> Result<()> {
-        self.wallet.forget_conflicted_tx(txid)
+    fn forget_conflicted_tx(&mut self, txid: Txid, winner: &Transaction) -> Result<()> {
+        self.wallet.forget_conflicted_tx(txid, winner)
     }
 
     fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction> {
@@ -388,7 +394,8 @@ impl ProtocolWalletApi for Wallet {
     /// Marks `txid` alone evicted. That covers the trait's promise: `bdk_chain` keeps no tx
     /// canonical that spends a non-canonical one, so what spends it stops being pending too, and
     /// a tx with a confirmed descendant is itself confirmed (transitively), so it is refused.
-    fn forget_conflicted_tx(&mut self, txid: Txid) -> Result<()> {
+    /// `winner` is recorded only where the eviction is not enough ([`displace_with`]).
+    fn forget_conflicted_tx(&mut self, txid: Txid, winner: &Transaction) -> Result<()> {
         let last_seen = match self.get_tx(txid).map(|tx| tx.chain_position) {
             None => return Ok(()),
             Some(ChainPosition::Confirmed { .. }) => {
@@ -402,12 +409,43 @@ impl ProtocolWalletApi for Wallet {
             .map_err(WalletErrorKind::generic)?
             .as_secs();
         self.apply_evicted_txs([(txid, now.max(last_seen))]);
+        if displace_with(self, txid, winner, now)? {
+            return Err(WalletErrorKind::NoConflict(txid));
+        }
         Ok(())
     }
 
     fn build_reclaim_tx(&mut self, coins: &[OutPoint], fee_rate: FeeRate) -> Result<Transaction> {
         reclaim::build_reclaim_tx(self, coins, fee_rate)
     }
+}
+
+/// Records `winner` as seen at `seen_at` when the evicted `txid` is still canonical in `wallet`,
+/// and returns whether `txid` still is after that. `bdk_chain` keeps a tx whose only block left
+/// the best chain canonical, as unconfirmed, whatever its eviction, until a tx that conflicts
+/// with it is canonical; a seen tx is, while it was seen after its own last eviction.
+pub(crate) fn displace_with(
+    wallet: &mut Wallet,
+    txid: Txid,
+    winner: &Transaction,
+    seen_at: u64,
+) -> Result<bool> {
+    if wallet.get_tx(txid).is_none() {
+        return Ok(false);
+    }
+    let winner_txid = winner.compute_txid();
+    let seen_at = match wallet.tx_graph().get_last_evicted(winner_txid) {
+        Some(evicted) => seen_at.max(evicted.saturating_add(1)),
+        None => seen_at,
+    };
+    let mut tx_update = TxUpdate::default();
+    tx_update.txs = vec![Arc::new(winner.clone())];
+    tx_update.seen_ats = [(winner_txid, seen_at)].into();
+    wallet.apply_update(Update {
+        tx_update,
+        ..Update::default()
+    })?;
+    Ok(wallet.get_tx(txid).is_some())
 }
 
 /// Sign the wallet-owned inputs of `psbt` using the supplied `sign` closure, then transfer the

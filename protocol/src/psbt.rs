@@ -576,8 +576,9 @@ mod tests {
         fn forget_conflicted_tx(
             &mut self,
             txid: bdk_wallet::bitcoin::Txid,
+            winner: &Transaction,
         ) -> wallet::error::Result<()> {
-            self.wallet.forget_conflicted_tx(txid)
+            self.wallet.forget_conflicted_tx(txid, winner)
         }
 
         fn build_reclaim_tx(

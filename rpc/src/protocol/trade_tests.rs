@@ -265,7 +265,11 @@ impl ProtocolWalletApi for TestWallet {
         self.wallet.build_cpfp_child(request)
     }
 
-    fn forget_conflicted_tx(&mut self, txid: Txid) -> wallet::error::Result<()> {
+    fn forget_conflicted_tx(
+        &mut self,
+        txid: Txid,
+        _winner: &Transaction,
+    ) -> wallet::error::Result<()> {
         if self.forget_fails {
             return Err(wallet::error::WalletErrorKind::TransactionConfirmed(txid));
         }
@@ -3805,6 +3809,11 @@ impl crate::trade_wallet::TradeWallet for DriverWallet {
         use futures_util::StreamExt as _;
         futures_util::stream::empty().boxed()
     }
+
+    /// Asked only by a driver whose trades are kept in a store ([`driven_in`]).
+    async fn trade_store_key(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        Ok(zeroize::Zeroizing::new([7; 32]))
+    }
 }
 
 /// What a test of the chain driver looks at.
@@ -3823,15 +3832,44 @@ fn driven(trader: Trader, deposit: &Transaction, lock_failures: u32) -> Result<D
 
 /// [`driven`], with the Deposit Tx in no block if `deposit` is `None`.
 fn driven_on(trader: Trader, deposit: Option<&Transaction>, lock_failures: u32) -> Result<Driven> {
+    driven_with(trader, deposit, lock_failures, None)
+}
+
+/// [`driven`], with the trades and the outbox kept in the store in `dir`, as musigd keeps them:
+/// its first tick opens the store.
+fn driven_in(trader: Trader, deposit: &Transaction, dir: &std::path::Path) -> Result<Driven> {
+    driven_with(trader, Some(deposit), 0, Some(dir))
+}
+
+fn driven_with(
+    trader: Trader,
+    deposit: Option<&Transaction>,
+    lock_failures: u32,
+    dir: Option<&std::path::Path>,
+) -> Result<Driven> {
+    use crate::durable_trades::DurableTrades;
     use crate::protocol::TradeModelStore as _;
     let chain = Arc::new(chain::mock::MockChain::new());
     let start_height = chain.tip().height;
+    let store_outbox = dir.map(|_| Arc::new(crate::trade_store::StoreOutbox::default()));
+    let outbox: Arc<dyn crate::chain_engine::Outbox> = match &store_outbox {
+        Some(outbox) => Arc::clone(outbox) as _,
+        None => Arc::new(crate::chain_engine::MemoryOutbox::default()),
+    };
     let engine = Arc::new(crate::chain_engine::ChainEngine::new(
         Arc::clone(&chain) as _,
         Arc::clone(&chain) as _,
-        Arc::new(crate::chain_engine::MemoryOutbox::default()),
+        outbox,
         start_height,
     ));
+    let durable = match (dir, store_outbox) {
+        (Some(dir), Some(outbox)) => {
+            let durable = DurableTrades::in_dir(dir.to_path_buf(), outbox);
+            durable.set_engine(Arc::clone(&engine));
+            Arc::new(durable)
+        }
+        _ => Arc::default(),
+    };
     if let Some(deposit) = deposit {
         chain.mine_with(vec![deposit.clone()]);
     }
@@ -3851,7 +3889,7 @@ fn driven_on(trader: Trader, deposit: Option<&Transaction>, lock_failures: u32) 
         engine,
         trade_models,
         trade_wallet: Some(Arc::clone(&wallet) as _),
-        durable: Arc::default(),
+        durable,
         fee_estimator: Arc::default(),
         memory: crate::chain_driver::DriverMemory::default(),
     };
@@ -6297,6 +6335,48 @@ async fn a_due_swap_tx_that_loses_to_the_buyers_warning_is_answered_with_the_red
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_buyer_closed_on_a_swap_tx_that_a_reorg_undid_answers_the_sellers_warning_with_the_penalty()
+-> Result<()> {
+    // The buyer's side of the test above (closure matrix row 8i): the buyer closed `Forced` on
+    // the seller's Swap Tx, which gave it the seller's share, and a reorg replaced the Swap Tx's
+    // block by one with the seller's Warning Tx, which spends SP too. The buyer holds the
+    // seller's escrow key, so it answers at once with the Penalty Tx and closes on it.
+    let trade = trade_with_signed_swap_tx()?;
+    let swap_tx = trade.seller.model.swap_tx.builder.signed_tx()?.clone();
+    let warning_tx = trade
+        .seller
+        .model
+        .seller_txs
+        .warning
+        .builder
+        .signed_tx()?
+        .clone();
+    let escrow = trade.seller.model.seller_txs.warning.builder.escrow()?;
+    let deposit = deposit_of(&trade)?;
+    let d = driven(trade.buyer, &deposit, 0)?;
+    d.chain.mine_with(vec![swap_tx.clone()]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::Forced)
+    );
+    d.chain.disconnect(1);
+    assert!(d.chain.evict(swap_tx.compute_txid()));
+    d.chain.mine_with(vec![warning_tx]);
+    d.driver.tick(&mut 0).await;
+    let penalty = last_sent_spend_of(&d.chain, escrow.outpoint)
+        .ok_or_else(|| anyhow::anyhow!("a Penalty Tx at once: {:?}", sent_txids(&d.chain)))?;
+    assert!(sent_txids(&d.chain).contains(&penalty.compute_txid()));
+    d.chain.mine_with(vec![penalty]);
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        state_of(&d.model),
+        TradeState::TradeClosed(ClosureType::Penalty)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_block_mined_between_a_regtest_release_and_g_makes_the_swap_tx_due() -> Result<()> {
     // Zone A on regtest has one block of slack: F at h_D + 2, as the cooperative flows release,
     // is due at t_cut = h_D + 3. A block mined before G arrives sends the Swap Tx, which pays SP
@@ -7102,7 +7182,7 @@ fn a_peer_that_overstates_its_deposit_inputs_cannot_raise_the_fee_a_reclaim_outb
 
 /// Signs the Custom Payout Tx of `trade` on both sides, each with its own wallet, and returns it
 /// finalized from the seller's PSBT and the buyer's signatures.
-fn sign_custom_payout_on_both_sides(trade: &mut Trade) -> Result<Transaction> {
+pub(crate) fn sign_custom_payout_on_both_sides(trade: &mut Trade) -> Result<Transaction> {
     for trader in [&mut trade.buyer, &mut trade.seller] {
         let (amount, rate) = (Amount::from_sat(100_000), FeeRate::from_sat_per_kwu(1_000));
         trader
@@ -7111,6 +7191,20 @@ fn sign_custom_payout_on_both_sides(trade: &mut Trade) -> Result<Transaction> {
     }
     let buyers_psbt = trade.buyer.model.custom_payout_psbt()?.clone();
     Ok(trade.seller.model.finalize_custom_payout(&buyers_psbt)?)
+}
+
+#[test]
+fn a_new_custom_payout_signature_drops_the_stored_send_outcome() -> Result<()> {
+    // SR-57: the outcome belongs to the payout it was seen for, not to the trade.
+    let mut trade = Trade::set_up(true)?;
+    let seller = &mut trade.seller;
+    seller.model.custom_payout_last_send = Some(crate::chain_engine::SendOutcome::Refused);
+    let (amount, rate) = (Amount::from_sat(100_000), FeeRate::from_sat_per_kwu(1_000));
+    seller
+        .model
+        .sign_custom_payout(amount, rate, &mut seller.wallet)?;
+    assert_eq!(seller.model.custom_payout_last_send(), None);
+    Ok(())
 }
 
 #[test]
@@ -7793,6 +7887,105 @@ async fn a_custom_payouts_send_state_follows_its_signature_submissions_and_the_c
     d.chain.mine_with(vec![sellers_warning]);
     d.driver.tick(&mut 0).await;
     assert_eq!(send_state(&d), "BEATEN", "another spend of BP and SP");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_payouts_send_state_survives_a_restart_and_unqueued_outcomes_go() -> Result<()> {
+    // SR-57: the driver stores the payout's last known send outcome in the trade record, so a
+    // restarted daemon reads REFUSED or SENT before its first resubmission, not QUEUED; a fresh
+    // outcome of the running engine still comes first. The engine drops the outcome of a tx
+    // that the outbox no longer holds once a whole resubmission has passed without it.
+    use crate::chain_engine::SendOutcome;
+    let mut trade = Trade::set_up(true)?;
+    let deposit = deposit_of(&trade)?;
+    let payout = sign_custom_payout_on_both_sides(&mut trade)?;
+    let txid = payout.compute_txid();
+    let d = driven(trade.seller, &deposit, 0)?;
+    d.chain
+        .script_outcome(Some(chain::observe::BroadcastOutcome::Conflict));
+    // The first sync sends the payout that nothing queued; the next one stores the refusal.
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert_eq!(send_state(&d), "REFUSED");
+    let restarted = || TradeModel::decode_record(&lock_model(&d).encode_record());
+    let restored = restarted()?;
+    assert_eq!(
+        crate::chain_driver::custom_payout_send_state(&restored, None, None),
+        "REFUSED",
+        "a restart before any resubmission reads the stored refusal"
+    );
+    d.driver.engine.note_send(txid, SendOutcome::Sent);
+    assert_eq!(
+        crate::chain_driver::custom_payout_send_state(&restored, None, Some(&d.driver.engine)),
+        "SENT",
+        "this run's outcome comes first"
+    );
+    d.driver.tick(&mut 0).await;
+    assert_eq!(
+        crate::chain_driver::custom_payout_send_state(&restarted()?, None, None),
+        "SENT",
+        "the change is stored"
+    );
+
+    // A tx noted but no longer queued keeps its outcome through one resubmission, so that the
+    // driver can store it, and loses it at the next; the queued payout keeps its own.
+    let gone = Txid::all_zeros();
+    d.driver.engine.note_send(gone, SendOutcome::Refused);
+    d.chain.script_outcome(None);
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(d.driver.engine.last_send(gone), Some(SendOutcome::Refused));
+    d.chain.mine();
+    d.driver.tick(&mut 0).await;
+    assert_eq!(d.driver.engine.last_send(gone), None, "pruned");
+    assert!(d.driver.engine.last_send(txid).is_some(), "queued, kept");
+    d.driver.engine.forget(txid);
+    d.driver.engine.note_send(txid, SendOutcome::Unknown);
+    assert_eq!(
+        crate::chain_driver::custom_payout_send_state(&restored, None, Some(&d.driver.engine)),
+        "REFUSED",
+        "an unknown outcome of this run leaves the stored one"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_driver_stores_a_custom_payouts_refusal_for_a_restart() -> Result<()> {
+    // SR-57 through the store: the refusal the driver saw is in the record a restarted daemon
+    // loads from disk, not only in the running daemon's model.
+    use crate::durable_trades::DurableTrades;
+    use crate::durable_trades::tests::StoreWallet;
+    use crate::protocol::TradeModelStore as _;
+    let dir = tempfile::tempdir()?;
+    let mut trade = Trade::set_up(true)?;
+    let deposit = deposit_of(&trade)?;
+    sign_custom_payout_on_both_sides(&mut trade)?;
+    let d = driven_in(trade.seller, &deposit, dir.path())?;
+    d.chain
+        .script_outcome(Some(chain::observe::BroadcastOutcome::Conflict));
+    // The first tick opens the store and sends the payout; the next one stores the refusal.
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert_eq!(send_state(&d), "REFUSED");
+    assert!(d.driver.durable.is_stored(&d.trade_id));
+    let trade_id = d.trade_id.clone();
+    drop(d);
+
+    let durable = DurableTrades::in_dir(
+        dir.path().to_path_buf(),
+        Arc::new(crate::trade_store::StoreOutbox::default()),
+    );
+    let models = crate::protocol::TradeModelMemoryStore::default();
+    durable
+        .open(&models, &StoreWallet::new(TestWallet::funded(0)))
+        .await?;
+    let model = models.get_trade_model(&trade_id).context("reloaded")?;
+    let restored = model.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    assert_eq!(
+        crate::chain_driver::custom_payout_send_state(&restored, None, None),
+        "REFUSED"
+    );
     Ok(())
 }
 

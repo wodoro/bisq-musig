@@ -35,17 +35,17 @@ use wallet::persisted::BMPWalletPersister;
 
 /// Bitcoin regtest environment manager
 pub struct TestEnv {
+    /// Declared, and so dropped, before the node it reads from.
+    electrs: Option<Electrs>,
     bitcoind: Node,
-    electrsd: ElectrsD,
     timeout: Duration,
     delay: Duration,
-    bdk_electrum_client: BdkElectrumClient<Client>,
     ctx: Secp256k1<All>,
     explorer_process: Option<std::process::Child>,
     container_name: Option<String>,
     explorer_port: Option<u16>,
     bitcoin_rpc_pwd: String,
-    mempool: Vec<Txid>,
+    rpc_open_to_containers: bool,
     _guard: Option<MutexGuard<'static, ()>>,
     /// Append-only arena of every `TempDir` we've handed out a `&Path` to.
     ///
@@ -55,6 +55,17 @@ pub struct TestEnv {
     /// dropped with `TestEnv`, which triggers each `TempDir`'s cleanup-on-drop.
     dirs: Arena<TempDir>,
 }
+
+/// An electrs process and this environment's client of it.
+struct Electrs {
+    /// With a read timeout, unlike `ElectrsD::client`: a request that a server never answers
+    /// fails instead of blocking the test for good.
+    client: BdkElectrumClient<Client>,
+    electrsd: ElectrsD,
+}
+
+/// How long a call to electrs may wait for its answer.
+const ELECTRUM_TIMEOUT_SECS: u8 = 60;
 
 /// Configuration parameters.
 #[derive(Debug, Clone)]
@@ -67,6 +78,30 @@ pub struct Config<'a> {
     pub delay: Duration,
     pub runmultithreaded: bool,
     pub password: Option<String>,
+    /// Whether to start electrs. A test that only talks to the node runs without it, which it
+    /// must if it moves the node's tip back to a block electrs has indexed (`invalidateblock`):
+    /// electrs (esplora a33e97e1) panics on such a tip (`new_index/schema.rs:293`), and so does
+    /// every later wait for it.
+    pub electrs: bool,
+    /// Whether the node's RPC listens on every interface for any address, as
+    /// [`TestEnv::start_explorer_in_container`] needs; set by
+    /// [`Config::with_rpc_open_to_containers`]. Otherwise it listens on localhost only.
+    pub rpc_open_to_containers: bool,
+}
+
+impl Config<'_> {
+    /// Opens the node's RPC to every interface and address (SR-22), so that a container, such as
+    /// the explorer's, reaches it through podman's network. Only for a debugging session: any
+    /// host that can reach this one can then try the RPC credentials, so the environment refuses
+    /// to start with a [`Config::password`] given, which may be known, and takes a random one.
+    #[must_use]
+    pub fn with_rpc_open_to_containers(mut self) -> Self {
+        self.bitcoind
+            .args
+            .extend(["-rpcbind=0.0.0.0", "-rpcallowip=0.0.0.0/0"]);
+        self.rpc_open_to_containers = true;
+        self
+    }
 }
 
 impl Default for Config<'_> {
@@ -74,13 +109,9 @@ impl Default for Config<'_> {
         Self {
             bitcoind: {
                 let mut conf = corepc_node::Conf::default();
-                // Listen on all interfaces (0.0.0.0) instead of just localhost
-                conf.args.push("-rpcbind=0.0.0.0");
+                // The RPC listens on localhost only, Bitcoin Core's default without -rpcbind;
+                // P2P is bound to 127.0.0.1 by corepc_node.
                 conf.args.push("-listen=1");
-
-                // Allow connections from any IP (use 0.0.0.0/0 for "everywhere")
-                conf.args.push("-rpcallowip=0.0.0.0/0");
-
                 conf.args.push("-blockfilterindex=1");
                 conf.args.push("-peerblockfilters=1");
                 conf.args.push("-txindex=1");
@@ -94,12 +125,25 @@ impl Default for Config<'_> {
                 // conf.view_stderr = true;
                 conf
             },
-            timeout: Duration::from_secs(5),
+            // The waits end as soon as their condition holds, so this bounds only a failure.
+            timeout: Duration::from_secs(60),
             delay: Duration::from_millis(200),
             password: None,
-            runmultithreaded: "true" == std::env::var("TEST_MULTITHREADED").unwrap_or_default().trim().to_lowercase(),
+            electrs: true,
+            rpc_open_to_containers: false,
+            runmultithreaded: runs_multithreaded(),
         }
     }
+}
+
+/// Whether `TEST_MULTITHREADED` lets several environments run at once
+/// ([`Config::runmultithreaded`]).
+fn runs_multithreaded() -> bool {
+    "true"
+        == std::env::var("TEST_MULTITHREADED")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
 }
 
 const NETWORK: Network = Network::Regtest;
@@ -229,6 +273,58 @@ pub fn validate_rpcauth(rpcauth_line: &str, username: &str, password: &str) -> b
 
 static TESTENV_LOCK: Mutex<()> = Mutex::new(());
 
+/// The bound of the start of a node and its electrs, which takes seconds; past it, a
+/// [`procs::Watchdog`] ends the process.
+const START_BOUND: Duration = Duration::from_secs(300);
+/// How long a start waits for the start lock of [`start_lock`], held by one start at a time.
+const START_LOCK_WAIT: Duration = Duration::from_secs(300);
+/// The least bound of the wait for electrs to serve the tip at a start, whatever
+/// [`Config::timeout`].
+const START_WAIT: Duration = Duration::from_secs(60);
+
+/// Holds the start of a node and its electrs against the starts of other processes on this
+/// machine (SR-58): their ports are picked free and released before they bind them, so a start
+/// in another test binary between the pick and the bind could take one. This narrows that race,
+/// not the one with other programs. The file is in `XDG_RUNTIME_DIR`, which is this user's,
+/// where one is set, so that a file of another user's in the shared temp dir neither holds nor
+/// skips the lock. The wait is bounded by [`START_LOCK_WAIT`]: a start that holds it longer has
+/// hung (its own watchdog ends it at [`START_BOUND`]) or the holder is stopped. Without the file,
+/// as when it cannot be created, the start goes on unheld, with a warning.
+fn start_lock() -> Result<Option<std::fs::File>> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join("testenv-start.lock");
+    let unheld = |error: &dyn std::fmt::Display| {
+        tracing::warn!(path = %path.display(), %error, "Starting without the start lock.");
+        Ok(None)
+    };
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => return unheld(&e),
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::ensure!(
+                    start.elapsed() < START_LOCK_WAIT,
+                    "another start held {} for {START_LOCK_WAIT:?}: it hangs, or its process is stopped",
+                    path.display()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return unheld(&e),
+        }
+    }
+}
+
 impl TestEnv {
     /// Create a new test environment with automatic executable downloads
     pub fn new() -> Result<Self> {
@@ -244,6 +340,14 @@ impl TestEnv {
     pub fn new_temp_path(&self) -> &Path {
         let tmp = TempDir::new().unwrap();
         self.dirs.alloc(tmp).path()
+    }
+
+    /// A test environment with the node only, no electrs ([`Config::electrs`]).
+    pub fn node_only() -> Result<Self> {
+        Self::new_with_conf(Config {
+            electrs: false,
+            ..Config::default()
+        })
     }
 
     /// Create a new test environment with ZMQ enabled on bitcoind.
@@ -274,12 +378,19 @@ impl TestEnv {
 
     /// create environment with automatic downloads
     pub fn new_with_conf(config: Config) -> Result<Self> {
+        anyhow::ensure!(
+            !(config.rpc_open_to_containers && config.password.is_some()),
+            "an RPC open to containers takes a random password, not Config::password (SR-22)"
+        );
         let guard = if config.runmultithreaded {
             None
         } else {
             // can recover because unit type won't corrupt
             Some(TESTENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner))
         };
+        let _start_lock = start_lock()?;
+        let watchdog = procs::Watchdog::start("the testenv start", START_BOUND);
+        watchdog.stage("bitcoind");
         // Try to start bitcoind (from environment or downloads)
         tracing::info!("Starting bitcoind...");
         // rpcauth for each bitcoind and save the pwd
@@ -304,61 +415,60 @@ impl TestEnv {
         // initialize global tracing subscriber, defaulting to `info`.
         bmp_tracing::init("info");
 
-        // Try to get electrs executable (from environment or downloads)
-        let electrs_exe = if let Ok(path) = std::env::var("ELECTRS_EXEC") {
-            tracing::info!("Using custom electrs executable: {path}");
-            path
+        let electrs = if config.electrs {
+            watchdog.stage("electrs");
+            Some(Electrs::start(&bitcoind, &config.electrsd)?)
         } else {
-            // Try to use downloaded electrs
-            let path = electrsd::downloaded_exe_path()
-                .expect("No downloaded electrs found, trying electrs in PATH...");
-            tracing::info!("Using downloaded electrs: {path}");
-            path
+            None
         };
-
-        tracing::info!("Starting electrsd...");
-
-        let electrsd = ElectrsD::with_conf(electrs_exe, &bitcoind, &config.electrsd)
-            .with_context(|| "Starting electrsd failed...")?;
-
-        let client = Client::from_config(
-            &electrsd.electrum_url,
-            bdk_electrum::electrum_client::Config::default(),
-        )?;
-        let bdk_electrum_client = BdkElectrumClient::new(client);
-
         let test_env = Self {
+            electrs,
             bitcoind,
-            electrsd,
             timeout: config.timeout,
             delay: config.delay,
-            bdk_electrum_client,
             ctx: Secp256k1::new(),
             explorer_process: None,
             container_name: None,
             explorer_port: None,
             bitcoin_rpc_pwd,
-            mempool: Vec::new(),
+            rpc_open_to_containers: config.rpc_open_to_containers,
             _guard: guard,
             dirs: Arena::new(),
         };
+        if test_env.electrs.is_some() {
+            watchdog.stage("electrs serving the node's tip");
+            // The ports of electrs are picked free and released before it binds them, so a
+            // process of another test may take one first. Then electrs fails to bind, or this
+            // client reaches the other process: either way it never serves this node's tip.
+            // Bounded apart from the waits of a test, which may be short.
+            test_env
+                .wait_for_block_within(test_env.timeout.max(START_WAIT))
+                .context("electrs never served this node's tip: was a port taken?")?;
+        }
         tracing::info!("Bitcoin regtest environment ready!");
         Ok(test_env)
     }
 
+    /// The electrs of this environment. Panics for one built without it ([`Config::electrs`]).
+    const fn electrs(&self) -> &Electrs {
+        self.electrs
+            .as_ref()
+            .expect("this TestEnv runs no electrs (Config::electrs)")
+    }
+
+    /// Broadcasts `tx` through electrs, or through the node without it, and waits until both
+    /// know it.
     pub fn broadcast(&mut self, tx: &Transaction) -> Result<Txid> {
-        let txid = self.bdk_electrum_client.transaction_broadcast(tx)?;
-        let _ = self.wait_for_tx(txid);
-        self.mempool.push(txid);
+        let txid = match &self.electrs {
+            Some(electrs) => electrs.client.transaction_broadcast(tx)?,
+            None => self.bitcoin_core_rpc_client()?.send_raw_transaction(tx)?,
+        };
+        self.wait_for_tx(txid)?;
         Ok(txid)
     }
 
     pub fn new_client(&self) -> Result<BdkElectrumClient<Client>> {
-        let client = Client::from_config(
-            &self.electrsd.electrum_url,
-            bdk_electrum::electrum_client::Config::default(),
-        )?;
-        Ok(BdkElectrumClient::new(client))
+        electrum_client(&self.electrs().electrsd.electrum_url)
     }
 
     /// Create a new [`Testchain`] backed by a fresh electrum client connected to this environment.
@@ -371,39 +481,18 @@ impl TestEnv {
         Ok(Testchain::new(self.new_client()?))
     }
 
+    /// Starts the explorer's container for debugging. It reaches the node's RPC through podman's
+    /// network, so the environment must come from [`Config::with_rpc_open_to_containers`].
     pub fn start_explorer_in_container(&mut self) -> Result<()> {
-        // this start a container for debugging
-        let bitcoind_rpc_port = self.bitcoin_rpc_port();
+        anyhow::ensure!(
+            self.rpc_open_to_containers,
+            "the explorer needs the node's RPC open to containers: Config::with_rpc_open_to_containers"
+        );
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let browser_port = listener.local_addr()?.port();
-
-        let electrum_port = self
-            .electrsd
-            .electrum_url
-            .split(':')
-            .next_back()
-            .context("Failed to parse electrum port")?;
-
         let container_name = format!("btc-explorer-{browser_port}");
-
-        let mut container = std::process::Command::new("podman");
-        #[rustfmt::skip]
-        container.args(["run", "--rm",
-            "--name", &container_name,
-            "-p", &format!("{browser_port}:3002"),
-            "--add-host=host.containers.internal:host-gateway",
-            "-e", "BTCEXP_BITCOIND_HOST=host.containers.internal",
-            "-e", "BTCEXP_HOST=0.0.0.0",
-            "-e", &format!("BTCEXP_BITCOIND_PORT={bitcoind_rpc_port}"),
-            "-e", "BTCEXP_BITCOIND_USER=bitcoin",
-            "-e", &format!("BTCEXP_BITCOIND_PASS={}", self.bitcoin_rpc_pwd),
-            "-e", "BTCEXP_ADDRESS_API=electrum",
-            "-e", &format!("BTCEXP_ELECTRUM_SERVERS=tcp://host.containers.internal:{electrum_port}"),
-            "docker.io/getumbrel/btc-rpc-explorer:v3.5.1",
-        ]);
-
-        // println!("Spawning container: {:?}", container);
-        let child = container
+        let child = self
+            .explorer_container(&container_name, browser_port)?
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -427,6 +516,44 @@ impl TestEnv {
         Ok(())
     }
 
+    /// The podman command of [`Self::start_explorer_in_container`].
+    fn explorer_container(
+        &self,
+        container_name: &str,
+        browser_port: u16,
+    ) -> Result<std::process::Command> {
+        let bitcoind_rpc_port = self.bitcoin_rpc_port();
+        let electrum_port = self
+            .electrs
+            .as_ref()
+            .context("the explorer needs electrs (Config::electrs)")?
+            .electrsd
+            .electrum_url
+            .split(':')
+            .next_back()
+            .context("Failed to parse electrum port")?;
+
+        let mut container = std::process::Command::new("podman");
+        #[rustfmt::skip]
+        container.args(["run", "--rm",
+            "--name", container_name,
+            "-p", &format!("{browser_port}:3002"),
+            "--add-host=host.containers.internal:host-gateway",
+            "-e", "BTCEXP_BITCOIND_HOST=host.containers.internal",
+            "-e", "BTCEXP_HOST=0.0.0.0",
+            "-e", &format!("BTCEXP_BITCOIND_PORT={bitcoind_rpc_port}"),
+            "-e", "BTCEXP_BITCOIND_USER=bitcoin",
+            // Taken from podman's environment, so the password is in no command line.
+            "-e", "BTCEXP_BITCOIND_PASS",
+            "-e", "BTCEXP_ADDRESS_API=electrum",
+            "-e", &format!("BTCEXP_ELECTRUM_SERVERS=tcp://host.containers.internal:{electrum_port}"),
+            "docker.io/getumbrel/btc-rpc-explorer:v3.5.1",
+        ]);
+
+        container.env("BTCEXP_BITCOIND_PASS", &self.bitcoin_rpc_pwd);
+        Ok(container)
+    }
+
     pub fn debug_tx(&self, txid: Txid) {
         if let Some(port) = self.explorer_port {
             tracing::info!("explorer tx: http://127.0.0.1:{port}/tx/{txid}");
@@ -444,8 +571,7 @@ impl TestEnv {
 
     /// Get the electrum client for blockchain operations
     pub fn electrum_client(&self) -> &impl ElectrumApi {
-        // &self.electrsd.client
-        &self.bdk_electrum_client.inner
+        &self.electrs().client.inner
     }
 
     pub const fn bitcoind_client(&self) -> &corepc_node::Client {
@@ -460,36 +586,32 @@ impl TestEnv {
 
     /// Get the electrum URL
     pub fn electrum_url(&self) -> String {
-        self.electrsd.electrum_url.replace("0.0.0.0", "127.0.0.1")
+        self.electrs()
+            .electrsd
+            .electrum_url
+            .replace("0.0.0.0", "127.0.0.1")
     }
 
     pub const fn bdk_electrum_client(&self) -> &BdkElectrumClient<Client> {
-        &self.bdk_electrum_client
+        &self.electrs().client
     }
 
     /// Get the Esplora REST URL
     pub fn esplora_url(&self) -> Option<String> {
-        self.electrsd
+        self.electrs()
+            .electrsd
             .esplora_url
             .as_ref()
             .map(|url| url.replace("0.0.0.0", "127.0.0.1"))
     }
 
-    /// Mine blocks using bitcoind RPC
+    /// Mines `count` blocks with bitcoind and waits until electrs, if any, has them all.
     pub fn mine_blocks(&mut self, count: usize) -> Result<Vec<BlockHash>> {
         let block_hashes = self
             .bitcoind
             .client
             .generate_to_address(count, &self.new_address()?)?;
-
         self.wait_for_block()?;
-
-        for txid in &self.mempool {
-            let _ = self.wait_for_tx(*txid);
-        }
-        self.mempool.clear();
-
-        // Convert to BlockHash format
         block_hashes
             .0
             .into_iter()
@@ -521,12 +643,10 @@ impl TestEnv {
 
         if balance < amount {
             // Mine 101 blocks (standard for regtest to make coins spendable)
+            // The wallet calls below wait for the wallet to have these blocks.
             self.bitcoind
                 .client
                 .generate_to_address(101, &self.new_address()?)?;
-
-            // Wait a moment for blocks to be processed
-            std::thread::sleep(Duration::from_secs(1));
         }
 
         // Send money to the address
@@ -535,7 +655,6 @@ impl TestEnv {
             .client
             .send_to_address(address, amount)?
             .txid()?;
-        self.mempool.push(txid);
         Ok(txid)
     }
 
@@ -549,54 +668,72 @@ impl TestEnv {
             .require_network(NETWORK)?)
     }
 
-    /// Wait for electrum to see a new block
+    /// Waits until electrs, if any, serves the node's best block as its tip. Not a wait for a
+    /// header notification: one that came before the wait, or none at all for a block electrs
+    /// indexed before it, would end it too early or never.
     pub fn wait_for_block(&self) -> Result<()> {
-        // A server that indexed the block before this subscription answers it with that tip
-        // and has nothing left to notify, so a tip at the node's height counts as seen.
-        let tip = self.electrsd.client.block_headers_subscribe()?;
-        if tip.height as u64 >= self.block_count()? {
-            return Ok(());
-        }
-        let start = std::time::Instant::now();
-
-        while start.elapsed() < self.timeout {
-            self.electrsd.trigger()?;
-            self.electrsd.client.ping()?;
-
-            if let Some(_header) = self.electrsd.client.block_headers_pop()? {
-                return Ok(());
-            }
-
-            std::thread::sleep(self.delay);
-        }
-
-        Err(anyhow::anyhow!(
-            "Timeout waiting for electrum to see block after {:?}",
-            self.timeout
-        ))
+        self.wait_for_block_within(self.timeout)
     }
 
-    /// Wait for electrum to see a specific transaction
-    pub fn wait_for_tx(&self, txid: Txid) -> Result<()> {
+    fn wait_for_block_within(&self, timeout: Duration) -> Result<()> {
+        let Some(electrs) = &self.electrs else {
+            return Ok(());
+        };
+        let best = self.best_block_hash()?;
         let start = std::time::Instant::now();
-        let rpc_api = self.bitcoin_core_rpc_client()?;
-        let direct_client = &self.bitcoind.client;
-        self.trigger_sync()?;
-
-        while start.elapsed() < self.timeout {
-            let api_seen = rpc_api.get_transaction(&txid, Some(false)).is_ok();
-            let direct_seen = direct_client.get_transaction(txid).is_ok();
-            let electrum_seen = self.bdk_electrum_client.fetch_tx(txid).is_ok();
-            if electrum_seen && direct_seen && api_seen {
+        loop {
+            electrs.electrsd.trigger()?;
+            let tip = electrs.client.inner.block_headers_subscribe()?;
+            while electrs.client.inner.block_headers_pop()?.is_some() {}
+            if tip.header.block_hash() == best {
                 return Ok(());
             }
+            anyhow::ensure!(
+                start.elapsed() < timeout,
+                "electrs is at {} (height {}), not at the node's tip {best}, after {timeout:?}",
+                tip.header.block_hash(),
+                tip.height,
+            );
             std::thread::sleep(self.delay);
         }
+    }
 
-        Err(anyhow::anyhow!(
-            "Timeout waiting for electrum to see transaction {txid} after {:?}",
-            self.timeout
-        ))
+    /// Waits until the node and electrs, if any, know `txid`, in their mempool or in a block.
+    /// A failure names the last error of either, which tells a tx not known yet from a node or an
+    /// electrs that does not answer.
+    pub fn wait_for_tx(&self, txid: Txid) -> Result<()> {
+        let start = std::time::Instant::now();
+        let rpc = self.bitcoin_core_rpc_client()?;
+        let mut last_error = String::from("none");
+        loop {
+            self.trigger_sync()?;
+            let node_seen = match rpc.get_raw_transaction(&txid, None) {
+                Ok(_) => true,
+                Err(e) => {
+                    last_error = format!("the node: {e}");
+                    false
+                }
+            };
+            let electrs_seen = match &self.electrs {
+                None => true,
+                Some(electrs) => match electrs.client.inner.transaction_get(&txid) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        last_error = format!("electrs: {e}");
+                        false
+                    }
+                },
+            };
+            if node_seen && electrs_seen {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                start.elapsed() < self.timeout,
+                "tx {txid} not seen after {:?}: by the node {node_seen}, by electrs {electrs_seen}; last error from {last_error}",
+                self.timeout
+            );
+            std::thread::sleep(self.delay);
+        }
     }
 
     /// Get the current block count from bitcoind
@@ -619,20 +756,101 @@ impl TestEnv {
 
     /// Trigger electrs sync
     pub fn trigger_sync(&self) -> Result<()> {
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.electrsd.trigger()
+        match &self.electrs {
+            Some(electrs) => electrs.electrsd.trigger(),
+            None => Ok(()),
         }
     }
 
-    /// Get the working directory path
+    /// The working directory of electrs.
     pub fn workdir(&self) -> std::path::PathBuf {
-        self.electrsd.workdir()
+        self.electrs().electrsd.workdir()
     }
 
     /// Get the running bitcoind socket address
     pub const fn p2p_socket_addr(&self) -> Option<SocketAddrV4> {
         self.bitcoind.params.p2p_socket
+    }
+
+    /// Reorganises the chain onto `count` empty blocks built on `fork_point`, which must be more
+    /// than the blocks above it, and returns their hashes. The node switches to them in one step,
+    /// so the txs of the blocks it leaves go back to its mempool while its tip never moves back
+    /// to a block that electrs has indexed (see [`Config::electrs`]), as `invalidateblock` does.
+    pub fn reorg_onto_empty_blocks(
+        &mut self,
+        fork_point: BlockHash,
+        count: usize,
+    ) -> Result<Vec<BlockHash>> {
+        use bdk_wallet::bitcoin::blockdata::block::{Block, Header, Version as BlockVersion};
+        use bdk_wallet::bitcoin::opcodes::OP_0;
+        use bdk_wallet::bitcoin::script::Builder;
+        use bdk_wallet::bitcoin::{
+            OutPoint, Sequence, TxIn, TxMerkleNode, TxOut, Witness, absolute, consensus,
+            transaction,
+        };
+
+        let rpc = self.bitcoin_core_rpc_client()?;
+        let info = rpc.get_block_header_info(&fork_point)?;
+        let mut parent = rpc.get_block_header(&fork_point)?;
+        // Each block's time is above the median time past of the chain it extends.
+        let start_time = parent.time.max(
+            info.median_time
+                .map_or(0, |t| u32::try_from(t).unwrap_or(u32::MAX)),
+        );
+        let script_pubkey = self.new_address()?.script_pubkey();
+        let mut hashes = Vec::with_capacity(count);
+        for (height, time) in (info.height + 1..).zip(start_time + 1..).take(count) {
+            // BIP 34: the coinbase starts with its height. As in Bitcoin Core's miner, an OP_0
+            // after it, as a height up to 16 is one opcode and a coinbase script needs two bytes.
+            let coinbase = Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: Builder::new()
+                        .push_int(i64::try_from(height)?)
+                        .push_opcode(OP_0)
+                        .into_script(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                }],
+                output: vec![TxOut {
+                    value: Amount::ZERO,
+                    script_pubkey: script_pubkey.clone(),
+                }],
+            };
+            let mut header = Header {
+                version: BlockVersion::from_consensus(0x2000_0000),
+                prev_blockhash: parent.block_hash(),
+                merkle_root: TxMerkleNode::from_raw_hash(coinbase.compute_txid().to_raw_hash()),
+                time,
+                bits: parent.bits,
+                nonce: 0,
+            };
+            while header.validate_pow(header.target()).is_err() {
+                header.nonce += 1;
+            }
+            let block = Block {
+                header,
+                txdata: vec![coinbase],
+            };
+            let hex = consensus::encode::serialize_hex(&block);
+            let result: serde_json::Value = rpc.call("submitblock", &[hex.into()])?;
+            // "inconclusive": valid, but not (yet) on the best chain.
+            anyhow::ensure!(
+                result.is_null() || result == "inconclusive",
+                "submitblock refused block {height} of the branch: {result}"
+            );
+            hashes.push(header.block_hash());
+            parent = header;
+        }
+        let best = self.best_block_hash()?;
+        anyhow::ensure!(
+            hashes.last() == Some(&best),
+            "the node stayed on {best}: the branch must have more blocks than it replaces"
+        );
+        self.wait_for_block()?;
+        Ok(hashes)
     }
 
     /// Returns a `TcpListener` bound to an available port (port 0 lets OS assign).
@@ -651,7 +869,7 @@ impl TestEnv {
 // bound, is implemented directly for ergonomic test use (e.g. `wallet.sync_all(&env)`).
 impl ChainScanner for TestEnv {
     fn populate_tx_cache(&self, txs: impl IntoIterator<Item = impl Into<Arc<Transaction>>>) {
-        self.bdk_electrum_client.populate_tx_cache(txs);
+        self.electrs().client.populate_tx_cache(txs);
     }
 
     fn full_scan<K: Ord + Clone>(
@@ -661,10 +879,38 @@ impl ChainScanner for TestEnv {
         batch_size: usize,
         fetch_prev_txouts: bool,
     ) -> std::result::Result<FullScanResponse<K>, FullScanError> {
-        self.bdk_electrum_client
+        self.electrs()
+            .client
             .full_scan(request, stop_gap, batch_size, fetch_prev_txouts)
             .map_err(FullScanError::backend)
     }
+}
+
+impl Electrs {
+    fn start(bitcoind: &Node, conf: &electrsd::Conf) -> Result<Self> {
+        let exe = if let Ok(path) = std::env::var("ELECTRS_EXEC") {
+            tracing::info!("Using custom electrs executable: {path}");
+            path
+        } else {
+            let path = electrsd::downloaded_exe_path()
+                .context("no electrs: set ELECTRS_EXEC or enable an electrsd download feature")?;
+            tracing::info!("Using downloaded electrs: {path}");
+            path
+        };
+        tracing::info!("Starting electrsd...");
+        let electrsd =
+            ElectrsD::with_conf(exe, bitcoind, conf).context("Starting electrsd failed")?;
+        let client = electrum_client(&electrsd.electrum_url)?;
+        Ok(Self { client, electrsd })
+    }
+}
+
+/// A client of the electrs at `url` whose calls time out ([`ELECTRUM_TIMEOUT_SECS`]).
+fn electrum_client(url: &str) -> Result<BdkElectrumClient<Client>> {
+    let config = bdk_electrum::electrum_client::ConfigBuilder::new()
+        .timeout(Some(ELECTRUM_TIMEOUT_SECS))
+        .build();
+    Ok(BdkElectrumClient::new(Client::from_config(url, config)?))
 }
 
 /// Owned Electrum-backed [`ChainApi`] / [`ChainScanner`] handle.
@@ -764,13 +1010,232 @@ impl Drop for TestEnv {
             tracing::info!("explorer container returned {output:?}...");
         }
 
-        // Try graceful shutdown first (SIGTERM)
+        // The container was stopped above; its `podman run` client is killed (SIGKILL) and
+        // reaped.
         if let Some(mut child) = self.explorer_process.take() {
             tracing::info!("Shutting down explorer process...");
-
-            // Send SIGTERM (graceful)
             let _ = child.kill();
             let _ = child.wait();
+        }
+    }
+}
+
+/// The processes a test starts, read from `/proc`, to show that a test leaves none behind. With no
+/// `/proc` (macOS), it finds none.
+pub mod procs {
+    use std::io::Write as _;
+    use std::process::Command;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context as _, Result, ensure};
+
+    /// Set for the run of a test in a process of its own by [`probe_pids`].
+    pub const PROBE_ENV: &str = "TESTENV_PANIC_PROBE";
+    const PROBE_LINE: &str = "PROBE_PIDS";
+
+    /// The pids of the processes whose parent is `parent`.
+    pub fn child_pids(parent: u32) -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return vec![];
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+                (parent_pid(&stat)? == parent).then_some(pid)
+            })
+            .collect()
+    }
+
+    /// The parent pid of a `/proc/<pid>/stat` line.
+    pub fn parent_pid(stat: &str) -> Option<u32> {
+        stat_field(stat, 1)?.parse().ok()
+    }
+
+    /// Field `n` after the command name, which is in parentheses and may hold any character.
+    fn stat_field(stat: &str, n: usize) -> Option<&str> {
+        stat.rsplit_once(')')?.1.split_whitespace().nth(n)
+    }
+
+    /// Whether `pid` runs: it exists and is not a zombie, which holds no resources but its pid.
+    pub fn runs(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| stat_field(&stat, 0).map(|state| state != "Z"))
+            .unwrap_or(false)
+    }
+
+    /// In the test process that [`probe_pids`] started: prints the pids it is to check.
+    pub fn report_probe_pids(pids: &[u32]) {
+        let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+        println!("\n{PROBE_LINE} {}", pids.join(" "));
+    }
+
+    /// Runs the test `name` of this test binary alone in a process of its own, with
+    /// [`PROBE_ENV`] set, in which the test is to [`report_probe_pids`] and panic. Once that
+    /// process ended, fails if any of the pids still runs within `grace`, and returns them.
+    pub fn probe_pids(name: &str, grace: Duration) -> Result<Vec<u32>> {
+        let output = Command::new(std::env::current_exe()?)
+            .args([name, "--exact", "--nocapture", "--test-threads", "1"])
+            .env(PROBE_ENV, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            !output.status.success() && stderr.contains("panicked"),
+            "the probe did not panic: {stdout}{stderr}"
+        );
+        let pids: Vec<u32> = stdout
+            .lines()
+            .find_map(|line| Some(line.split_once(PROBE_LINE)?.1))
+            .with_context(|| format!("the probe printed no pids: {stdout}{stderr}"))?
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        let start = Instant::now();
+        while pids.iter().any(|&pid| runs(pid)) && start.elapsed() < grace {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let left: Vec<u32> = pids.iter().copied().filter(|&pid| runs(pid)).collect();
+        ensure!(
+            left.is_empty(),
+            "processes left after a panicking test: {left:?}"
+        );
+        Ok(pids)
+    }
+
+    /// Each thread of this process with the kernel function it waits in (`/proc/self/task`), the
+    /// evidence of a hang that an exit would lose.
+    pub fn thread_waits() -> String {
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return "no /proc/self/task".to_owned();
+        };
+        let mut lines: Vec<String> = tasks
+            .flatten()
+            .map(|task| {
+                let read =
+                    |file| std::fs::read_to_string(task.path().join(file)).unwrap_or_default();
+                format!(
+                    "thread {} {}: waits in {}",
+                    task.file_name().to_string_lossy(),
+                    read("comm").trim(),
+                    read("wchan").trim()
+                )
+            })
+            .collect();
+        lines.sort();
+        lines.join("\n")
+    }
+
+    /// Kills the children of this process, which would outlive its exit with their ports and
+    /// data directories, as no `Drop` runs then. The shell's `kill`, as the standard library
+    /// kills only the children it holds a handle of.
+    pub fn kill_children() {
+        let pids: Vec<String> = child_pids(std::process::id())
+            .iter()
+            .map(u32::to_string)
+            .collect();
+        if !pids.is_empty() {
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -KILL {}", pids.join(" ")))
+                .status();
+        }
+    }
+
+    /// The full name of the running test, which the harness gives its thread.
+    pub fn this_test() -> Result<String> {
+        std::thread::current()
+            .name()
+            .map(str::to_owned)
+            .context("a test thread has its test's name")
+    }
+
+    /// Ends this process when what it bounds outlives its bound (SR-58). A thread blocked on a
+    /// lock or in an unbounded call is not preempted, not even by a tokio timeout, and such a
+    /// hang held a gate's build slot until the gate's timeout, naming no test. It prints the name
+    /// of the thread that armed it (a test's), what it bounds, the stage reached and each
+    /// thread's kernel wait, and kills this process's children, which no `Drop` stops then (exit
+    /// 124). Dropping it ends the bound and its thread.
+    pub struct Watchdog {
+        stage: Arc<Mutex<Option<&'static str>>>,
+        running: Option<mpsc::Sender<()>>,
+        thread: Option<JoinHandle<()>>,
+        /// Dropped after the thread ended.
+        _turn: Option<MutexGuard<'static, ()>>,
+    }
+
+    impl Watchdog {
+        /// Bounds `what` by `bound` from now on.
+        #[must_use]
+        pub fn start(what: &'static str, bound: Duration) -> Self {
+            Self::armed(what, bound, None)
+        }
+
+        /// Bounds the test that runs on this thread by `bound`, its drops included when it holds
+        /// the watchdog first. The bound starts once the test has its turn: the node tests of a
+        /// binary run one at a time anyway, as a [`super::TestEnv`] holds a process-wide lock for
+        /// its life unless `TEST_MULTITHREADED` is set, so a bound that counted the queue would
+        /// end a healthy run of a binary with many tests on a machine with many cores.
+        #[must_use]
+        pub fn for_test(bound: Duration) -> Self {
+            static TURN: Mutex<()> = Mutex::new(());
+            let turn = (!super::runs_multithreaded())
+                .then(|| TURN.lock().unwrap_or_else(PoisonError::into_inner));
+            Self::armed("the test", bound, turn)
+        }
+
+        fn armed(
+            what: &'static str,
+            bound: Duration,
+            turn: Option<MutexGuard<'static, ()>>,
+        ) -> Self {
+            let name = std::thread::current().name().unwrap_or("a test").to_owned();
+            let stage = Arc::new(Mutex::new(None));
+            let reached = Arc::clone(&stage);
+            let (running, ended) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                if ended.recv_timeout(bound) == Err(RecvTimeoutError::Timeout) {
+                    let at = reached
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .map_or_else(String::new, |stage| format!(", at {stage}"));
+                    // Past the harness's output capture, which the exit would lose.
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(
+                        stderr,
+                        "{name}: {what} did not end within {bound:?}{at}: stopping the process"
+                    );
+                    let _ = writeln!(stderr, "{}", thread_waits());
+                    kill_children();
+                    std::process::exit(124);
+                }
+            });
+            Self {
+                stage,
+                running: Some(running),
+                thread: Some(thread),
+                _turn: turn,
+            }
+        }
+
+        /// Names the stage that the message gives if the bound passes.
+        pub fn stage(&self, stage: &'static str) {
+            *self.stage.lock().unwrap_or_else(PoisonError::into_inner) = Some(stage);
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            drop(self.running.take());
+            if let Some(thread) = self.thread.take() {
+                // It returns at once for the closed channel, or never, as it ends the process.
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -781,8 +1246,143 @@ mod tests {
 
     use super::*;
 
+    /// The bound of a test that starts an environment ([`procs::Watchdog::for_test`]).
+    const TEST_BOUND: Duration = Duration::from_secs(600);
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_panicking_test_leaves_no_bitcoind_or_electrs() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        if std::env::var_os(procs::PROBE_ENV).is_some() {
+            let _env = TestEnv::new()?;
+            procs::report_probe_pids(&procs::child_pids(std::process::id()));
+            panic!("the probe panics with its TestEnv alive");
+        }
+        let pids = procs::probe_pids(&procs::this_test()?, Duration::from_secs(10))?;
+        assert_eq!(pids.len(), 2, "bitcoind and electrs: {pids:?}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_that_outlives_its_bound_ends_the_process_with_its_stage() -> Result<()> {
+        let start = |bound| procs::Watchdog::start("the testenv start", bound);
+        if std::env::var_os(procs::PROBE_ENV).is_some() {
+            let watchdog = start(Duration::from_millis(200));
+            watchdog.stage("electrs");
+            std::thread::sleep(Duration::from_secs(30));
+            return Ok(());
+        }
+        // A start that ends in time ends its watchdog: the drop returns once its thread ended
+        // without firing, as firing would end this process.
+        drop(start(Duration::from_secs(60)));
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                &procs::this_test()?,
+                "--exact",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(procs::PROBE_ENV, "1")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(124), "{stderr}");
+        assert!(
+            stderr.contains("the testenv start did not end within 200ms, at electrs: stopping"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("waits in"), "{stderr}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_node_rpc_is_open_to_other_hosts_only_on_request() {
+        // SR-22: without -rpcbind, Bitcoin Core binds its RPC on localhost only.
+        let open = |config: &Config<'_>| {
+            config
+                .bitcoind
+                .args
+                .iter()
+                .filter(|arg| arg.starts_with("-rpcbind") || arg.starts_with("-rpcallowip"))
+                .count()
+        };
+        let default = Config::default();
+        assert_eq!((open(&default), default.rpc_open_to_containers), (0, false));
+        let explorer = Config::default().with_rpc_open_to_containers();
+        assert_eq!(
+            (open(&explorer), explorer.rpc_open_to_containers),
+            (2, true)
+        );
+    }
+
+    #[test]
+    fn a_given_password_is_refused_for_an_rpc_open_to_containers() {
+        // SR-22: the open RPC listens for any host, so its password must not be one others know.
+        let config = Config {
+            password: Some("bitcoin".to_owned()),
+            ..Config::default()
+        }
+        .with_rpc_open_to_containers();
+        let Err(error) = TestEnv::new_with_conf(config) else {
+            panic!("started with a known password on an open RPC");
+        };
+        assert!(error.to_string().contains("random password"), "{error}");
+    }
+
+    #[test]
+    fn the_explorer_needs_the_rpc_open_to_containers() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        let mut env = TestEnv::node_only()?;
+        let error = env
+            .start_explorer_in_container()
+            .expect_err("a localhost-only RPC");
+        assert!(
+            error.to_string().contains("with_rpc_open_to_containers"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_explorer_without_electrs_is_an_error() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        let config = Config {
+            electrs: false,
+            ..Config::default()
+        };
+        let env = TestEnv::new_with_conf(config.with_rpc_open_to_containers())?;
+        let Err(error) = env.explorer_container("btc-explorer-test", 1) else {
+            panic!("an explorer with no electrs to ask");
+        };
+        assert!(error.to_string().contains("needs electrs"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_explorers_command_line_holds_no_rpc_password() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        let env = TestEnv::new()?;
+        let container = env.explorer_container("btc-explorer-test", 1)?;
+        let password = env.bitcoin_rpc_password();
+        assert!(
+            container
+                .get_args()
+                .all(|arg| !arg.to_string_lossy().contains(password)),
+            "the password is in an argument"
+        );
+        assert!(
+            container
+                .get_envs()
+                .any(|(key, value)| key == "BTCEXP_BITCOIND_PASS"
+                    && value == Some(std::ffi::OsStr::new(password)))
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_basic_creation() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
         let env = TestEnv::new()?;
 
         // Basic checks
@@ -795,6 +1395,7 @@ mod tests {
 
     #[test]
     fn test_core_rpc() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
         let env = TestEnv::new()?;
         let rpc = env.bitcoin_core_rpc_client()?;
         // check if the connection works
@@ -806,6 +1407,7 @@ mod tests {
 
     #[test]
     fn test_mining() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
         let mut env = TestEnv::new()?;
         let initial_count = env.block_count()?;
 
@@ -820,6 +1422,7 @@ mod tests {
     #[test]
     fn test_address_operations() -> Result<()> {
         use electrsd::corepc_node::vtype::TransactionCategory;
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
 
         let mut env = TestEnv::new()?;
 
@@ -875,6 +1478,7 @@ mod tests {
     fn test_persistent_data_dir() -> Result<()> {
         // Number of blocks beyond the initial height we mine in the first run.
         const MINED: usize = 5;
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
 
         // A persistent `data_dir` should make bitcoind's chain state survive a full
         // shut-down/restart cycle, in contrast to the default throwaway temp dirs.
@@ -949,7 +1553,7 @@ mod tests {
     #[test]
     #[ignore = "for debugging only"]
     fn test_container_ui_manual() -> Result<()> {
-        let mut env = TestEnv::new()?;
+        let mut env = TestEnv::new_with_conf(Config::default().with_rpc_open_to_containers())?;
         env.start_explorer_in_container()?;
         env.mine_block()?;
         // put a breakpoint on the Ok statement so you inspect the blockchain before it is dropped
@@ -958,6 +1562,7 @@ mod tests {
 
     #[test]
     fn test_enable_zmq() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
         let mut env = TestEnv::enable_zmq()?;
 
         // Verify ZMQ sockets were assigned
@@ -981,6 +1586,125 @@ mod tests {
         assert!(types.contains(&"pubrawtx"));
         assert!(types.contains(&"pubrawblock"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_block_returns_for_a_block_electrs_indexed_before_the_wait() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        // SR-58: a wait for a header notification after the block was indexed got none and
+        // timed out; the wait is for electrs to serve the node's tip.
+        let env = TestEnv::new()?;
+        let address = env.new_address()?;
+        env.bitcoind_client().generate_to_address(1, &address)?;
+        let best = env.best_block_hash()?;
+        let start = std::time::Instant::now();
+        while env
+            .electrum_client()
+            .block_headers_subscribe()?
+            .header
+            .block_hash()
+            != best
+        {
+            assert!(
+                start.elapsed() < env.timeout,
+                "electrs never indexed {best}"
+            );
+            env.trigger_sync()?;
+            std::thread::sleep(env.delay);
+        }
+        env.wait_for_block()?;
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_tx_sees_a_tx_outside_the_nodes_default_wallet() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        // SR-58: the wait required the tx in the node's wallet, so it timed out for any other
+        // tx, which `broadcast` and `mine_blocks` hid.
+        let mut env = TestEnv::new()?;
+        env.mine_blocks(101)?;
+        let other = env.bitcoind.create_wallet("other")?;
+        let address = other
+            .get_new_address(None, None)?
+            .address()?
+            .assume_checked();
+        let funding = env.fund_address(&address, Amount::from_sat(100_000))?;
+        env.mine_block()?;
+        env.wait_for_tx(funding)?;
+        let back = other
+            .get_new_address(None, None)?
+            .address()?
+            .assume_checked();
+        let txid = other
+            .send_to_address(&back, Amount::from_sat(50_000))?
+            .txid()?;
+        env.wait_for_tx(txid)?;
+        Ok(())
+    }
+
+    #[test]
+    fn electrs_exits_when_the_tip_moves_back_to_a_block_it_indexed() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        // Why `Config::electrs` exists: electrs (esplora a33e97e1) panics on a tip it indexed
+        // already (`new_index/schema.rs:293`), so a test that invalidates a block cannot use it.
+        // It pins electrsd's electrs, not testenv: if it fails, electrs survives such a tip, and
+        // this test goes with the node-only env's reason.
+        let mut env = TestEnv::new()?;
+        let block = env.mine_block()?;
+        env.bitcoin_core_rpc_client()?.invalidate_block(&block)?;
+        let start = std::time::Instant::now();
+        while env.electrum_client().ping().is_ok() {
+            assert!(start.elapsed() < env.timeout, "electrs still serves");
+            let _ = env.trigger_sync();
+            std::thread::sleep(env.delay);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_reorg_onto_empty_blocks_returns_its_txs_to_the_mempool_and_electrs_follows() -> Result<()>
+    {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        let mut env = TestEnv::new()?;
+        let address = env.new_address()?;
+        let txid = env.fund_address(&address, Amount::from_sat(100_000))?;
+        let fork_point = env.best_block_hash()?;
+        let mined = env.mine_block()?;
+        let rpc = env.bitcoin_core_rpc_client()?;
+        assert_eq!(
+            rpc.get_raw_transaction_info(&txid, None)?.blockhash,
+            Some(mined)
+        );
+
+        let branch = env.reorg_onto_empty_blocks(fork_point, 2)?;
+        assert_eq!(env.best_block_hash()?, branch[1]);
+        assert!(rpc.get_mempool_entry(&txid).is_ok(), "back in the mempool");
+        let tip = env.electrum_client().block_headers_subscribe()?;
+        assert_eq!(tip.header.block_hash(), branch[1], "electrs follows");
+        env.mine_block()?;
+        assert!(
+            rpc.get_raw_transaction_info(&txid, None)?
+                .blockhash
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_node_only_env_mines_and_broadcasts_without_electrs() -> Result<()> {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+        let mut env = TestEnv::node_only()?;
+        env.mine_blocks(101)?;
+        let address = env.new_address()?;
+        let txid = env.fund_address(&address, Amount::from_sat(100_000))?;
+        let rpc = env.bitcoin_core_rpc_client()?;
+        let tx = rpc.get_raw_transaction(&txid, None)?;
+        assert_eq!(env.broadcast(&tx)?, txid, "a rebroadcast of a mempool tx");
+        let block = env.mine_block()?;
+        rpc.invalidate_block(&block)?;
+        rpc.reconsider_block(&block)?;
+        env.mine_block()?;
         Ok(())
     }
 

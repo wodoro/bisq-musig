@@ -116,6 +116,10 @@ jobs:
 
   rpc:
     name: Build and test rpc
+    # This job and rpc-java run the change's build scripts and tests with the job's token, which
+    # needs no write scope.
+    permissions:
+      contents: read
     needs: changes
     if: needs.changes.outputs.rpc == 'true'
     runs-on: ubuntu-latest
@@ -146,10 +150,51 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Build
-        run: cargo build -p chain -p rpc
+        run: cargo build --locked -p chain -p rpc -p testenv
 
       - name: Clippy
-        run: cargo clippy -p chain -p rpc --all-targets
+        run: cargo clippy --locked -p chain -p rpc -p testenv --all-targets
 
+      # The regtest tests start their own bitcoind and electrs (testenv), so the job needs no
+      # service; the bound ends a hung test run instead of the runner's six hours.
       - name: Unit and Integration tests
-        run: RUST_LOG=off cargo test -p chain -p rpc
+        timeout-minutes: 90
+        run: RUST_LOG=off cargo test --locked -p chain -p rpc -p testenv
+
+  rpc-java:
+    name: Java integration tests against musigd
+    permissions:
+      contents: read
+    needs: changes
+    if: needs.changes.outputs.rpc == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+      - name: Cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.m2/repository
+            target
+          key: ${{ runner.os }}-java-it-${{ hashFiles('**/Cargo.toml','**/Cargo.lock','rpc/pom.xml') }}
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Build musigd and testenv-server
+        run: cargo build --locked --bin musigd --bin testenv-server
+
+      # The two tests that start their own testenv-server and musigd; the others need services
+      # started by hand (rpc/README.md). JDK 21 and Maven are on the runner image.
+      - name: Integration tests
+        timeout-minutes: 30
+        run: >
+          JAVA_HOME="$JAVA_HOME_21_X64" mvn -B -f rpc/pom.xml verify
+          -Dit.test='BmpWalletEndToEndIntegrationTest,BmpWalletLifecycleIntegrationTest'

@@ -19,7 +19,10 @@ use chain::observe::{
     WatchFact, WatchKey,
 };
 use protocol::chain_watch::FINAL_DEPTH;
-use testenv::TestEnv;
+use testenv::{TestEnv, procs};
+
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: Duration = Duration::from_secs(600);
 
 const SYNC_WAIT: Duration = Duration::from_secs(60);
 
@@ -119,7 +122,8 @@ fn seen_at(watcher: &ChainWatcher, key: WatchKey) -> Option<(Transaction, BlockH
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spend_is_found_by_filter_with_its_witness_moved_by_a_reorg_and_final_at_six_blocks()
 -> Result<()> {
-    let mut env = TestEnv::new()?;
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut env = TestEnv::node_only()?;
     env.mine_blocks(101)?;
     let client = Arc::new(env.bitcoin_core_rpc_client()?);
     let chain = cbf_chain(&env)?;
@@ -166,9 +170,10 @@ async fn a_spend_is_found_by_filter_with_its_witness_moved_by_a_reorg_and_final_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_two_block_reorg_that_drops_the_spend_arms_the_watch_again() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // INV-0005-08 through bip157's own reorg events, two blocks deep: the branch that wins holds
     // no spend, so no filter or fact of the old branch may stay.
-    let mut env = TestEnv::new()?;
+    let mut env = TestEnv::node_only()?;
     env.mine_blocks(101)?;
     let client = Arc::new(env.bitcoin_core_rpc_client()?);
     let chain = cbf_chain(&env)?;
@@ -210,10 +215,14 @@ async fn a_two_block_reorg_that_drops_the_spend_arms_the_watch_again() -> Result
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_below_the_mempool_minimum_goes_out_over_p2p_and_confirms() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // INV-0005-14: no RPC carries the package. The node fetches the child, misses its parent,
     // fetches the parent as an orphan's input and takes the two as a 1p1c package (Bitcoin Core
     // 28+), although the parent alone pays less than the node's mempool minimum.
-    let mut config = testenv::Config::default();
+    let mut config = testenv::Config {
+        electrs: false,
+        ..testenv::Config::default()
+    };
     config.bitcoind.args.extend([
         "-maxmempool=5",
         "-datacarriersize=100000",
@@ -315,7 +324,8 @@ async fn a_package_below_the_mempool_minimum_goes_out_over_p2p_and_confirms() ->
 #[tokio::test(flavor = "multi_thread")]
 async fn a_filter_node_whose_peer_dropped_it_has_no_tip_until_one_started_again_has_synced()
 -> Result<()> {
-    let mut env = TestEnv::new()?;
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut env = TestEnv::node_only()?;
     env.mine_blocks(3)?;
     let client = env.bitcoin_core_rpc_client()?;
     let chain = cbf_chain(&env)?;

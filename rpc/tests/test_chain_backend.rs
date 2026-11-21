@@ -18,7 +18,10 @@ use chain::observe::{
 use protocol::chain_watch::FINAL_DEPTH;
 use rpc::chain_backend::CoreRpcChain;
 use rpc::fee_estimate::{ESTIMATE_TARGET_BLOCKS, FeeSource as _};
-use testenv::TestEnv;
+use testenv::{TestEnv, procs};
+
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
 
 fn mature_coin(client: &Client) -> Result<(OutPoint, Amount)> {
     let coin = client
@@ -103,7 +106,10 @@ fn output_of(tx: &Transaction, amount: Amount) -> Result<OutPoint> {
 const MIN_RELAY_FEE_ARG: &str = "-minrelaytxfee=0.00001";
 
 fn setup() -> Result<(TestEnv, Arc<Client>, CoreRpcChain)> {
-    let mut config = testenv::Config::default();
+    let mut config = testenv::Config {
+        electrs: false,
+        ..testenv::Config::default()
+    };
     config.bitcoind.args.push(MIN_RELAY_FEE_ARG);
     let mut env = TestEnv::new_with_conf(config)?;
     env.mine_blocks(101)?;
@@ -121,6 +127,7 @@ const fn watch_from(start_height: u32) -> Watch {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spend_is_seen_with_its_tx_undone_by_a_reorg_and_final_at_six_blocks() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let (mut env, client, chain) = setup()?;
     let (coin, value) = mature_coin(&client)?;
     let tip = chain.tip().await?;
@@ -165,6 +172,7 @@ async fn a_spend_is_seen_with_its_tx_undone_by_a_reorg_and_final_at_six_blocks()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_regtest_node_has_no_fee_estimate_and_says_so_without_failing() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // Why regtest takes a fixed estimate (`fee_estimate::REGTEST_FEE_ESTIMATE`).
     let (_env, _client, chain) = setup()?;
     assert_eq!(chain.fetch(ESTIMATE_TARGET_BLOCKS).await, None);
@@ -173,6 +181,7 @@ async fn a_fresh_regtest_node_has_no_fee_estimate_and_says_so_without_failing() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_is_submitted_whole_and_refusals_are_mapped() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let (_env, client, chain) = setup()?;
     assert!(
         chain.supports_packages(),
@@ -225,6 +234,7 @@ async fn a_package_is_submitted_whole_and_refusals_are_mapped() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parent_below_the_static_relay_floor_goes_out_only_in_a_truc_package() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // INV-0005-13 against the node: a parent below the floor is refused alone. A child pays for
     // it only if both are version 3 (TRUC); Bitcoin Core refuses a version 2 parent below the
     // static floor even in a package, which bounds what a CPFP child can do for the version 2
@@ -273,10 +283,14 @@ async fn a_parent_below_the_static_relay_floor_goes_out_only_in_a_truc_package()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parent_below_the_dynamic_mempool_minimum_goes_out_with_a_child() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // INV-0005-13 for the case a CPFP child is for (RW-31): a full mempool lifts the node's
     // minimum above the static floor, and a version 2 parent between the two is refused alone
     // but taken in a package whose child pays for both (Bitcoin Core 28+ package relay).
-    let mut config = testenv::Config::default();
+    let mut config = testenv::Config {
+        electrs: false,
+        ..testenv::Config::default()
+    };
     config.bitcoind.args.extend([
         "-maxmempool=5",
         "-datacarriersize=100000",

@@ -49,6 +49,11 @@ pub const MIN_INTERVAL: Duration = Duration::from_millis(10);
 /// The failed syncs in a row after which the statuses say they may be out of date.
 pub const STALE_AFTER_FAILED_SYNCS: u32 = 3;
 
+/// The message the driver logs at debug level at the end of each sync: the end of what the sync
+/// committed, which no status shows. The regtest tests wait for it before they compare stored
+/// state or reorg a spend.
+pub const SYNC_END_LOG: &str = "Chain sync acted on.";
+
 pub struct ChainDriver {
     pub(crate) engine: Arc<ChainEngine>,
     pub(crate) trade_models: Arc<TradeModelMemoryStore>,
@@ -183,16 +188,18 @@ impl ChainDriver {
         }
         self.release_dropped_child_coins().await;
         let mut market = None;
-        for trade_id in self.engine.tracked_ids() {
-            let status = self.engine.subscribe(&trade_id).borrow().clone();
+        let trades = self.engine.tracked_ids();
+        for trade_id in &trades {
+            let status = self.engine.subscribe(trade_id).borrow().clone();
             if let Some(status) = status {
                 if market.is_none() && needs_relay_floor(&status) {
                     market = Some(self.market().await);
                 }
-                self.act(&trade_id, &status, market.unwrap_or_default())
+                self.act(trade_id, &status, market.unwrap_or_default())
                     .await;
             }
         }
+        debug!(trades = trades.len(), "{SYNC_END_LOG}");
         Ok(())
     }
 
@@ -234,6 +241,9 @@ impl ChainDriver {
             if let Err(e) = self.record_facts(&mut model, status) {
                 warn!(trade_id, error = %e, "The chain facts of the trade are not stored; retrying.");
                 return;
+            }
+            if let Err(e) = self.store_payout_send(&mut model) {
+                warn!(trade_id, error = %e, "The custom payout's send outcome is not stored; retrying.");
             }
             let queued = self.engine.queued_for(trade_id);
             if let Err(e) = self.settle_reserve(&mut model, status, &queued) {
@@ -396,6 +406,22 @@ impl ChainDriver {
         Ok(())
     }
 
+    /// Commits the outcome of the finalized custom payout's last submission once it changed, so
+    /// that its `sendState` survives a restart (SR-57). The engine keeps an outcome for at least
+    /// one sync after its tx left the outbox, so this sees outcomes of dropped txs too.
+    fn store_payout_send(&self, model: &mut TradeModel) -> Result<(), Status> {
+        let Some((tx, _, true)) = model.custom_payout() else {
+            return Ok(());
+        };
+        let Some(outcome) = self.engine.last_send(tx.compute_txid()) else {
+            return Ok(());
+        };
+        if model.record_custom_payout_send(outcome) {
+            self.durable.finish(model, Ok(()))?;
+        }
+        Ok(())
+    }
+
     /// Marks the trade's Redirect reserve released once INV-0003-11 lets it go, and never while a
     /// queued tx spends it. The mark is committed before the wallet's hold ends, so a crash in
     /// between leaves a released record, whose hold the next store open ends.
@@ -475,8 +501,8 @@ impl ChainDriver {
     /// Has the wallet forget our dead Custom Payout Tx (ADR-0006 A4), once per run; a busy wallet
     /// or a refusal, as from a wallet that still sees the payout confirmed, is tried again at the
     /// next sync.
-    async fn forget_dead_payout(&self, trade_id: &str, payout: Option<Txid>) {
-        let Some(payout) = payout else {
+    async fn forget_dead_payout(&self, trade_id: &str, dead: Option<(Txid, Arc<Transaction>)>) {
+        let Some((payout, winner)) = dead else {
             return;
         };
         if self.memory.lock().payout_forgotten.contains(trade_id) {
@@ -492,7 +518,7 @@ impl ChainDriver {
                 return;
             }
         };
-        match wallet.forget_conflicted_tx(payout) {
+        match wallet.forget_conflicted_tx(payout, &winner) {
             Ok(()) => {
                 info!(trade_id, %payout, "A spend that beat our Custom Payout Tx confirmed: the wallet forgot the payout.");
                 self.memory
@@ -1409,34 +1435,37 @@ fn reserve_release_due(holds_peers_escrow_key: bool, me: Party, status: &TradeCh
             })
 }
 
-/// Our signed Custom Payout Tx, once another tx that spends BP or SP is in a block: the payout
-/// can no longer confirm, and a wallet that recorded it at its broadcast would count it pending
-/// for good, as no compact block filter sync reports a tx evicted (ADR-0006 A4). A payout that
-/// confirms after a reorg is canonical again from its block.
-fn dead_custom_payout(model: &TradeModel, status: &TradeChainStatus) -> Option<Txid> {
+/// Our signed Custom Payout Tx with the tx that beat it, once another tx that spends BP or SP is
+/// in a block: the payout can no longer confirm, and a wallet that recorded it at its broadcast
+/// would count it pending for good, as no compact block filter sync reports a tx evicted
+/// (ADR-0006 A4). A payout that confirms after a reorg is canonical again from its block.
+fn dead_custom_payout(
+    model: &TradeModel,
+    status: &TradeChainStatus,
+) -> Option<(Txid, Arc<Transaction>)> {
     let payout = model.custom_payout()?.0.compute_txid();
     status
         .spends
         .iter()
-        .any(|s| {
+        .find(|s| {
             matches!(
                 s.watched,
                 WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout
             ) && s.confirmations >= TRIGGER_DEPTH
                 && s.txid != payout
         })
-        .then_some(payout)
+        .map(|s| (payout, Arc::clone(&s.tx)))
 }
 
 /// `CustomPayoutStatus.sendState` (RD-20), empty without a signed payout. `BEATEN` once another
 /// spend of BP or SP is in a block, so the payout can never confirm; `REFUSED` while the node
 /// refused its last submission, which is resubmitted; `SENT` once the chain shows it, or a node
-/// or peer took its last
-/// submission, or the trade closed on it (a custom close follows a send that reached the
-/// network, ADR-0006 A3); `SIGNED` while only our signature exists; `QUEUED` for a finalized
-/// payout otherwise, which the engine resubmits at every block, or without an engine the next
-/// `CustomCloseTrade` sends. The submission outcomes live in the engine's memory, so after a
-/// restart a payout reads `QUEUED`, or `SENT` once closed, until its next resubmission.
+/// or peer took its last submission, or the trade closed on it (a custom close follows a send
+/// that reached the network, ADR-0006 A3); `SIGNED` while only our signature exists; `QUEUED`
+/// for a finalized payout otherwise, which the engine resubmits at every block, or without an
+/// engine the next `CustomCloseTrade` sends. The outcome of this run's last submission comes
+/// first; without one, the outcome the trade record kept (SR-57), so a restart reads as before
+/// it.
 pub(crate) fn custom_payout_send_state(
     model: &TradeModel,
     status: Option<&TradeChainStatus>,
@@ -1457,7 +1486,10 @@ pub(crate) fn custom_payout_send_state(
     if !finalized {
         return "SIGNED";
     }
-    match engine.and_then(|e| e.last_send(txid)) {
+    let fresh = engine
+        .and_then(|e| e.last_send(txid))
+        .filter(|outcome| *outcome != SendOutcome::Unknown);
+    match fresh.or_else(|| model.custom_payout_last_send()) {
         Some(SendOutcome::Refused) => "REFUSED",
         Some(SendOutcome::Sent) => "SENT",
         _ if model.state() == TradeState::TradeClosed(ClosureType::Custom) => "SENT",

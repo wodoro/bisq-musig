@@ -76,6 +76,8 @@ pub enum WalletErrorKind {
         "transaction {0} is known to the wallet but is no longer pending (it was abandoned or replaced)"
     )]
     TransactionNotPending(Txid),
+    #[error("transaction {0} stays pending: the given spend does not conflict with it")]
+    NoConflict(Txid),
 }
 
 impl WalletErrorKind {

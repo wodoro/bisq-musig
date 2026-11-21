@@ -3731,10 +3731,12 @@ mod tests {
         // The protocol's form of an abandon (ADR-0006 A4): an unknown txid and a repeat change
         // nothing, a tx the wallet sees confirmed is refused.
         let (mem_storage, mut wallet, txid) = imported_only_spend().await?;
-        wallet.forget_conflicted_tx(Txid::from_byte_array([7; 32]))?;
+        // Evicted from the mempool, the tx needs no winner to stop being pending.
+        let winner = bdk_wallet::test_utils::new_tx(0);
+        wallet.forget_conflicted_tx(Txid::from_byte_array([7; 32]), &winner)?;
         assert_eq!(imported_amounts(&wallet), Vec::<Amount>::new());
-        wallet.forget_conflicted_tx(txid)?;
-        wallet.forget_conflicted_tx(txid)?;
+        wallet.forget_conflicted_tx(txid, &winner)?;
+        wallet.forget_conflicted_tx(txid, &winner)?;
         assert_eq!(imported_amounts(&wallet), vec![Amount::ONE_BTC]);
         let wallet = reload(&mem_storage, wallet)?;
         assert_eq!(imported_amounts(&wallet), vec![Amount::ONE_BTC]);
@@ -3745,7 +3747,7 @@ mod tests {
             .sync_all(&MockedBDKElectrumWithConfirmedTx { tx: child })
             .await?;
         assert!(matches!(
-            wallet.forget_conflicted_tx(child_txid),
+            wallet.forget_conflicted_tx(child_txid, &winner),
             Err(WalletErrorKind::TransactionConfirmed(id)) if id == child_txid
         ));
         Ok(())
@@ -3771,13 +3773,118 @@ mod tests {
         wallet.apply_unconfirmed_txs([(spend.clone(), 100)]);
         assert_ne!(coins(&wallet), before, "the spend is pending");
 
-        wallet.forget_conflicted_tx(Txid::from_byte_array([7; 32]))?;
-        wallet.forget_conflicted_tx(spend.compute_txid())?;
+        let winner = bdk_wallet::test_utils::new_tx(0);
+        wallet.forget_conflicted_tx(Txid::from_byte_array([7; 32]), &winner)?;
+        wallet.forget_conflicted_tx(spend.compute_txid(), &winner)?;
         assert_eq!(coins(&wallet), before, "the spent coin is back");
         assert!(matches!(
-            wallet.forget_conflicted_tx(funding),
+            wallet.forget_conflicted_tx(funding, &winner),
             Err(WalletErrorKind::TransactionConfirmed(id)) if id == funding
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_spend_left_in_a_block_that_a_reorg_replaced_is_forgotten_by_the_tx_that_beat_it()
+    -> anyhow::Result<()> {
+        // ADR-0006 A4 after a reorg: `bdk_chain` keeps a tx whose only block left the best chain
+        // canonical, as unconfirmed, whatever its eviction, until a conflicting tx is. Here the
+        // spend, of a wallet coin and a foreign one, confirmed in a block that a reorg replaced,
+        // and a tx of the foreign coin alone, none of the wallet's, beat it.
+        use bdk_wallet::bitcoin::{TxIn, TxOut};
+        use bdk_wallet::chain::{ChainPosition, ConfirmationBlockTime};
+        use bdk_wallet::test_utils::{insert_anchor, insert_checkpoint, insert_tx, new_tx};
+        let (mut wallet, funding) = bdk_wallet::test_utils::get_funded_wallet_single(
+            "tr(cPZzKuNmpuUjD1e8jUU4PVzy2b5LngbSip8mBsxf4e7rSFZVb4Uh)",
+        );
+        let coins = |wallet: &bdk_wallet::Wallet| {
+            wallet
+                .list_unspent()
+                .map(|utxo| utxo.outpoint)
+                .collect::<BTreeSet<_>>()
+        };
+        let before = coins(&wallet);
+        let input = |previous_output| TxIn {
+            previous_output,
+            ..TxIn::default()
+        };
+        let pay = |sats| TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: payee().script_pubkey(),
+        };
+        let foreign = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let spend = Transaction {
+            input: vec![input(OutPoint::new(funding, 0)), input(foreign)],
+            output: vec![pay(60_000)],
+            ..new_tx(0)
+        };
+        let spend_txid = spend.compute_txid();
+        let winner = Transaction {
+            input: vec![input(foreign)],
+            output: vec![pay(9_000)],
+            ..new_tx(0)
+        };
+        let unrelated = Transaction {
+            input: vec![input(OutPoint::new(Txid::from_byte_array([8; 32]), 0))],
+            output: vec![pay(1_000)],
+            ..new_tx(0)
+        };
+        let block = |n: u8| BlockId {
+            height: 2001,
+            hash: BlockHash::from_byte_array([n; 32]),
+        };
+        let confirm_in = |wallet: &mut bdk_wallet::Wallet, n| {
+            insert_checkpoint(wallet, block(n));
+            insert_anchor(
+                wallet,
+                spend_txid,
+                ConfirmationBlockTime {
+                    block_id: block(n),
+                    confirmation_time: 300,
+                },
+            );
+        };
+        let position =
+            |wallet: &bdk_wallet::Wallet| wallet.get_tx(spend_txid).map(|t| t.chain_position);
+        insert_tx(&mut wallet, spend.clone());
+        confirm_in(&mut wallet, 1);
+        assert!(matches!(
+            position(&wallet),
+            Some(ChainPosition::Confirmed { .. })
+        ));
+        insert_checkpoint(&mut wallet, block(2));
+        assert!(matches!(
+            position(&wallet),
+            Some(ChainPosition::Unconfirmed { .. })
+        ));
+        assert_ne!(coins(&wallet), before, "the reorged spend is pending");
+
+        assert!(matches!(
+            wallet.forget_conflicted_tx(spend_txid, &unrelated),
+            Err(WalletErrorKind::NoConflict(id)) if id == spend_txid
+        ));
+        assert_ne!(
+            coins(&wallet),
+            before,
+            "not displaced by a tx it does not conflict with"
+        );
+        wallet.forget_conflicted_tx(spend_txid, &winner)?;
+        assert_eq!(position(&wallet), None);
+        assert_eq!(coins(&wallet), before, "the spent coin is back");
+        assert!(
+            wallet
+                .transactions()
+                .all(|t| t.tx_node.txid != winner.compute_txid()),
+            "the winner is none of the wallet's txs"
+        );
+
+        // A later reorg onto a block with the spend: canonical again from its block.
+        confirm_in(&mut wallet, 3);
+        assert!(matches!(
+            position(&wallet),
+            Some(ChainPosition::Confirmed { .. })
+        ));
+        assert_ne!(coins(&wallet), before);
         Ok(())
     }
 

@@ -34,8 +34,8 @@ fn main() -> Result<()> {
     })
     .expect("Error setting shutdown signal handler");
 
-    // Create TestEnv with optional data directory
-    let env = TestEnvBuilder::new(Some("bitcoin".to_owned()))
+    // A random RPC password per run (SR-22), printed below with the other connection details.
+    let env = TestEnvBuilder::new(None)
         .with_data_dir(args.data_dir.clone())
         .build()?;
 

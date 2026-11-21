@@ -28,7 +28,7 @@ use tracing::{info, instrument, warn};
 use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
-use crate::chain_engine::TrackedTrade;
+use crate::chain_engine::{SendOutcome, TrackedTrade};
 use crate::storage::{ByRef, ByVal, Storage};
 
 pub trait TradeModelStore {
@@ -103,6 +103,9 @@ pub struct TradeModel {
     deposit_clock: Option<u32>,
     /// `t_F` of ADR-0002 D4, the seller's only: the tip at which it released message F.
     released_tip: Option<u32>,
+    /// The known outcome (sent or refused) of the last submission of the finalized custom
+    /// payout, stored so that its `sendState` survives a restart (RD-20, SR-57).
+    custom_payout_last_send: Option<SendOutcome>,
 }
 
 /// The fee rates the two traders negotiated (ADR-0003 D2): the taker's ranges, which the taker's
@@ -367,6 +370,7 @@ impl TradeModel {
             redirect_reserve_released: false,
             deposit_clock: None,
             released_tip: None,
+            custom_payout_last_send: None,
         };
         for txs in [&mut trade_model.buyer_txs, &mut trade_model.seller_txs] {
             txs.warning.builder.set_lock_time(timelocks.warning_lock_time());
@@ -539,6 +543,23 @@ impl TradeModel {
     /// `t_F`, see [`Self::record_release_tip`].
     pub const fn released_tip(&self) -> Option<u32> {
         self.released_tip
+    }
+
+    /// Records the outcome of the last submission of the finalized custom payout, and tells
+    /// whether it changed, so that the caller commits only then. An unknown outcome tells
+    /// nothing and is not recorded, as in [`crate::chain_engine::ChainEngine::note_send`].
+    pub fn record_custom_payout_send(&mut self, outcome: SendOutcome) -> bool {
+        let known = outcome != SendOutcome::Unknown && self.custom_payout_tx.signed_tx.is_some();
+        let changed = known && self.custom_payout_last_send != Some(outcome);
+        if changed {
+            self.custom_payout_last_send = Some(outcome);
+        }
+        changed
+    }
+
+    /// The outcome stored by [`Self::record_custom_payout_send`].
+    pub const fn custom_payout_last_send(&self) -> Option<SendOutcome> {
+        self.custom_payout_last_send
     }
 
     /// The seller's signed Swap Tx, whatever the trade's state, and the value of SP that it
@@ -1637,7 +1658,7 @@ impl TradeModel {
         // before the close, so that a failure leaves the trade open for the next sync.
         self.import_my_payout_key(prv_key, wallet)?;
         if let Some((payout, ..)) = self.custom_payout() {
-            wallet.forget_conflicted_tx(payout.compute_txid())?;
+            wallet.forget_conflicted_tx(payout.compute_txid(), swap_tx)?;
         }
         let Some(target) = self.state.conflicting_swap_target(self.am_buyer()) else {
             self.close_trade(ClosureType::Forced, wallet)?;
@@ -2351,6 +2372,8 @@ impl TradeModel {
             builder: draft,
             signed_tx: None,
         };
+        // The stored send outcome was the replaced payout's (SR-57).
+        self.custom_payout_last_send = None;
         Ok(psbt)
     }
 

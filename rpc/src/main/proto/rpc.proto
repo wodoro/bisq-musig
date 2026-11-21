@@ -364,9 +364,8 @@ message CustomPayoutStatus {
   // resubmitted at every block; "BEATEN" once another spend of the deposit payouts is in a
   // block, so the payout can never confirm (GetTradeStatus.state and errorState tell which spend
   // won), for good unless a reorg undoes that block. A submission whose outcome is unknown keeps
-  // the last known one. The outcomes are kept in memory, so after a restart a payout reads
-  // QUEUED, or SENT once closed, until its next resubmission. New values may be added: a client
-  // treats an unknown value as QUEUED.
+  // the last known one. The daemon stores the last known outcome with the trade, so a restart
+  // reads as before it. New values may be added: a client treats an unknown value as QUEUED.
   string sendState = 6;
 }
 

@@ -375,9 +375,12 @@ struct Registry {
     refusals: BTreeMap<Txid, Refusal>,
     /// Restored entries to submit at the next sync, without waiting for a new block.
     resubmit_due: bool,
-    /// The outcome of each tx's last submission in this run, until its spend is final or the tx
-    /// is forgotten. A tx dropped as invalid keeps its entry, which tells why it went.
+    /// The outcome of each tx's last submission in this run, until its spend is final, the tx
+    /// is forgotten, or it has been out of the outbox at two resubmissions in a row (dropped as
+    /// invalid or beaten), which leaves the chain driver a sync to store a custom payout's.
     last_sends: BTreeMap<Txid, SendOutcome>,
+    /// The txs of `last_sends` that the outbox did not hold at the last resubmission.
+    unqueued_sends: BTreeSet<Txid>,
 }
 
 /// What the last submission of a tx tells of it, for a status (RD-20).
@@ -924,6 +927,7 @@ impl ChainEngine {
     /// reach the node in no set order: a queued child of a queued parent may be refused for its
     /// missing input and goes out again at the next block, after its parent.
     async fn resubmit(&self, watcher: &ChainWatcher) {
+        self.prune_sends();
         let mut due = vec![];
         for entry in self.outbox.entries() {
             let txid = entry.txid();
@@ -990,6 +994,29 @@ impl ChainEngine {
         self.registry()
             .refusals
             .retain(|txid, _| queued.contains(txid));
+    }
+
+    /// Drops the send outcomes of txs that were out of the outbox at the last resubmission too,
+    /// so that dropped txs keep no entry for the life of the process.
+    fn prune_sends(&self) {
+        let queued: BTreeSet<_> = self
+            .outbox
+            .entries()
+            .iter()
+            .map(OutboxEntry::txid)
+            .collect();
+        let mut registry = self.registry();
+        let Registry {
+            last_sends,
+            unqueued_sends,
+            ..
+        } = &mut *registry;
+        last_sends.retain(|txid, _| queued.contains(txid) || !unqueued_sends.contains(txid));
+        *unqueued_sends = last_sends
+            .keys()
+            .filter(|txid| !queued.contains(*txid))
+            .copied()
+            .collect();
     }
 
     /// Counts the blocks in a row at which no node took a queued tx. A fetch by a peer is not

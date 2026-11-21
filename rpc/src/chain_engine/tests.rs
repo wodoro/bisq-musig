@@ -1277,3 +1277,45 @@ async fn a_subscriber_that_never_reads_holds_nothing_up_and_a_new_one_gets_the_l
         (3, f.chain.tip().height)
     );
 }
+
+#[tokio::test]
+async fn a_queued_tx_that_a_reorg_takes_out_is_resubmitted_until_it_is_final() {
+    // The outbox keeps an entry until its tx is final, whatever the tx: a closing tx (a Claim,
+    // Redirect or Penalty Tx) seen in a block that a reorg takes out, and that the node then no
+    // longer holds, goes out again at the next block, and leaves the outbox once final.
+    let f = fixture(Party::Seller);
+    let txid = f.deposit.compute_txid();
+    let entry = OutboxEntry {
+        trade_id: TRADE.to_owned(),
+        submission: Submission::Single(f.deposit.clone()),
+        parent_fee_rate: None,
+        package_fee: None,
+    };
+    f.engine.enqueue(&entry).unwrap();
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(f.chain.submissions().len(), 1);
+    f.chain.mine();
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(f.chain.submissions().len(), 1, "seen in its block");
+
+    f.chain.disconnect(1);
+    assert!(
+        f.chain.evict(txid),
+        "back in the mempool, then gone from it"
+    );
+    f.chain.mine_with(vec![]);
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert_eq!(
+        f.chain.submissions(),
+        vec![entry.submission.clone(); 2],
+        "sent again"
+    );
+    assert!(f.chain.in_mempool(txid));
+    assert!(f.engine.is_queued(txid));
+
+    f.chain.mine();
+    f.chain.mine_blocks(FINAL_DEPTH - 1);
+    f.engine.sync(&NO_KEYS).await.unwrap();
+    assert!(!f.engine.is_queued(txid), "final: out of the outbox");
+    assert_eq!(f.chain.submissions().len(), 2);
+}
