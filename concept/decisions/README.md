@@ -9,9 +9,11 @@ Decision records for the bisq-musig trade protocol and its integration. Each ADR
 
 An ADR stays "Proposed (needs maintainer ratification)" until maintainers accept it. No ADR is ratified yet. ADR-0001 is tier 1: every other ADR builds on it. ADR-0002 to ADR-0009 are tier 2.
 
-All nine ADRs were reconciled with each other on 2026-11-17. Their bisq-musig code citations are at commit 41ba6e0 (`feat/musig-completion`, WP-01 merged), their bisq2 citations at 2f866427ae. Each ADR has a revision note that lists what the reconciliation changed.
+All nine ADRs were reconciled with each other on 2026-11-17. Their bisq-musig code citations are at commit 41ba6e0 (`feat/musig-completion`, WP-01 merged), their bisq2 citations at 2f866427ae. In every ADR, a statement about the bisq-musig code "at HEAD" describes 41ba6e0, as each revision note says, not the code at 8996871 or later; amendments name their own commits. For example, ADR-0001 gives the Redirect lock as ZERO in its transaction table and has the Redirect rows of INV-0001-07 fail at HEAD; the lock is one block at 8996871, which `the_redirect_lock_is_one_block_and_shorter_than_the_claim_lock_on_every_network` in `protocol/src/transaction.rs` asserts on every network. Likewise INV-0006-01 is tagged "fails at HEAD", but since ADR-0006 A3 `CustomCloseTrade` checks the peer's PSBT in full. Each ADR has a revision note that lists what the reconciliation changed.
 
 Task IDs refer to the MuSig completion task list, which is kept outside this repository.
+
+After the reconciliation, the implementation added provisional decisions and notes to seven ADRs. They are listed under [Amendments and provisional decisions](#amendments-and-provisional-decisions). Each is Proposed and needs the same ratification as the ADR it changes. This index was last checked against commit 14f58e0 (`feat/musig-completion` with E2E-musig merged; before that against 8996871).
 
 ## Index
 
@@ -26,6 +28,46 @@ Task IDs refer to the MuSig completion task list, which is kept outside this rep
 | [0007](0007-trade-fee-burningman.md) | Trade fee and burningman receivers | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0003, ADR-0004, ADR-0005, ADR-0006, ADR-0008, ADR-0009 | DS-01, BT-17 (BI-25 is its duplicate), BT-20, RP-18, PM-12 |
 | [0008](0008-limits-deposits-activation.md) | Trade limits, security deposits and the MuSig activation gate | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002 to ADR-0007 and ADR-0009 (its release criteria need all of them) | PM-01 (BI-26 is its duplicate), PM-02, BT-24, DR-04 (BT-18 is its duplicate) |
 | [0009](0009-daemon-transport-errors-distribution.md) | Daemon transport, errors and distribution | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002 to ADR-0008 | SR-23, SR-06, RD-22, RD-24, PM-90 |
+
+## Amendments and provisional decisions
+
+Every entry is Proposed (needs maintainer ratification). An ADR that names a commit for its citations keeps it. The last column names the commit that added the entry; later commits revised several entries in place, so the ADR text is the source and the second table lists every commit that changed an ADR.
+
+| ADR | Entry | Where in the ADR | First added in |
+|---|---|---|---|
+| ADR-0001 | The 720 block claim lock in the transaction table is marked as superseded by ADR-0002 | Context, Transaction set at HEAD | f4f41fb |
+| ADR-0002 | `DEPOSIT_TIMEOUT_BLOCKS`: both roles count from their own `SignDepositTx` commit | D2, profile table | 8800b36 |
+| ADR-0002 | Regtest `swap_margin` is 1, so that cooperative closes release in zone A | D2, policy columns | 6e4996f |
+| ADR-0002 | Implementation of the seller's Swap Tx rule (`swap_due`, `swap_due_tip`, the chain driver), and its test coverage | D4, Implementation and Coverage | d07ea46, 8800b36 |
+| ADR-0002 | Provisional decision on the seller's wait for G | Open point 3 | d07ea46 |
+| ADR-0003 | Implementation note: `SetFeeRateEstimate`, `FEE_ESTIMATE_STALE`, the fee rate negotiation of D2 and `BumpFee`, with the deviations listed in the mainnet gate | Context, after the revision note | 4fdabfa |
+| ADR-0003 | Implementation note on the Redirect reserve, points (i) onwards | D4 (e) | b2a7793 |
+| ADR-0003 | Fee cap of a re-signed Penalty Tx | Open point 11 | f4f41fb |
+| ADR-0004 | A `degraded` trade still takes chain-driven closes (the buyer's close on a Swap Tx, the seller's keyless forced close) | D3 `degraded`, INV-0004-16 | 934fff4 |
+| ADR-0005 | Implementation of the seller's Swap Tx rule and the deposit deadline, with its provisional choices | D7, Implementation bullet | d07ea46 |
+| ADR-0005 | Deposit timeout residuals | Open point 15 | 8800b36 |
+| ADR-0006 A1 | `PreviewCustomPayoutTx` and the RP-17 readjustment before the signature | Amendments | 53659a1 |
+| ADR-0006 A2 | D1 in the daemon: the states and chain conditions in which a signature is taken | Amendments | 53659a1 |
+| ADR-0006 A3 | D5 order and storage: verify, store, queue, send, then close | Amendments | 53659a1 |
+| ADR-0006 A4 | Conflicting spends: `ConflictingCustomPayout` and `ConflictingSwap` | Amendments | 53659a1, 802eb21 |
+| ADR-0006 A5 | No new `TradeState` substates; Redirect receivers come from the client, also in the test-only driver | Amendments | 53659a1 |
+| ADR-0006 A6 | `TradeStatus.customPayout` and its `sendState`, whose last known submission outcome the trade record keeps across a restart (`TradeRecord.custom_payout_last_send`, SR-57) | Amendments | 53659a1, ffac900; the restart rule changed in 4d33814 (SR-57) |
+| ADR-0006 | Custom payout fee floor | Open point 10 | da26830 |
+| ADR-0009 | `BumpFee` in the replay table, error rows for the fee wire, `FEES_TOO_HIGH`, `DEPOSIT_RECLAIMING`, the proto field registry (`feeRateNegotiation`, `reserveShortfall`) and INV-0009-10 | D3, D4, D5, Executable invariants | 4fdabfa, dbf9aa2, a92cb82, 5640e2a, 3764e74 |
+
+Every commit that changed an ADR between the reconciliation (75b235a) and 14f58e0, oldest first (`git log --no-merges 75b235a..14f58e0 -- concept/decisions/<file>`). A ratification that reviews by commit needs all of them:
+
+| ADR | Commits |
+|---|---|
+| ADR-0001 | f4f41fb |
+| ADR-0002 | 6e4996f, d07ea46, 8800b36, 0ca0206 |
+| ADR-0003 | f4f41fb, 4fdabfa, ff59492, dbf9aa2, b2a7793, aa2e5fb, 3831b9d |
+| ADR-0004 | 934fff4 |
+| ADR-0005 | d07ea46, 8800b36, 0ca0206, 7ec531e |
+| ADR-0006 | 53659a1, 407843f, da26830, 05105a4, 321c953, 802eb21, 0812702, 5640e2a, ffac900, 4d33814 |
+| ADR-0009 | 4fdabfa, dbf9aa2, d07ea46, a92cb82, 5640e2a, 3764e74 |
+
+ADR-0007 and ADR-0008 are unchanged since the reconciliation. 4d33814 (SR-57) changes provisional decision A6 of ADR-0006: the last known submission outcome of the custom payout (sent or refused) is now stored in the trade record (`TradeRecord.custom_payout_last_send`, field 21 of `rpc/proto/trade_store.proto`), so after a restart `sendState` reads as before it, with an outcome of the running daemon first; before, the outcome was kept in the engine's memory only, and a restarted daemon reported `QUEUED`, or `SENT` once closed, until the next resubmission. The fixes of stale paths in ADR-0003, ADR-0004 and ADR-0006 (90b6914) and the SR-21 wording of the ADR-0005 implementation plan (7b9f409), made on this branch after 8996871, change no decision.
 
 ## Task mapping notes
 

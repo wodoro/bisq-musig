@@ -14,7 +14,7 @@ It currently provides the following features:
     character; a letter of a script without case, such as Chinese or Arabic, counts as both lowercase and uppercase);
     a rejected password's error states the rules in plain English
   - the wallet password can be checked and changed, but not removed
-  - importing of external private keys (e.g. for the swap tx), which are signed with alongside the HD keys
+  - importing of external private keys, which are signed with alongside the HD keys; the daemon imports the full key of the trader's own DepositTx payout, with its tap tree, when a trade closes (`import_my_payout_key` in `rpc/src/protocol.rs`)
   - sending to an address, listing addresses, UTXOs and transactions
 - `MemWallet`: an in-memory wallet synced via BDK Electrum, mainly used in tests
 - Syncing using Compact Block Filters (CBF) through `bdk_kyoto`, behind the `ChainDataSource` trait

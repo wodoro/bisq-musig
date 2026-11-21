@@ -25,6 +25,8 @@
 ## API
 
 - [API.md](API.md)
+- [TradeMessages.md](TradeMessages.md): the trade messages and `musigd` calls of the implemented protocol
+- [UpstreamSpecs.md](UpstreamSpecs.md): proposals#456 and the bisq2 custom payout spec, related to the implemented protocol and the ADRs
 
 ## Documentation tooling
 

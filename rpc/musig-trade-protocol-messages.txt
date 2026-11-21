@@ -1,3 +1,6 @@
+Superseded: this early sketch predates rpc.proto. The trade messages of the
+implemented protocol are in ../concept/TradeMessages.md.
+
 MuSig trade protocol txs
 ========================
 

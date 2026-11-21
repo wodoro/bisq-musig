@@ -26,7 +26,7 @@ The code is organised as a Cargo workspace:
 |---------------------------------|---------------------------------------------------------------------------------------------------------------------------|
 | `protocol`                      | Cryptographic core: trade transaction builders (deposit, warning, redirect, claim, swap, custom payout), MuSig2 + adaptor signing, Taproot script paths |
 | [`wallet`](wallet/README.md)    | BDK-based wallets (`BMPWallet`, `MemWallet`) and the `ProtocolWalletApi` trait consumed by `protocol`                     |
-| `chain`                         | Small traits (`ChainApi`, `ChainScanner`) that decouple the wallets from a specific chain backend                         |
+| `chain`                         | Small traits (`ChainApi`, `ChainScanner`) that decouple the wallets from a specific chain backend, the daemon's chain observation and broadcast layer (`ChainSource`, `Broadcaster`, `ChainWatcher` in `observe.rs`), its compact block filter backend (`cbf.rs`) and a mock chain for tests (`mock.rs`) |
 | [`rpc`](rpc/README.md)          | gRPC server (`musigd`), wallet test CLI (`musig-cli`) and a Java test client                                              |
 | [`testenv`](testenv/README.md)  | Spins up `bitcoind` + `electrs` on regtest for the integration tests                                                      |
 | `mem`                           | ZMQ helper for streaming unconfirmed transactions                                                                         |
@@ -104,7 +104,7 @@ The Rust tests automatically spin up a TestEnv with bitcoind and electrs as need
 cargo test
 ```
 
-Tests are run single-threaded by default for stability. To run them in parallel (faster but may be flaky):
+`cargo test` runs tests in parallel threads, but by default each test that starts a TestEnv waits for a global lock (`TESTENV_LOCK` in `testenv/src/lib.rs`), so only one TestEnv runs at a time, for stability. To let TestEnvs run in parallel (faster but may be flaky):
 
 ```bash
 TEST_MULTITHREADED=true cargo test

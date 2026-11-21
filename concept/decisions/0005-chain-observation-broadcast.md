@@ -268,7 +268,7 @@ Layers: unit (Rust, named crate, mock chain; Java for bisq2); integration (daemo
 1. `protocol` crate: a domain module with `SpendClass`, `ChainFacts`, `classify_spend`, `first_submit_tip`, `select_actions` and `Action`; ADR-0001's response chooser and cutoff become parts of `select_actions`.
 2. `chain` crate: a `ChainSource` trait (blocks connected with relevant txs, blocks disconnected, header tip, scanned tip, health) and the D6 broadcast trait, both also implemented by the mock chain; `ChainApi::transaction_broadcast` stays as a shim until its callers move.
 3. The CBF node in `chain`; `sync_cbf` keeps serving the wallet with the same quorum, without holding the wallet mutex during downloads (#185). The Core RPC backend puts the emitter loop of `rpc/src/wallet.rs:100-128` behind `ChainSource`.
-4. The watch engine in `rpc` owns outbox, watch sets and reservations through ADR-0004's store and replaces `rpc/src/server.rs:180-186,320,337-353,409,462,474-511`; the client-supplied SwapTx path (`:396-402`) is test-gated (SR-21).
+4. The watch engine in `rpc` owns outbox, watch sets and reservations through ADR-0004's store and replaces `rpc/src/server.rs:180-186,320,337-353,409,462,474-511`; the client-supplied SwapTx path (`:396-402`) is to be test-gated or removed (SR-21; still open at 8996871, where it is accepted in every build and listed as a mainnet gate in `rpc/src/server.rs`).
 5. Proto and `rpc/src/pb/convert.rs`; the reservation methods of ADR-0003 D4 (e), the abandon guard and sync backoff in the wallet (RW-05; the retry itself is done at 41ba6e0).
 
 ## Open points for maintainers

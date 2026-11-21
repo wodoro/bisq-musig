@@ -1,5 +1,7 @@
 # Single Transaction Protocol for Bisq
 
+This is the initial post of [proposals#456](https://github.com/bisq-network/proposals/issues/456) (2024). The implemented protocol differs in several points; see [UpstreamSpecs.md](UpstreamSpecs.md) for each point and the ADR that decides it, and [TradeMessages.md](TradeMessages.md) for the messages. Two parts of this page are left as posted although the code differs, until ADR-0001 is ratified (its implementation note 7): who builds the `SwapTx` and what it spends (see the note under Swap transaction, ADR-0001 D3), and the Redirect delay t1, which is one block (ADR-0001 D2).
+
 ## Prelimery
 
 ### Goal
@@ -42,6 +44,8 @@ So the Single transaction of the Bisq trade will have all outputs secured by a p
 SingleTx will have 2 outputs constructed like this, one output will be owned by the person which gets only the deposit back (the seller) and the other output will be owned by the buyer, which gets the trade amount and
 the deposit.
 
+The buyer's output is locked with $P'$. The seller's output is locked the same way with $Q' := Q_a + Q_b$, whose secret key is $q' := q_a + q_b$.
+
 Once the transaction is confirmed on the blockchain, the out-of-bands payment can begin. This is usually the fiat payment. Once the fiat payment is received, the Seller of BTC (Alice) will confirm the payment.
 Alice sends her secret key $p_a$ to Bob. As stated earlier, the secret key must be generated independent of other secret keys. Modern HD Wallets have a dependency of secret keys among them and revealing a secret
 key would reveal information about the other keys as well. This puts some burden on the wallet which can be used in this scenario. (Although random keys are not anything new to wallets, but the wallets needs
@@ -65,7 +69,7 @@ only normal key-spends. That still gives it a good privacy, as taproot transacti
 
 If privacy would not be an issue, then the transaction for the happy path could be constructed differently. In that case, it could be made with segwit v0 as well. Instead of the scriptless multisig we could have a script
 multisig. And instead of passing the private key to transfer the ownership of the scritless multisig, Bob could send a signature for his Public Key in the MultiSig. This Signature would need to have
-`SIGHASH_NONE || SIGHASH_ALLCANPAY`. With this sighash type the signature will only verify against the own input, no output and no other inputs will be part of the message to check. Practically is this like a blank check
+`SIGHASH_NONE | SIGHASH_ANYONECANPAY`. With this sighash type the signature will only verify against the own input, no output and no other inputs will be part of the message to check. Practically is this like a blank check
 for the other side, it enables Alice to create any transaction, she just needs to sign her pub key in the multisig with her key. Alice must sign her pub key with `SIGHASH_ALL`. At least one Signature in a transaction
 needs to have `SIGHASH_ALL`, otherwise the transaction could be changed by anybody seeing the transaction in the mempool, before its mined.
 
@@ -82,10 +86,12 @@ Before exchanging the private key for $P'$ and $Q'$, Alice and Bob need to sign 
 information to Bob such that he can spend Output 0 of the `DepositTx`, which is locked by $P'$. Bob constructs the `SwapTx` such that it sends the buyer (his) deposit to Alice Wallet.
 Bobs prepares the signature for `SwapTx` such that Alice must reveal a secret to Bob to use that signature. Technically, this is done through adaptive signatures.
 The secret Alice must pass to Bob for using the signature is $p_a$. Since Bob has $p_b$ already, that enables him to calculate $p' = p_a + p_b$,
-which is the secret key for $P'$ so he can spend the sellers deposit and trade amount.
+which is the secret key for $P'$ so he can spend the trade amount and his own deposit.
+
+> Note on the implemented protocol (bisq-musig 8996871): the seller (Alice) builds the `SwapTx`. It spends SP, the seller's own `DepositTx` payout locked by Q', to a fresh seller wallet address. The buyer does not see its outputs: it gets the sighash and the seller's sha_outputs, and before it signs it recomputes the sighash of its input SP from them, so it checks that it signs a spend of SP, while the outputs it signs stay hidden behind their hash (ADR-0001 D3 (d)). Broadcasting the `SwapTx` reveals the seller's share of P' (the adaptor secret), so the buyer can then spend its payout BP. See ADR-0001 D3 and [TradeMessages.md](TradeMessages.md).
 
 Details can be found in the [write-up of how adaptor signatures work with MuSig2](MuSig2adaptor-rust.md).
-In sum this is a secret atomic UTXO swap. After preparing the `SwapTx`, Alice can send Bob the secret key $p_a$, if Bob doesn't send $p_b$, then she still has the `SwapTx` to use.
+In sum this is a secret atomic UTXO swap. After preparing the `SwapTx`, Alice can send Bob the secret key $p_a$, if Bob doesn't send $q_b$, then she still has the `SwapTx` to use.
 So Alice and Bob are able to exchange the keys without using a transaction, the `SwapTx` only serves as fallback if Bob doesn't follow the protocol.
 
 The transfer of ownership in this protocol is basically swapping control of UTXOs, by exchanging private keys for the multisigs.
@@ -100,7 +106,7 @@ The inputs will be the two outputs of the SingleTx from above, which include the
 
 Output 0:
 
-- amount: Seller deposit and trade amount.
+- amount: both outputs of the SingleTx (trade amount and both deposits), less the anchor and the mining fee.
 - Key spend: $P'$ In case that Alice has given Bob the 2nd secret key for $P'$ already, but still posting this `WarningTx Alice`,
   then Bob is able to immediately transfer the output 0 to his wallet by using the secret key for $P'$ as key spend.
   Note this should not happen, as it has only disadvantages for Alice.
@@ -117,11 +123,11 @@ which gives Alice the possibility of using it prematurely. If she uses it before
 
 1. If Bob is unresponsive at this step, Alice can post the `WarningTx Alice` and will get her money back (see below how exactly) or use the `SwapTx` to get her money directly (if the fiat transaction was successful).
 2. If Alice is unresponsive, Bob can post the `WarningTx Bob`.
-3. If Alice sees that the fiat payment arrived, Alice now begins with sending $p_a$ to Bob, which enables him to unlock the seller deposit and trade funds.
+3. If Alice sees that the fiat payment arrived, Alice now begins with sending $p_a$ to Bob, which enables him to unlock the trade amount and his deposit.
 4. Bob can now spend $P'$ and don't care for sending Alice $q_b$ for her to get her deposit. Alice cannot send `WarningTX Alice` at this point,
    because Bob has already $P'$ and could get all funds out of `WarningTx Alice`.
     1. Alice can still use `SwapTx`to get her deposit.
-    2. If Bob broadcasts his `WarningTx Bob` before Alice `SwapTx`, then Alice can still broadcast `RedirectTx Alice`, because Bob does not have the secret key for $Q'$ to empty `WarningTx Alice`.
+    2. If Bob broadcasts his `WarningTx Bob` before Alice `SwapTx`, then Alice can still broadcast `RedirectTx Alice`, because Bob does not have the secret key for $Q'$ to empty `WarningTx Bob`.
 
 ## alternative Paths
 
@@ -134,7 +140,7 @@ The `WarningTx` has both outputs of the `DepositTx` as input, that means if any 
 anymore.
 As the name says the `WarningTx` does warn the other party about what's ahead. One of three case can happen.
 
-1. The `WarningTx Alice` has a key spend $S'$. If the key swap was successful beforehand then Bob has $p'=p_a+p_b$, the secret key for $P'$. He can take away all the money, both deposits and the trade amount.
+1. The `WarningTx Alice` has a key spend $P'$. If the key swap was successful beforehand then Bob has $p'=p_a+p_b$, the secret key for $P'$. He can take away all the money, both deposits and the trade amount.
    This is to prevent Alice using the `WarningTx` in case the happy path completed already.
 2. `RedirectTx Bob`
 3. `ClaimTx Alice`

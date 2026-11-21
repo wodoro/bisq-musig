@@ -12,8 +12,13 @@ However, you will need to install
 **inotifywait** -- (optional) if you want to use the watch script to convert the markdown to html every time you save the file.
 ``` 
 
-`pandoc.sh` passes a hard-coded KaTeX path to pandoc (`--katex=...`); adjust it to where
-KaTeX's `dist/` directory lives on your machine (e.g. `$(npm root -g)/katex/dist/`).
+`pandoc.sh` passes the KaTeX directory to pandoc (`--katex=...`). Set `KATEX_DIR` to where KaTeX's `dist/` directory lives on your machine; all scripts here pass it on:
+
+```bash
+KATEX_DIR="$(npm root -g)/katex/dist/" ./pan.sh
+```
+
+Without `KATEX_DIR` the script uses `/home/quartus/.npm-global/lib/node_modules/katex/dist/`.
 
 ## Scripts for local preview
 

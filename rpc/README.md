@@ -57,9 +57,7 @@ What a client sees from the trade RPCs:
 - The confirmation streams send nothing while the wallet does not know the deposit, and end only when the client drops them. A deposit that is replaced or dropped just stops producing events.
 - Private key shares are shown as `<redacted>` in the request and response logs.
 
-See [MuSig trade protocol messages](musig-trade-protocol-messages.txt) for my current (incomplete) picture of what the
-trade messages between the peers would look like, and thus the necessary data to exchange in an RPC interface between
-the Bisq2 client and the Rust server managing the wallet and key material.
+See [TradeMessages.md](../concept/TradeMessages.md) for the trade messages between the peers, the fields they carry and the `Musig` call that produces and consumes each one, including the Warning path, which has no peer message. The earlier sketch [musig-trade-protocol-messages.txt](musig-trade-protocol-messages.txt) predates `rpc.proto` and is kept for its history only.
 
 #### Experimental wallet gRPC interface and test CLI + Java client (`walletrpc.Wallet` service)
 
@@ -156,7 +154,7 @@ launch `musigd` themselves and do (`MusigdProcess`).
 mvn exec:java -Pwallet
 ```
 
-6. To exercise every RPC of the Bisq2-facing wallet (needs `musigd` started with `--wallet-dir`), run:
+6. To exercise the Bisq2-facing wallet (needs `musigd` started with `--wallet-dir`), run the following. It calls the ten RPCs of the first version of the service, not `RebroadcastTransaction`, `AbandonTransaction`, `RestoreWallet` or `SubscribeWalletEvents`; those are covered by the Rust tests in [tests/test_bmp_wallet_service.rs](tests/test_bmp_wallet_service.rs), [tests/test_bmp_wallet_regtest.rs](tests/test_bmp_wallet_regtest.rs) and `src/bmp_wallet_service.rs`.
 
 ```sh
 mvn exec:java -Pbmp-wallet
@@ -172,7 +170,7 @@ mvn exec:java -Pbmp
 
 ### Integration tests using testenv crate
 
-The Rust integration test [tests/test_trade_e2e.rs](tests/test_trade_e2e.rs) runs a cooperative trade over gRPC between two in-process daemons with funded regtest wallets, syncing over Electrum or compact block filters, from `InitTrade` until each trader has spent their payout. It starts its own `bitcoind` and `electrs` through the testenv crate, like the other Rust tests (`cargo test -p rpc --test test_trade_e2e`).
+The Rust integration test [tests/test_trade_e2e.rs](tests/test_trade_e2e.rs) runs trades over gRPC between two daemons (in process, or `musigd` processes where a test kills and restarts them) with funded regtest wallets, syncing over Electrum or compact block filters. It covers the cooperative trade from `InitTrade` until each trader has spent their payout, the other closure paths (Swap Tx on chain or sent when due, custom payout, Warning Tx answered by the Redirect or Penalty Tx or claimed, deposit reclaim after the timeout), restarts of both daemons, reorgs of closing txs, and a scan of the daemon logs for secrets. It starts its own `bitcoind` and `electrs` through the testenv crate, like the other Rust tests (`cargo test -p rpc --test test_trade_e2e`).
 
 The Java integration tests (`mvn verify`) are:
 
@@ -182,7 +180,7 @@ The Java integration tests (`mvn verify`) are:
   testenv; it starts its own `musigd` (step 3 below).
 - `BmpWalletLifecycleIntegrationTest` — opening, password changes and restarts of the `BMPWallet`. Starts its own
   `musigd` and needs no chain.
-- `BmpWalletEndToEndIntegrationTest` — every RPC of the `wallet.Wallet` service against a regtest chain, with three
+- `BmpWalletEndToEndIntegrationTest`: the ten RPCs of the first version of the `wallet.Wallet` service against a regtest chain, with three
   real transactions, a password change and a restart. Self-contained: starts its own `testenv-server` and `musigd`,
   so it needs none of the steps below — see [readme-full-blown-wallet-test.md](readme-full-blown-wallet-test.md).
 
@@ -196,14 +194,14 @@ cargo run --bin testenv-server -p testenv
 ```
 
 It prints its connection details as `TESTENV_*=...` lines. Export them in the shell where you'll run Maven (step 4),
-e.g. `TESTENV_RPC_URL`, `TESTENV_RPC_USER`, `TESTENV_RPC_PASS` and `TESTENV_P2P_ADDR`. Note the `TESTENV_RPC_URL` and
-`TESTENV_ELECTRUM_URL` for step 2 as well.
+e.g. `TESTENV_RPC_URL`, `TESTENV_RPC_USER`, `TESTENV_RPC_PASS` and `TESTENV_P2P_ADDR`. Note the `TESTENV_RPC_URL`,
+`TESTENV_RPC_PASS` and `TESTENV_ELECTRUM_URL` for step 2 as well.
 
 2. **Start two test daemons:**
 
 `BmpServiceIntegrationTest` requires two server instances to represent the two parties in the trade (Alice and Bob).
-They are started from an ignored test case in [tests/test_bmp_service.rs](tests/test_bmp_service.rs), as `musigd` doesn't serve
-the `BmpProtocolService` yet. Run these commands from the project's root directory, replacing `RPC_URL` and
+They are started from an ignored test case in [tests/test_bmp_service.rs](tests/test_bmp_service.rs), as `musigd` does not serve
+the `BmpProtocolService` (ADR-0009 D6). Run these commands from the project's root directory, replacing `RPC_URL`, `RPC_PASS` and
 `ELECTRUM_URL` with the values printed in step 1. It's best to run them in separate terminal windows so you can monitor
 their output. `RPC_PASS` is the `TESTENV_RPC_PASS` of step 1, a random password per run.
 

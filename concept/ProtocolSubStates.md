@@ -11,10 +11,8 @@ Bisq2 using the FSM.
 
 1. signing of Txs
    this is already implemented in rust, basically the running test link serves as a rust 
-   implementation of what needs to be implemented in Java with FSM. Please see the [test-case here](https://github.com/bisq-network/bisq-musig/blob/main/protocol/src/lib.rs#L23).
-   It basically consists of 5 Rounds of communication where each rounds has a class 
-   Round1Request and Round1Response. The data in these classes need to be exchanged between the 
-   peers.
+   implementation of what needs to be implemented in Java with FSM. Please see the test case `test_initial_tx_creation` in [protocol_integration_tests.rs](https://github.com/bisq-network/bisq-musig/blob/main/protocol/tests/protocol_integration_tests.rs).
+   It basically consists of 5 rounds of communication, `BMPProtocol::round1` to `round5` in [protocol_musig_adaptor.rs](https://github.com/bisq-network/bisq-musig/blob/main/protocol/src/protocol_musig_adaptor.rs), which exchange `Round1Parameter` to `Round4Parameter`. The data in these structs need to be exchanged between the peers. The protocol that bisq2 runs is the `musigd` gRPC service; its messages are in [TradeMessages.md](TradeMessages.md).
 
 2. DepositTx broadcast
    -no substates-

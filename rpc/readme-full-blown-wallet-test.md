@@ -1,11 +1,13 @@
 # The full-blown `wallet.Wallet` test
 
-`BmpWalletEndToEndIntegrationTest` (in `src/test/java/bisq/`) drives **every RPC** of the
-`wallet.Wallet` gRPC service — the bisq2-facing wallet that `musigd` serves from a `BMPWallet` —
+`BmpWalletEndToEndIntegrationTest` (in `src/test/java/bisq/`) drives the ten RPCs of the first
+version of the `wallet.Wallet` gRPC service (the bisq2-facing wallet that `musigd` serves from a `BMPWallet`)
 end to end, against a real regtest chain with real transactions mined into real blocks. It is as
 close to production as regtest gets: the wallet discovers its funds over compact block filters
 from a real `bitcoind`, builds, signs and broadcasts real transactions through Bitcoin Core's RPC,
 and sees them confirm.
+
+The four RPCs added to the service later, `RebroadcastTransaction`, `AbandonTransaction`, `RestoreWallet` and `SubscribeWalletEvents`, are not part of this test; the Rust tests in [tests/test_bmp_wallet_service.rs](tests/test_bmp_wallet_service.rs), [tests/test_bmp_wallet_regtest.rs](tests/test_bmp_wallet_regtest.rs) and `src/bmp_wallet_service.rs` cover them.
 
 Unlike the other Java integration tests in this module, it is **self-contained**: it starts its
 own regtest node, mines its own chain, launches its own `musigd`, and tears everything down
