@@ -1531,22 +1531,59 @@ impl BMPWallet {
         tracing::info!("Loading the signers into the wallet");
         let recovery_phrase = Self::load_mnemonic(&self.db)
             .map_err(|_| SignerError::External("Unable to load keys.".to_owned()))?;
-        let Bip86Keys {
-            external: (external_descriptor, external_map),
-            internal: (internal_descriptor, internal_map),
-        } = Self::bip86_keys_from_seed_phrase(self.network(), &recovery_phrase)
+        let keys = Self::bip86_keys_from_seed_phrase(self.network(), &recovery_phrase)
             .map_err(|_| SignerError::External("Unable to load keys".to_owned()))?;
-
-        if &external_descriptor != self.wallet.public_descriptor(KeychainKind::External)
-            || &internal_descriptor != self.wallet.public_descriptor(KeychainKind::Internal)
-        {
+        if !Self::descriptors_match(&self.wallet, &keys) {
             return Err(WalletErrorKind::SeedDescriptorMismatch);
         }
+        let Bip86Keys {
+            external: (_, external_map),
+            internal: (_, internal_map),
+        } = keys;
 
         self.wallet.set_keymap(KeychainKind::External, external_map);
         self.wallet.set_keymap(KeychainKind::Internal, internal_map);
         self.signers_loaded = true;
         Ok(())
+    }
+
+    /// Whether `keys`, derived from the stored seed words, give the descriptors that `wallet` was
+    /// created with.
+    fn descriptors_match(wallet: &Wallet, keys: &Bip86Keys) -> bool {
+        &keys.external.0 == wallet.public_descriptor(KeychainKind::External)
+            && &keys.internal.0 == wallet.public_descriptor(KeychainKind::Internal)
+    }
+
+    /// Says once per load that the stored seed words do not give `wallet`'s descriptors, as in a
+    /// wallet created before the standard BIP39 seed (13c2921, RW-30): such a wallet loads, so
+    /// that its balance and its words stay available, but [`Self::load_signers`] refuses every
+    /// signing, which would otherwise surface first deep in a trade. Best effort: words that do
+    /// not parse are left to `load_signers`, and a seed row that cannot be read gets a warning.
+    /// The keys derived here are dropped and no keymap is set, but they are derived at every
+    /// load, not only at the first signing: the hardened account path needs the master private
+    /// key, so no public-only comparison exists.
+    fn check_seed_descriptors(wallet: &Wallet, db: &Connection) {
+        let mnemonic = match Self::load_mnemonic(db) {
+            Ok(mnemonic) => mnemonic,
+            Err(WalletErrorKind::Mnemonic(_)) => return,
+            Err(_) => {
+                tracing::warn!(
+                    "The stored seed words could not be read, so this wallet's descriptors were \
+                     not checked at load. It cannot sign until they can be read."
+                );
+                return;
+            }
+        };
+        let Ok(keys) = Self::bip86_keys_from_seed_phrase(wallet.network(), &mnemonic) else {
+            return;
+        };
+        if !Self::descriptors_match(wallet, &keys) {
+            tracing::error!(
+                "The stored seed words do not give this wallet's descriptors, so it cannot sign. A \
+                 wallet created before the standard BIP39 seed (bisq-musig#218) is such a case; \
+                 see the note pre-fix-seeds.md in the bisq-musig repository."
+            );
+        }
     }
 
     fn load_hd_wallet(
@@ -1604,6 +1641,9 @@ impl BMPWallet {
         } else {
             return Err(WalletErrorKind::NoWallet);
         };
+        // Before the steps that can still fail, so that a load that fails names the cause too. A
+        // retry with the staged salt cannot get here again: only one salt opens the database.
+        Self::check_seed_descriptors(&wallet, &db);
 
         let mut imported_keys = HashMap::new();
         for (key_hex, descriptor) in
@@ -1979,6 +2019,9 @@ impl WalletApi for BMPWallet {
     }
 
     fn sign(&mut self, psbt: &mut Psbt, sign_options: SignOptions) -> Result<()> {
+        // First, so that a wallet whose seed words do not give its descriptors (RW-30) refuses
+        // before it signs any input, an imported one included, and leaves `psbt` as it was.
+        self.load_signers()?;
         let secp = self.secp_ctx();
         for (input_index, input_details) in psbt.inputs.clone().iter().enumerate() {
             // Callers pass PSBTs that carry a peer's inputs, so this must not panic.
@@ -2011,8 +2054,6 @@ impl WalletApi for BMPWallet {
                     .map_err(|_e| SignerError::External("Unable to finalized input".to_owned()))?;
             }
         }
-
-        self.load_signers()?;
 
         // BDK returns `true` only when every input of the PSBT got finalized. Partial-sign use
         // cases (e.g. the trade protocol's half-deposit PSBTs that also carry the peer's still-

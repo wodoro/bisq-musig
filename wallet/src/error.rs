@@ -48,7 +48,15 @@ pub enum WalletErrorKind {
     NoWallet,
     #[error("wallet database already exists; refusing to overwrite it")]
     WalletAlreadyExists,
-    #[error("seed-derived descriptors do not match the persisted wallet descriptors")]
+    /// Reaches the client as it is (`IllegalState` in `rpc`), so it names the cause and the
+    /// remedy, and never a path.
+    #[error(
+        "this wallet cannot sign, as its stored seed words do not give its descriptors (as in a \
+         wallet created before the standard BIP39 seed); keep its wallet and data directories, \
+         start the daemon with an empty wallet directory and an empty data directory for a new \
+         wallet, and move the coins by the manual recovery of the bisq-musig note \
+         pre-fix-seeds.md, since restoring the words gives a different wallet"
+    )]
     SeedDescriptorMismatch,
     #[error("UTXO is spent or invalid")]
     InvalidUTXO,

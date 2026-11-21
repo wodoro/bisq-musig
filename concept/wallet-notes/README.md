@@ -9,7 +9,7 @@ Code citations hold at the commit named in the note; a note that names none is c
 | [mempool-access.md](mempool-access.md) | Mempool access over Tor, and the removed `mem` crate (RW-26) | Decided by the effort 2026-11-21 (option C), awaiting maintainer ratification |
 | [external-funding.md](external-funding.md) | Funding trades from an external wallet, and payouts to keys held elsewhere (RW-28) | Decided by the effort 2026-11-21, awaiting maintainer ratification |
 | [bundled-bitcoind.md](bundled-bitcoind.md) | A bundled pruned bitcoind, and the pruned-node refusal of `--chain-watch` (RW-29) | Decided by the effort 2026-11-21, awaiting maintainer ratification |
-| [pre-fix-seeds.md](pre-fix-seeds.md) | Wallets created before the BIP39 seed fix (RW-30) | Proposed, needs maintainer ratification |
+| [pre-fix-seeds.md](pre-fix-seeds.md) | Wallets created before the BIP39 seed fix (RW-30) | Decided by the effort 2026-11-21 (option A), awaiting maintainer ratification |
 | [chain-backend.md](chain-backend.md) | CBF or Electrum for the wallet, the scan floor, Windows builds, CBF test stability, the BDK sign deprecation (RW-33) | Decided by the effort 2026-11-21, awaiting maintainer ratification |
 | [legacy-wallet-service.md](legacy-wallet-service.md) | The legacy `walletrpc.Wallet` service (RW-16), pointing at ADR-0009 | Proposed, needs maintainer ratification |
 | [crate-layout.md](crate-layout.md) | Moving wallet logic out of `rpc` (RW-15, plan) | Proposed, needs maintainer ratification |

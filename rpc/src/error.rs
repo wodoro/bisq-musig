@@ -378,6 +378,9 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         W::AlreadyReserved(_) => Reason::IllegalState,
         // A trade's tx, which the outbox may still resubmit: the same request fails again.
         W::TransactionHeldByTrade(_) => Reason::IllegalState,
+        // Stored seed words that do not give the wallet's descriptors (RW-30): no signing works
+        // until the wallet is recreated, and the text says so.
+        W::SeedDescriptorMismatch => Reason::IllegalState,
         W::NotTaprootAddress => Reason::InvalidRequest,
         W::MalformedPsbt | W::Signer(SignerError::MissingWitnessUtxo) => Reason::PeerPsbtInvalid,
         W::Persistence(_) => Reason::StoreFailure,
@@ -391,7 +394,6 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         | W::CreateTx(_)
         | W::MismatchedDescriptor
         | W::NoWallet
-        | W::SeedDescriptorMismatch
         | W::ExtractTx(_)
         | W::LoadWallet(_)
         | W::CreateWallet(_)
@@ -950,7 +952,7 @@ mod tests {
             (P::Wallet(W::DuplicateKey), Reason::InternalError),
             (P::Wallet(W::MismatchedDescriptor), Reason::InternalError),
             (P::Wallet(W::NoWallet), Reason::InternalError),
-            (P::Wallet(W::SeedDescriptorMismatch), Reason::InternalError),
+            (P::Wallet(W::SeedDescriptorMismatch), Reason::IllegalState),
             (P::Wallet(W::generic(io())), Reason::InternalError),
             (
                 P::Wallet(W::Conversion(ConversionError::MultiKey)),
@@ -974,6 +976,49 @@ mod tests {
             let status = Status::from(DaemonError::from(error));
             assert_eq!(detail(&status).unwrap().reason(), reason, "{description}");
             assert_described(&status, reason, &description);
+        }
+    }
+
+    /// RW-30: a wallet whose stored seed words do not give its descriptors can never sign, so the
+    /// refusal is a permanent `ILLEGAL_STATE` that carries its own cause and remedy, on the trade
+    /// path and on the wallet service path, and names no local path or table.
+    #[test]
+    fn a_seed_descriptor_mismatch_is_a_permanent_illegal_state_with_its_own_text() {
+        use WalletErrorKind::SeedDescriptorMismatch as Mismatch;
+
+        use crate::protocol::ProtocolErrorKind as P;
+        let path = "/home/user/.local/share/Bisq2/musigd/wallet/bmp_bdk_wallet.db3";
+        let own = Mismatch.to_string();
+        let trade_path = [
+            P::Wallet(Mismatch),
+            P::Transaction(TransactionErrorKind::Wallet(Mismatch)),
+        ]
+        .map(|error| {
+            assert!(error.to_string().contains(&own), "{error}");
+            Status::from(DaemonError::from(error))
+        });
+        let wallet_path = crate::bmp_wallet_service::status_from(
+            &anyhow::Error::new(Mismatch).context(format!("while signing with {path}")),
+        );
+        for status in trade_path.iter().chain([&wallet_path]) {
+            assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+            let detail = detail(status).unwrap();
+            assert_eq!(detail.reason(), Reason::IllegalState);
+            assert_eq!(detail.outcome(), Outcome::NotAppliedPermanent);
+            assert!(status.message().contains(&own), "{}", status.message());
+            assert!(status.message().len() <= MAX_DESCRIPTION_BYTES);
+            for remedy in [
+                "keep its wallet and data directories",
+                "empty wallet directory",
+                "empty data directory for a new wallet, and move the coins",
+                "pre-fix-seeds.md",
+            ] {
+                assert!(status.message().contains(remedy), "{}", status.message());
+            }
+            for leak in [path, ".db3", "bmp_", "table"] {
+                assert!(!status.message().contains(leak), "{}", status.message());
+            }
+            assert!(!format!("{:?}", status.details()).contains("/home"));
         }
     }
 

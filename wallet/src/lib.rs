@@ -28,8 +28,8 @@ mod tests {
     use bdk_wallet::bitcoin::secp256k1::Message;
     use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache};
     use bdk_wallet::bitcoin::{
-        Address, AddressType, Amount, BlockHash, Network, OutPoint, Transaction, Txid, Weight,
-        XOnlyPublicKey, absolute, psbt, taproot, transaction,
+        Address, AddressType, Amount, BlockHash, Network, OutPoint, TapSighashType, Transaction,
+        Txid, Weight, XOnlyPublicKey, absolute, psbt, taproot, transaction,
     };
     use bdk_wallet::chain::{self, BlockId};
     use bdk_wallet::keys::bip39::{Error as Bip39Error, Mnemonic};
@@ -46,6 +46,7 @@ mod tests {
     use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
     use crate::bmp_wallet::{BMPWallet, ImportedKey, RESTORE_LOOKAHEAD, STOP_GAP, WalletApi as _};
+    use crate::cpfp::{CpfpFunding, CpfpRequest};
     use crate::error::WalletErrorKind;
     use crate::error::WalletErrorKind::InvalidUTXO;
     use crate::password::Password;
@@ -55,7 +56,8 @@ mod tests {
         MemDbHandle, MockedBDKElectrum, MockedBDKElectrumWithCoinbase,
         MockedBDKElectrumWithConfirmedTx, MockedBDKElectrumWithEvictedSpend,
         MockedBDKElectrumWithPending, MockedBDKElectrumWithSeenTx, MockedBDKElectrumWithSpend,
-        MockedBDKElectrumWithSpendOf, derive_public_key, test_password,
+        MockedBDKElectrumWithSpendOf, capture_log, create_pre_fix_wallet, derive_public_key,
+        pre_fix_descriptors, test_password,
     };
     use crate::utils::derive_key_from_password;
 
@@ -202,6 +204,398 @@ mod tests {
         Ok(())
     }
 
+    /// 24 valid BIP39 words, none of them a word that a wallet log line uses, so that a test can
+    /// look for each of them in the log.
+    const PRE_FIX_WORDS: &str = concat!(
+        "zebra walnut tornado oyster kiwi jaguar giraffe dolphin ",
+        "antique vapor turtle squirrel rhythm lobster hamster gorilla ",
+        "puzzle mango lizard cactus volcano pelican banana average",
+    );
+
+    /// A wallet that the code before 13c2921 (bisq-musig#218) created from [`PRE_FIX_WORDS`],
+    /// loaded by the current code.
+    fn pre_fix_wallet() -> anyhow::Result<(MemDbHandle, BMPWallet)> {
+        let mem_storage = MemDbHandle::new()?;
+        let mnemonic = Mnemonic::parse_normalized(PRE_FIX_WORDS)?;
+        create_pre_fix_wallet(
+            &mem_storage.store,
+            &mnemonic,
+            &test_password(),
+            Network::Regtest,
+        )?;
+        let wallet = BMPWallet::load_wallet(
+            mem_storage.store.clone(),
+            Network::Regtest,
+            &test_password(),
+        )?;
+        Ok((mem_storage, wallet))
+    }
+
+    /// RW-30: the stored words of a wallet created before the standard BIP39 seed (13c2921,
+    /// bisq-musig#218) still give its keys by the old rule, so its funds are not lost, while the
+    /// standard rule, and so a BIP39 restore of the words, gives another wallet (#199). The manual
+    /// recovery in `concept/wallet-notes/pre-fix-seeds.md` checks itself against this test.
+    #[test]
+    fn the_pre_fix_rule_gives_a_pre_fix_wallet_and_a_bip39_restore_does_not() -> anyhow::Result<()>
+    {
+        let (_mem_storage, mut wallet) = pre_fix_wallet()?;
+        let mnemonic = wallet.get_seed_phrase(&test_password())?;
+        assert_eq!(mnemonic.to_string(), PRE_FIX_WORDS);
+
+        let (external, internal) = pre_fix_descriptors(Network::Regtest, &mnemonic)?;
+        assert_eq!(wallet.public_descriptor(KeychainKind::External), &external);
+        assert_eq!(wallet.public_descriptor(KeychainKind::Internal), &internal);
+        let first = wallet.get_new_address()?;
+        assert_eq!(first.index, 0);
+        let old_rule_address = external.at_derivation_index(0)?.address(Network::Regtest)?;
+        assert_eq!(first.address, old_rule_address);
+
+        let xprv = Xpriv::new_master(Network::Regtest, &mnemonic.to_seed(""))?;
+        let (standard, _, _) =
+            Bip86(xprv, KeychainKind::External).build(Network::Regtest.into())?;
+        let new_rule_address = standard.at_derivation_index(0)?.address(Network::Regtest)?;
+        assert_ne!(new_rule_address, old_rule_address);
+        // Regression pins of the first external address (m/86'/1'/0'/0/0) by each rule, computed
+        // outside this crate: BIP32 from the raw entropy (old) or the BIP39 seed (new), the BIP86
+        // tweak and bech32m, with the same code giving the BIP86 test vector.
+        assert_eq!(
+            old_rule_address.to_string(),
+            "bcrt1pw6ccuceysvjw5faw6z9tlvgn6cspu9hn4s6zys2pue2yzwq8rg6szhugsg"
+        );
+        assert_eq!(
+            new_rule_address.to_string(),
+            "bcrt1pveraj2m5ykc9t3h4x0ldzj2yyz4n6m2l2zk5ul3y8fmf0jg9tzmq9typd4"
+        );
+
+        let restore_storage = MemDbHandle::new()?;
+        let mut restored = BMPWallet::restore(
+            restore_storage.store.clone(),
+            &mnemonic,
+            &test_password(),
+            Network::Regtest,
+        )?;
+        assert_eq!(restored.get_new_address()?.address, new_rule_address);
+        Ok(())
+    }
+
+    fn empty_psbt() -> anyhow::Result<psbt::Psbt> {
+        Ok(psbt::Psbt::from_unsigned_tx(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        })?)
+    }
+
+    /// A line every load of an in-memory wallet logs, which shows that the capture works.
+    const LOAD_LINE: &str = "Loading in-memory wallet database.";
+
+    fn errors(log: &[String]) -> Vec<&String> {
+        log.iter()
+            .filter(|line| line.starts_with("ERROR"))
+            .collect()
+    }
+
+    /// The warnings that the stored seed words could not be read for the check at load.
+    fn seed_row_warnings(log: &[String]) -> usize {
+        log.iter()
+            .filter(|line| line.starts_with("WARN") && line.contains("could not be read"))
+            .count()
+    }
+
+    /// RW-30: a wallet whose stored words do not give its descriptors loads with its balance,
+    /// its addresses and its words, and every signing refuses with the typed error before
+    /// anything is recorded.
+    #[tokio::test]
+    async fn a_pre_fix_wallet_loads_but_refuses_to_sign() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet) = pre_fix_wallet()?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        assert_eq!(wallet.balance(), Amount::ONE_BTC);
+        let mnemonic = Mnemonic::parse_normalized(PRE_FIX_WORDS)?;
+        let (external, _) = pre_fix_descriptors(Network::Regtest, &mnemonic)?;
+        let address = wallet.get_new_address()?;
+        assert_eq!(
+            address.address,
+            external
+                .at_derivation_index(address.index)?
+                .address(Network::Regtest)?
+        );
+        assert_eq!(
+            wallet.get_seed_phrase(&test_password())?.to_string(),
+            PRE_FIX_WORDS
+        );
+        assert_every_signing_refused(&mut wallet)
+    }
+
+    /// Signs, builds a CPFP child and pays from `wallet`, a synced pre-fix wallet holding 1 BTC,
+    /// and checks that each is refused with the typed error and that nothing was recorded.
+    fn assert_every_signing_refused(wallet: &mut BMPWallet) -> anyhow::Result<()> {
+        let address = wallet.get_new_address()?;
+        let signed = wallet.sign(&mut empty_psbt()?, SignOptions::default());
+        assert!(
+            matches!(signed, Err(WalletErrorKind::SeedDescriptorMismatch)),
+            "{signed:?}"
+        );
+        let parent = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![bdk_wallet::bitcoin::TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: address.address.script_pubkey(),
+            }],
+        };
+        let child = wallet.build_cpfp_child(&CpfpRequest {
+            parent: &parent,
+            own_vout: 0,
+            parent_fee: Amount::ZERO,
+            target: FEE_RATE,
+            funding: CpfpFunding::WalletCoins,
+            max_package_fee: Amount::from_sat(100_000),
+            replaces: None,
+        });
+        assert!(
+            matches!(child, Err(WalletErrorKind::SeedDescriptorMismatch)),
+            "{child:?}"
+        );
+        let transactions = wallet.list_transactions().len();
+        let payment = wallet.send_to_address(&payee(), Amount::from_sat(10_000), FEE_RATE);
+        assert!(
+            matches!(payment, Err(WalletErrorKind::SeedDescriptorMismatch)),
+            "{payment:?}"
+        );
+        assert_eq!(wallet.balance(), Amount::ONE_BTC, "nothing was recorded");
+        assert_eq!(wallet.list_transactions().len(), transactions);
+        Ok(())
+    }
+
+    /// RW-30: the refusal comes before any input is signed, so a PSBT that spends an imported
+    /// coin of such a wallet comes back as it went in.
+    #[test]
+    fn a_pre_fix_wallet_refuses_before_it_signs_an_imported_input() -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet) = pre_fix_wallet()?;
+        wallet.import_private_key(new_private_key(), None)?;
+        let imported = wallet.imported_keys().remove(0);
+        let mut psbt = psbt::Psbt::from_unsigned_tx(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                previous_output: OutPoint::new("01".repeat(32).parse()?, 0),
+                ..Default::default()
+            }],
+            output: vec![bdk_wallet::bitcoin::TxOut {
+                value: Amount::from_sat(5_000),
+                script_pubkey: payee().script_pubkey(),
+            }],
+        })?;
+        psbt.inputs[0].witness_utxo = Some(bdk_wallet::bitcoin::TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: imported.script_pubkey(),
+        });
+        let unsigned = psbt.clone();
+
+        let signed = wallet.sign(&mut psbt, SignOptions::default());
+        assert!(
+            matches!(signed, Err(WalletErrorKind::SeedDescriptorMismatch)),
+            "{signed:?}"
+        );
+        assert_eq!(psbt, unsigned);
+        Ok(())
+    }
+
+    /// RW-30: loading such a wallet logs one error, which points to the note, and nothing it
+    /// logs at load or while it is used holds a seed word, a key or descriptor text.
+    #[tokio::test]
+    async fn a_pre_fix_wallet_logs_one_error_at_load_and_no_secret() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mnemonic = Mnemonic::parse_normalized(PRE_FIX_WORDS)?;
+        create_pre_fix_wallet(
+            &mem_storage.store,
+            &mnemonic,
+            &test_password(),
+            Network::Regtest,
+        )?;
+
+        let (loaded, load_log) = capture_log(|| {
+            BMPWallet::load_wallet(
+                mem_storage.store.clone(),
+                Network::Regtest,
+                &test_password(),
+            )
+        });
+        let mut wallet = loaded?;
+        assert!(
+            load_log.iter().any(|line| line.contains(LOAD_LINE)),
+            "{load_log:#?}"
+        );
+        let load_errors = errors(&load_log);
+        assert_eq!(load_errors.len(), 1, "{load_log:#?}");
+        assert!(
+            load_errors[0].contains("pre-fix-seeds.md"),
+            "{}",
+            load_errors[0]
+        );
+
+        // Outside the capture, which sees only this thread: the sync may use others.
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let (used, use_log) = capture_log(|| {
+            assert_every_signing_refused(&mut wallet)?;
+            anyhow::Ok(wallet.get_seed_phrase(&test_password())?)
+        });
+        used?;
+        assert!(
+            use_log
+                .iter()
+                .any(|line| line.contains("Loading the signers")),
+            "{use_log:#?}"
+        );
+        assert!(errors(&use_log).is_empty(), "{use_log:#?}");
+
+        let secp = Secp256k1::new();
+        let old_master = Xpriv::new_master(Network::Regtest, &mnemonic.to_entropy())?;
+        let new_master = Xpriv::new_master(Network::Regtest, &mnemonic.to_seed(""))?;
+        let salt = mem_storage.store.load_salt(BMPWallet::DB_NAME)?;
+        let mut needles = vec![
+            mnemonic.to_entropy().to_lower_hex_string(),
+            mnemonic.to_seed("").to_lower_hex_string(),
+            wallet.trade_store_key()?.to_lower_hex_string(),
+            wallet.imported_wallets_db_key()?.to_lower_hex_string(),
+            derive_key_from_password(&test_password(), &salt)?
+                .as_str()
+                .to_owned(),
+        ];
+        for master in [old_master, new_master] {
+            needles.push(master.to_string());
+            needles.push(master.private_key.secret_bytes().to_lower_hex_string());
+            needles.push(master.fingerprint(&secp).to_string());
+            for keychain in [KeychainKind::External, KeychainKind::Internal] {
+                let (descriptor, keymap, _) =
+                    Bip86(master, keychain).build(Network::Regtest.into())?;
+                needles.push(descriptor.to_string());
+                needles.push(descriptor.to_string_with_secret(&keymap));
+            }
+        }
+        for line in load_log.iter().chain(&use_log) {
+            assert!(!line.contains("tpub") && !line.contains("tprv"), "{line}");
+            assert!(needles.iter().all(|n| !line.contains(n.as_str())), "{line}");
+            let lower = line.to_lowercase();
+            let tokens = lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .collect::<BTreeSet<_>>();
+            assert!(
+                mnemonic.words().all(|word| !tokens.contains(word)),
+                "a seed word in {line}"
+            );
+        }
+        Ok(())
+    }
+
+    /// RW-30: the check comes before the load steps that can still fail, so a wallet that does
+    /// not load names the cause as well, here with an imported key row that does not parse.
+    #[test]
+    fn a_pre_fix_wallet_that_fails_to_load_still_logs_the_cause() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mnemonic = Mnemonic::parse_normalized(PRE_FIX_WORDS)?;
+        create_pre_fix_wallet(
+            &mem_storage.store,
+            &mnemonic,
+            &test_password(),
+            Network::Regtest,
+        )?;
+        open_wallet_db(&mem_storage.store)?.execute(
+            &format!(
+                "INSERT INTO {} (key, descriptor) VALUES ('not hex', 'not a descriptor')",
+                BMPWallet::IMPORTED_KEYS_TABLE_NAME
+            ),
+            [],
+        )?;
+
+        let (loaded, log) = capture_log(|| {
+            BMPWallet::load_wallet(
+                mem_storage.store.clone(),
+                Network::Regtest,
+                &test_password(),
+            )
+        });
+        assert!(loaded.is_err(), "the bad row fails the load");
+        let load_errors = errors(&log);
+        assert_eq!(load_errors.len(), 1, "{log:#?}");
+        assert!(
+            load_errors[0].contains("pre-fix-seeds.md"),
+            "{}",
+            load_errors[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wallet_whose_words_give_its_descriptors_logs_no_error_at_load() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        drop(BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?);
+
+        let (loaded, log) = capture_log(|| {
+            BMPWallet::load_wallet(
+                mem_storage.store.clone(),
+                Network::Regtest,
+                &test_password(),
+            )
+        });
+        loaded?;
+        assert!(log.iter().any(|line| line.contains(LOAD_LINE)), "{log:#?}");
+        assert!(errors(&log).is_empty(), "{log:#?}");
+        Ok(())
+    }
+
+    /// The check at load is best effort: stored words that do not parse, with no imported key
+    /// that needs them, neither fail the load nor log an error or the unreadable-row warning at
+    /// it.
+    #[test]
+    fn a_wallet_whose_stored_words_do_not_parse_still_loads() -> anyhow::Result<()> {
+        let (reloaded, log) = capture_log(|| reload_with_stored_seed("abandon abandon abandon"));
+        let (_mem_storage, mut wallet) = reloaded?;
+        assert!(log.iter().any(|line| line.contains(LOAD_LINE)), "{log:#?}");
+        assert!(errors(&log).is_empty(), "{log:#?}");
+        assert_eq!(seed_row_warnings(&log), 0, "{log:#?}");
+        assert_eq!(wallet.balance(), Amount::ZERO);
+        wallet.get_new_address()?;
+        Ok(())
+    }
+
+    /// A seed row that cannot be read is not a parse failure: the load goes on, but with a
+    /// warning, since the first signing will fail.
+    #[test]
+    fn a_wallet_whose_seed_row_cannot_be_read_warns_at_load() -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        drop(BMPWallet::new(
+            mem_storage.store.clone(),
+            &test_password(),
+            Network::Regtest,
+        )?);
+        open_wallet_db(&mem_storage.store)?
+            .execute(&format!("DROP TABLE {}", BMPWallet::SEEDS_TABLE_NAME), [])?;
+
+        let (loaded, log) = capture_log(|| {
+            BMPWallet::load_wallet(
+                mem_storage.store.clone(),
+                Network::Regtest,
+                &test_password(),
+            )
+        });
+        let mut wallet = loaded?;
+        assert!(errors(&log).is_empty(), "{log:#?}");
+        assert_eq!(seed_row_warnings(&log), 1, "{log:#?}");
+        assert!(
+            wallet
+                .sign(&mut empty_psbt()?, SignOptions::default())
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn get_seed_phrase_rejects_an_invalid_stored_phrase() -> anyhow::Result<()> {
         let bad_checksum = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon";
@@ -244,6 +638,15 @@ mod tests {
 
     const ABANDON: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
+    /// The main database of the wallet in `storage`, opened with the key of [`test_password`].
+    fn open_wallet_db(storage: &DBStorage) -> anyhow::Result<Connection> {
+        let salt = storage.load_salt(BMPWallet::DB_NAME)?;
+        let db = storage.open(BMPWallet::DB_NAME)?;
+        let key = derive_key_from_password(&test_password(), &salt)?;
+        db.pragma_update(None, "key", key.as_str())?;
+        Ok(db)
+    }
+
     /// Creates a wallet, replaces its stored seed with `seed`, and reloads it.
     fn reload_with_stored_seed(seed: &str) -> anyhow::Result<(MemDbHandle, BMPWallet)> {
         let mem_storage = MemDbHandle::new()?;
@@ -252,10 +655,7 @@ mod tests {
         let wallet = BMPWallet::new(storage.clone(), &test_password(), Network::Regtest)?;
         drop(wallet);
 
-        let salt = storage.load_salt(BMPWallet::DB_NAME)?;
-        let mut db = storage.open(BMPWallet::DB_NAME)?;
-        let key = derive_key_from_password(&test_password(), &salt)?;
-        db.pragma_update(None, "key", key.as_str())?;
+        let mut db = open_wallet_db(&storage)?;
         db.execute(&format!("DELETE FROM {}", BMPWallet::SEEDS_TABLE_NAME), [])?;
         Connection::persist_seed_phrase(&mut db, BMPWallet::SEEDS_TABLE_NAME, seed)?;
         drop(db);
@@ -2886,6 +3286,89 @@ mod tests {
                 .all(|input| input.previous_output != payout),
             "spent the pending payout: {payment:#?}"
         );
+        Ok(())
+    }
+
+    /// RW-28, the payout exit: a wallet whose only confirmed coin is a trade payout under an
+    /// imported key pays an address outside the wallet with it, through `send_to_address`, the
+    /// path of `SendToAddress`. A pending payout of a second key, the larger coin, stays unspent
+    /// (as with HD coins at hand in `a_pending_imported_coin_is_not_spent`).
+    #[tokio::test]
+    async fn a_wallet_with_only_imported_coins_pays_a_foreign_address_from_the_confirmed_one()
+    -> anyhow::Result<()> {
+        let mem_storage = MemDbHandle::new()?;
+        let mut wallet = BMPWallet::new(mem_storage.store, &test_password(), Network::Regtest)?;
+        wallet.import_private_key(new_private_key(), None)?;
+        wallet.import_private_key(new_private_key(), None)?;
+        // No HD coin, 10 000 sat confirmed to the first key and 20 000 sat pending to the second.
+        wallet.sync_all(&MockedBDKElectrumWithPending {}).await?;
+        let utxos = wallet.list_utxos();
+        assert!(utxos.iter().all(|u| u.imported), "no HD coin: {utxos:#?}");
+        let confirmed = utxos
+            .iter()
+            .find(|u| u.num_confirmations > 0)
+            .expect("a confirmed payout");
+        assert!(
+            utxos.iter().any(|u| u.num_confirmations == 0),
+            "a pending payout"
+        );
+        let payout = OutPoint::new(confirmed.tx_id, confirmed.vout);
+        let payout_spk = confirmed
+            .address
+            .as_ref()
+            .expect("a P2TR payout")
+            .address
+            .script_pubkey();
+        assert!(
+            wallet
+                .imported_keys()
+                .iter()
+                .any(|k| k.script_pubkey() == payout_spk)
+        );
+        let foreign = payee().script_pubkey();
+        assert!(!wallet.is_mine(foreign.clone()));
+        assert!(
+            wallet
+                .imported_keys()
+                .iter()
+                .all(|k| k.script_pubkey() != foreign)
+        );
+
+        let amount = Amount::from_sat(5_000);
+        let tx = wallet.send_to_address(&payee(), amount, FEE_RATE)?;
+
+        let spent = tx
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .collect::<Vec<_>>();
+        assert_eq!(spent, vec![payout], "the confirmed payout alone");
+        assert!(
+            tx.output
+                .iter()
+                .any(|o| o.script_pubkey == foreign && o.value == amount),
+            "no output of {amount} to the foreign address: {tx:#?}"
+        );
+        let prevout = bdk_wallet::bitcoin::TxOut {
+            value: confirmed.amount,
+            script_pubkey: payout_spk.clone(),
+        };
+        // A key-path spend: one 64-byte signature, so the default sighash, which commits to
+        // every input and output.
+        assert_eq!(tx.input[0].witness.len(), 1, "{tx:#?}");
+        let sig = taproot::Signature::from_slice(&tx.input[0].witness[0])?;
+        assert_eq!(sig.sighash_type, TapSighashType::Default);
+        let sighash = SighashCache::new(&tx).taproot_key_spend_signature_hash(
+            0,
+            &Prevouts::All(&[prevout]),
+            TapSighashType::Default,
+        )?;
+        let output_key = XOnlyPublicKey::from_slice(&payout_spk.as_bytes()[2..])?;
+        Secp256k1::verification_only().verify_schnorr(
+            &sig.signature,
+            &Message::from(sighash),
+            &output_key,
+        )?;
         Ok(())
     }
 

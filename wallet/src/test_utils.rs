@@ -1,28 +1,37 @@
+use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::str::FromStr as _;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use bdk_wallet::bitcoin::bip32::Xpriv;
 use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::hex::DisplayHex as _;
 use bdk_wallet::bitcoin::key::{Keypair, Secp256k1, TapTweak as _};
 use bdk_wallet::bitcoin::secp256k1::{Message, schnorr};
 use bdk_wallet::bitcoin::sighash::{Prevouts, SighashCache};
 use bdk_wallet::bitcoin::{
-    Amount, BlockHash, OutPoint, PrivateKey, ScriptBuf, Sequence, TapSighashType, Transaction,
-    TxOut, Weight, Witness, XOnlyPublicKey, psbt,
+    Amount, BlockHash, Network, OutPoint, PrivateKey, ScriptBuf, Sequence, TapSighashType,
+    Transaction, TxOut, Weight, Witness, XOnlyPublicKey, psbt,
 };
 use bdk_wallet::chain::{BlockId, ChainPosition, ConfirmationBlockTime};
+use bdk_wallet::descriptor::ExtendedDescriptor;
+use bdk_wallet::keys::bip39::Mnemonic;
 use bdk_wallet::rusqlite::Connection;
+use bdk_wallet::template::{Bip86, DescriptorTemplate as _};
 use bdk_wallet::test_utils::{
     ReceiveTo, insert_checkpoint, insert_tx, receive_output, receive_output_in_latest_block,
 };
-use bdk_wallet::{KeychainKind, LocalOutput, PersistedWallet, Utxo, WeightedUtxo};
+use bdk_wallet::{KeychainKind, LocalOutput, PersistedWallet, Utxo, Wallet, WeightedUtxo};
 use rand::RngCore as _;
 use secp::Scalar;
 
-use crate::bmp_wallet::ImportedKey;
+use crate::bmp_wallet::{BMPWallet, ImportedKey, WalletApi as _};
 use crate::chain_data_source::ChainDataSource;
 use crate::error::ChainDataSourceError;
 use crate::password::Password;
 use crate::persisted::{BMPWalletPersister, DBStorage};
+use crate::utils::derive_key_from_password;
 
 /// A password that follows the wallet's password rules, for tests that need some password.
 pub const TEST_PASSWORD: &str = "Test-Passw0rd";
@@ -515,4 +524,130 @@ impl MemDbHandle {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(conn)
     }
+}
+
+/// The BIP86 descriptors (external, internal) that the code before 13c2921 (bisq-musig#218)
+/// derived from `mnemonic`: a master key from the mnemonic's raw entropy, not from its BIP39
+/// seed (RW-30). Test code only: no production path reads seed words by this rule.
+pub fn pre_fix_descriptors(
+    network: Network,
+    mnemonic: &Mnemonic,
+) -> anyhow::Result<(ExtendedDescriptor, ExtendedDescriptor)> {
+    let xprv = Xpriv::new_master(network, &mnemonic.to_entropy())?;
+    let (external, _, _) = Bip86(xprv, KeychainKind::External).build(network.into())?;
+    let (internal, _, _) = Bip86(xprv, KeychainKind::Internal).build(network.into())?;
+    Ok((external, internal))
+}
+
+/// Writes the wallet database that `BMPWallet::new` wrote for `mnemonic` before 13c2921: the
+/// same salt, key, tables and seed row, with the descriptors of [`pre_fix_descriptors`]. A
+/// database keeps only public descriptors, so none of the old keys is stored.
+pub fn create_pre_fix_wallet(
+    storage: &DBStorage,
+    mnemonic: &Mnemonic,
+    password: &Password,
+    network: Network,
+) -> anyhow::Result<()> {
+    let mut db = storage.open(BMPWallet::DB_NAME)?;
+    let salt = storage.persist_salt(BMPWallet::DB_NAME)?;
+    let key = derive_key_from_password(password, &salt)?;
+    db.pragma_update(None, "key", key.as_str())?;
+    Connection::init(
+        &mut db,
+        BMPWallet::IMPORTED_KEYS_TABLE_NAME,
+        BMPWallet::SEEDS_TABLE_NAME,
+    )?;
+    Connection::persist_seed_phrase(&mut db, BMPWallet::SEEDS_TABLE_NAME, &mnemonic.to_string())?;
+    let (external, internal) = pre_fix_descriptors(network, mnemonic)?;
+    Wallet::create(external, internal)
+        .network(network)
+        .create_wallet(&mut db)?;
+    Ok(())
+}
+
+thread_local! {
+    /// The lines [`ThreadLog`] keeps for this thread while [`capture_log`] runs, else `None`.
+    static CAPTURED: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// The global subscriber of [`capture_log`]: it listens at every level and keeps only what the
+/// threads inside [`capture_log`] log.
+struct ThreadLog;
+
+impl ThreadLog {
+    /// Builds the line only on a capturing thread, as every test of the binary reaches it.
+    fn append(label: impl FnOnce() -> String, record: impl FnOnce(&mut dyn tracing::field::Visit)) {
+        struct Fields<'a>(&'a mut String);
+        impl tracing::field::Visit for Fields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+        CAPTURED.with(|captured| {
+            if let Some(lines) = captured.borrow_mut().as_mut() {
+                let mut line = label();
+                record(&mut Fields(&mut line));
+                lines.push(line);
+            }
+        });
+    }
+}
+
+impl tracing::Subscriber for ThreadLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        // Distinct, as tracing expects of span ids, though nothing here looks spans up.
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let meta = span.metadata();
+        Self::append(
+            || format!("{} {}", meta.level(), meta.target()),
+            |v| span.record(v),
+        );
+        tracing::span::Id::from_u64(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        Self::append(|| "SPAN".to_owned(), |v| values.record(v));
+    }
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let meta = event.metadata();
+        Self::append(
+            || format!("{} {}", meta.level(), meta.target()),
+            |v| event.record(v),
+        );
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Runs `f` and returns what it logged on this thread: one line per event or span, at every
+/// level, as its level, its target and every field.
+///
+/// The subscriber is global, as a scoped one can miss events: tracing caches per call site
+/// whether anyone listens, and tests on other threads fill that cache without it. It keeps only
+/// the lines of threads inside `capture_log`, so other tests add nothing to a count. No other
+/// test of this crate may set a global subscriber.
+///
+/// Only this thread is captured: what `f` hands to other threads or to tasks of a runtime on
+/// other threads is not seen. Calls do not nest: an inner call drops the lines of the outer one.
+pub fn capture_log<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        tracing::subscriber::set_global_default(ThreadLog)
+            .expect("no other test sets a global subscriber");
+    });
+    CAPTURED.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
+    let result = f();
+    let lines = CAPTURED
+        .with(|captured| captured.borrow_mut().take())
+        .unwrap_or_default();
+    (result, lines)
 }
