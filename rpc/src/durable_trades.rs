@@ -1426,7 +1426,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_restart_submits_the_queued_txs_again() -> Result<()> {
         // INV-0004-14 through the daemon: an outbox entry of the last run is watched and sent
-        // at the next sync, with no new block.
+        // at the next sync, with no new block. INV-0005-11: a crash after the outbox put and
+        // before the submission leaves a tx that the next run submits.
         let dir = tempfile::tempdir()?;
         let chain = Arc::new(chain::mock::MockChain::new());
         let trade = Trade::set_up(true)?;
@@ -1467,6 +1468,85 @@ pub(crate) mod tests {
         let outbox = StoreOutbox::default();
         let restored = outbox.attach(Arc::new(TradeStore::open(dir.path(), &[7; 32])?))?;
         assert_eq!(restored.entries, vec![]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_tx_the_node_took_before_a_crash_is_resubmitted_as_sent_after_the_restart()
+    -> Result<()> {
+        use chain::observe::{BroadcastOutcome, Broadcaster as _};
+
+        // INV-0005-11, the crash window after the submission of ADR-0005 D8: the node took the
+        // tx, but the outcome lived in memory only (`note_send`), so the entry of the next run
+        // has none. Its resubmission is answered as already in the mempool, or as already
+        // confirmed by a node that is ahead of the scan: either is a send, with no alert, no
+        // second copy at the node, and the entry stays queued until the tx is final.
+        for already in [
+            BroadcastOutcome::AlreadyInMempool,
+            BroadcastOutcome::AlreadyConfirmed,
+        ] {
+            let dir = tempfile::tempdir()?;
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let trade = Trade::set_up(true)?;
+            let trade_id = trade.seller.model.trade_id().to_owned();
+            let wallet = StoreWallet::new(TestWallet::funded(0));
+            let deposit = trade
+                .buyer
+                .model
+                .signed_deposit_tx_with(trade.seller.model.deposit_psbt()?.clone())?;
+            let txid = deposit.compute_txid();
+            let entry = OutboxEntry {
+                trade_id: trade_id.clone(),
+                submission: Submission::Single(deposit.clone()),
+                parent_fee_rate: None,
+                package_fee: None,
+            };
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+            run.durable.commit(&trade.seller.model)?;
+            run.engine.enqueue(&entry)?;
+            assert_eq!(
+                chain.submit(&entry.submission).await,
+                BroadcastOutcome::Accepted
+            );
+            drop(run);
+
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+            assert_eq!(
+                run.engine.last_send(txid),
+                None,
+                "the outcome died with the run"
+            );
+            if already == BroadcastOutcome::AlreadyConfirmed {
+                chain.script_outcome(Some(already.clone()));
+            }
+            run.engine.sync(&NoKeys).await?;
+            run.engine.sync(&NoKeys).await?;
+            chain.script_outcome(None);
+            assert_eq!(
+                chain.submissions().len(),
+                2,
+                "{already:?}: resubmitted once"
+            );
+            assert_eq!(
+                run.engine.last_send(txid),
+                Some(crate::chain_engine::SendOutcome::Sent),
+                "{already:?}"
+            );
+            assert!(
+                run.engine.is_queued(txid),
+                "{already:?}: queued until final"
+            );
+            let status = run.engine.subscribe(&trade_id).borrow().clone();
+            let alerts = status.map(|s| s.alerts).unwrap_or_default();
+            assert_eq!(alerts, Vec::<String>::new(), "{already:?}");
+
+            chain.mine_with(vec![deposit]);
+            chain.mine_blocks(FINAL_DEPTH - 1);
+            run.engine.sync(&NoKeys).await?;
+            assert!(!run.engine.is_queued(txid), "{already:?}: final");
+        }
         Ok(())
     }
 

@@ -39,6 +39,11 @@ pub trait TradeWallet: Send + Sync {
     /// record, not to broadcast, so the caller must not hold [`Self::lock`]. Needs a
     /// multi-threaded tokio runtime, as the broadcast blocks.
     ///
+    /// The order is the reverse of a payment's: the peer supplies half the signatures, so the
+    /// node may refuse the tx, and the locked inputs keep any other spend off its coins until
+    /// then. The record is a display aid only: with a chain engine, the outbox entry written
+    /// before this call is what gets the tx mined (ADR-0005 D8).
+    ///
     /// A tx the node rejects is not recorded
     /// ([`BroadcastRejected`](crate::bmp_wallet_service::BroadcastRejected)); one whose
     /// broadcast outcome is unknown is recorded all the same

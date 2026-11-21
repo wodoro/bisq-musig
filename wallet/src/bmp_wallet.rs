@@ -1225,7 +1225,9 @@ impl BMPWallet {
     /// happily pick the same inputs — and, since BDK opts into RBF, could replace the first one
     /// in the mempool. Treating a signed-and-handed-out transaction as spent is the safe
     /// direction: a payment that never made it to the network leaves coins looking locked
-    /// (recoverable) rather than double-spent (not).
+    /// (recoverable) rather than double-spent (not). Only a definite refusal by the node makes
+    /// the caller take the record back ([`Self::abandon_transaction`]); an unknown outcome keeps
+    /// it.
     pub fn send_to_address(
         &mut self,
         address: &Address,
@@ -1251,11 +1253,16 @@ impl BMPWallet {
     /// compact block filter sync never reports the mempool, so without it the spent coins would
     /// look unspent until the transaction confirms (see [`Self::send_to_address`]). Graphs that
     /// the transaction is irrelevant to ignore it.
+    ///
+    /// A transaction abandoned before is pending again: it is stamped as seen after its eviction,
+    /// which may be later than now, as a transaction stays evicted while its eviction is not
+    /// older than its `last_seen`.
     pub fn record_unconfirmed_tx(&mut self, tx: &Transaction) -> Result<()> {
-        let last_seen = UNIX_EPOCH
+        let now = UNIX_EPOCH
             .elapsed()
             .map_err(WalletErrorKind::generic)?
             .as_secs();
+        let txid = tx.compute_txid();
         let tx_ref = Arc::new(tx.clone());
         let wallets = std::iter::once(&mut self.wallet).chain(
             self.imported_wallets
@@ -1263,6 +1270,10 @@ impl BMPWallet {
                 .map(|imported| &mut imported.wallet),
         );
         for wallet in wallets {
+            let last_seen = wallet
+                .tx_graph()
+                .get_last_evicted(txid)
+                .map_or(now, |evicted| now.max(evicted.saturating_add(1)));
             wallet.apply_unconfirmed_txs([(Arc::clone(&tx_ref), last_seen)]);
         }
         <Self as WalletApi>::persist(self)?;
@@ -1371,9 +1382,18 @@ impl BMPWallet {
     ///
     /// # Errors
     /// [`WalletErrorKind::TransactionNotFound`] if no graph holds `txid`;
-    /// [`WalletErrorKind::TransactionConfirmed`] if any transaction affected is confirmed
-    /// (nothing is changed in that case).
+    /// [`WalletErrorKind::TransactionConfirmed`] if any transaction affected is confirmed;
+    /// [`WalletErrorKind::TransactionHeldByTrade`] if any of them spends a coin that is locked or
+    /// reserved, as only a trade's txs do. Nothing is changed in either case. This guard is
+    /// narrower than one on the outbox: a tx that spends no coin of this wallet, such as a closing
+    /// tx that spends only the escrow output, can be abandoned. That changes only what the wallet
+    /// shows: the outbox keeps submitting the tx, which is canonical again once it is mined.
     pub fn abandon_transaction(&mut self, txid: Txid) -> Result<Vec<Txid>> {
+        self.evict_with_descendants(txid, true)
+    }
+
+    /// [`Self::abandon_transaction`], refusing a tx that spends a held coin only if `refuse_held`.
+    fn evict_with_descendants(&mut self, txid: Txid, refuse_held: bool) -> Result<Vec<Txid>> {
         let closure = self.descendant_closure(txid);
 
         let (known, live, max_last_seen) = {
@@ -1405,6 +1425,13 @@ impl BMPWallet {
         if !known {
             return Err(WalletErrorKind::TransactionNotFound(txid));
         }
+        if let Some(held) = live
+            .iter()
+            .copied()
+            .find(|t| refuse_held && self.spends_held_coin(*t))
+        {
+            return Err(WalletErrorKind::TransactionHeldByTrade(held));
+        }
         if live.is_empty() {
             // Already abandoned, but a previous attempt may not have been saved.
             <Self as WalletApi>::persist(self)?;
@@ -1427,6 +1454,22 @@ impl BMPWallet {
         }
         <Self as WalletApi>::persist(self)?;
         Ok(live.into_iter().collect())
+    }
+
+    /// Whether `txid` spends a coin that is locked (a deposit input, the coin of a CPFP child) or
+    /// reserved (the Redirect reserve). Only trades lock or reserve coins: the daemon's sweep of
+    /// stray locks keeps exactly those of reloaded deposits and queued outbox entries. So this
+    /// stands for "a wallet input of a live trade tx" without the wallet knowing the outbox.
+    fn spends_held_coin(&self, txid: Txid) -> bool {
+        self.graph_wallets()
+            .iter()
+            .filter_map(|wallet| wallet.get_tx(txid))
+            .any(|wallet_tx| {
+                wallet_tx.tx_node.tx.input.iter().any(|input| {
+                    let coin = input.previous_output;
+                    self.is_outpoint_locked(coin) || self.coin_reservations.owner_of(coin).is_some()
+                })
+            })
     }
 
     /// The wallet of `key`, in its own database encrypted with `db_key` (RW-19).
@@ -1761,9 +1804,10 @@ impl ProtocolWalletApi for BMPWallet {
     }
 
     /// Abandons `txid` in every graph, as [`Self::abandon_transaction`] does, records `winner`
-    /// as seen in each graph that still counts `txid` pending, and saves that.
+    /// as seen in each graph that still counts `txid` pending, and saves that. A tx that spends a
+    /// held coin goes too: a confirmed competing spend means it can never confirm.
     fn forget_conflicted_tx(&mut self, txid: Txid, winner: &Transaction) -> Result<()> {
-        let forgotten = match self.abandon_transaction(txid) {
+        let forgotten = match self.evict_with_descendants(txid, false) {
             Ok(forgotten) => forgotten,
             Err(WalletErrorKind::TransactionNotFound(_)) => return Ok(()),
             Err(e) => return Err(e),

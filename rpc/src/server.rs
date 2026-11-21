@@ -544,8 +544,23 @@ fn refuse_if_degraded(durable: &DurableTrades, trade_id: &str) -> Result<()> {
 fn is_sellers_keyless_forced_close(request: &CloseTradeRequest, model: &TradeModel) -> bool {
     !model.am_buyer()
         && request.my_output_peers_prv_key_share.is_none()
-        && request.swap_tx.is_none()
         && model.peer_private_key_share_for_my_output().is_none()
+}
+
+/// Refuses `CloseTradeRequest.swapTx` in every build (SR-21), before the replay lookup and any
+/// change. The chain engine reads the seller's share from the Swap Tx it sees on chain itself;
+/// a client-supplied one let a seller with the buyer's share close Forced, with a Swap Tx on
+/// chain, where a key-path cooperative close was possible. The field stays in the message so
+/// that a client that sets it is refused, not served a keyless forced close: a daemon drops an
+/// unknown field.
+fn refuse_supplied_swap_tx(request: &CloseTradeRequest) -> Result<()> {
+    if request.swap_tx.is_some() {
+        return Err(error::status(
+            Reason::InvalidRequest,
+            "CloseTradeRequest.swapTx is not accepted: the daemon reads the Swap Tx from the chain",
+        ));
+    }
+    Ok(())
 }
 
 /// As [`lock_trade_model`], without waiting for the lock.
@@ -780,8 +795,6 @@ const MAX_TRADE_ID_LEN: usize = 256;
 ///   through an RPC (RP-04); no RPC unlocks a coin today;
 /// - a replaced or dropped deposit is noticed, reported to the client, and its wallet record and
 ///   coin reservation released (RW-02);
-/// - the client-supplied `swap_tx` of `CloseTrade` is no longer accepted in a release build
-///   (SR-21);
 /// - the daemon checks the deposit's confirmation before it releases a key share, or the protocol
 ///   ADR records that the client owns that check (BT-01);
 /// - trade funding uses only confirmed coins and does not force in imported ones (RW-09), and trade
@@ -1277,6 +1290,10 @@ impl musig_server::Musig for MusigImpl {
                         deposit_timeout: deposit_timeout(&trade_model, chain.as_ref(), &queued)
                             .to_owned(),
                         swap_due_tip: swap_due_tip(&trade_model, chain.as_ref()),
+                        warning_obligations_ended: status == "live"
+                            && chain
+                                .as_ref()
+                                .is_some_and(TradeChainStatus::warning_obligations_ended),
                         trade_id,
                         custom_payout: trade_model.custom_payout().map(
                             |(tx, fee_rate, finalized)| CustomPayoutStatus {
@@ -1355,6 +1372,7 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<CloseTradeRequest>,
     ) -> Result<Response<CloseTradeResponse>> {
+        refuse_supplied_swap_tx(request.get_ref())?;
         let trade_id = request.get_ref().trade_id.clone();
         let engine = self.chain_engine.clone();
         let durable = Arc::clone(&self.durable);
@@ -1363,16 +1381,10 @@ impl musig_server::Musig for MusigImpl {
             // Decoded before the first change to the trade, so that a malformed request leaves
             // it as it was.
             let peer_prv_key_share = request.my_output_peers_prv_key_share.try_proto_into()?;
-            let swap_tx = request.swap_tx.try_proto_into()?;
             let closure_type = if let Some(peer_prv_key_share) = peer_prv_key_share {
                 // Trader receives the private key share from a cooperative peer, closing our trade.
                 trade_model.set_peer_private_key_share_for_my_output(peer_prv_key_share)?;
                 Some(ClosureType::Cooperative)
-            } else if let Some(swap_tx) = swap_tx {
-                // Buyer supplies a signed swap tx to the Rust server, to close our trade. (Mainly for
-                // testing -- normally the tx would be picked up from the bitcoin network by the server.)
-                trade_model.recover_seller_private_key_share_for_buyer_output(&swap_tx)?;
-                Some(ClosureType::Forced)
             } else if trade_model.peer_private_key_share_for_my_output().is_some() {
                 // The peer's share, which an earlier close stored before it failed.
                 Some(ClosureType::Cooperative)
@@ -3034,7 +3046,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_deposit_leaves_the_outbox_only_if_the_node_refused_it() {
-        // INV-0005-11: a tx that may be on the network stays queued for resubmission.
+        // INV-0005-11: a tx that may be on the network stays queued for resubmission, with the
+        // txid of the error, and a RecordFailed one is the crash window after the submission:
+        // the node took it, and the entry is all that remains of it.
         let cases: [(PublishError, bool); 3] = [
             (
                 |txid| {
@@ -3093,12 +3107,130 @@ mod tests {
                 let published = musig
                     .broadcast_trade_tx("trade", &tx, forget_if_refused)
                     .await;
-                assert!(published.is_err());
-                let queued = engine.is_queued(tx.compute_txid());
-                assert_eq!(queued, stays_queued || !forget_if_refused, "{published:?}");
+                let status = published.as_ref().expect_err("refused or failed");
+                let trailer = status.metadata().get("x-broadcast-failed-txid");
+                assert_eq!(
+                    trailer.and_then(|t| t.to_str().ok()),
+                    Some(tx.compute_txid().to_string().as_str()),
+                    "{status:?}"
+                );
+                let queued = engine.queued(tx.compute_txid());
+                assert_eq!(
+                    queued.is_some(),
+                    stays_queued || !forget_if_refused,
+                    "{published:?}"
+                );
+                if let Some(entry) = queued {
+                    assert_eq!(entry.submission, Submission::Single(tx.clone()));
+                    assert_eq!(entry.trade_id, "trade");
+                }
                 engine.forget(tx.compute_txid());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_deposit_dropped_as_invalid_is_queued_again_by_its_publish_with_the_version_sent() {
+        // INV-0005-11, the witness window of ADR-0005 D8: the outbox kept version A of the
+        // deposit while the node took version B, the same txid with other witnesses, and the
+        // daemon stopped before the requeue. Once B left the mempool, A was refused as invalid
+        // and dropped (the engine test
+        // `a_queued_version_whose_twin_the_node_took_goes_on_as_sent_until_it_is_invalid`). The
+        // client's PublishDepositTx with B, repeated, queues B and publishes it.
+        use chain::observe::BroadcastOutcome;
+
+        let witness = |byte: u8| bdk_wallet::bitcoin::Witness::from_slice(&[[byte; 64]]);
+        let version = |byte: u8| Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                witness: witness(byte),
+                ..bdk_wallet::bitcoin::TxIn::default()
+            }],
+            output: vec![],
+        };
+        let (a, b) = (version(1), version(2));
+        assert_eq!(a.compute_txid(), b.compute_txid(), "twins");
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            Arc::clone(&chain) as _,
+            Arc::new(MemoryOutbox::default()),
+            0,
+        ));
+        let entry = |tx: &Transaction| OutboxEntry {
+            trade_id: "trade".to_owned(),
+            submission: Submission::Single(tx.clone()),
+            parent_fee_rate: None,
+            package_fee: None,
+        };
+        engine.enqueue(&entry(&a)).unwrap();
+        chain.script_outcome(Some(BroadcastOutcome::Invalid("bad witness".to_owned())));
+        engine.sync(&NoSwapTx).await.unwrap();
+        chain.script_outcome(None);
+        assert!(!engine.is_queued(a.compute_txid()), "A dropped as invalid");
+
+        let musig = MusigImpl {
+            trade_models: Arc::default(),
+            steps: Arc::default(),
+            trade_wallet: Some(Arc::new(QueuedFirst(Arc::clone(&engine)))),
+            chain_engine: Some(Arc::clone(&engine)),
+            durable: Arc::default(),
+            fee_estimator: Arc::default(),
+        };
+        let published = musig.broadcast_trade_tx("trade", &b, true).await;
+        assert_eq!(published.ok(), Some(b.compute_txid()));
+        assert_eq!(
+            engine.queued(b.compute_txid()),
+            Some(entry(&b)),
+            "B is queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_close_with_a_supplied_swap_tx_is_refused_and_changes_nothing() {
+        // SR-21: refused in every build, with or without a peer share next to it, before the
+        // trade is looked up, so that the request leaves the trade and the step store as they
+        // were. A present but empty Swap Tx is refused too: served as a close without it, it
+        // would be the dropped field that the refusal exists to prevent.
+        let trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
+        let seller = trade.seller.model;
+        let trade_id = seller.trade_id().to_owned();
+        let state = seller.state();
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(seller));
+        let musig = MusigImpl {
+            trade_models: Arc::clone(&trade_models),
+            ..MusigImpl::default()
+        };
+        for share in [None, Some(vec![1; 32])] {
+            for id in [trade_id.as_str(), "unknown"] {
+                for swap_tx in [vec![2; 10], vec![]] {
+                    let refused = musig
+                        .close_trade(Request::new(CloseTradeRequest {
+                            trade_id: id.to_owned(),
+                            my_output_peers_prv_key_share: share.clone(),
+                            swap_tx: Some(swap_tx),
+                            penalty_tx_fee_rate: None,
+                        }))
+                        .await
+                        .expect_err("refused");
+                    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+                    assert_eq!(reason_of(&refused), Reason::InvalidRequest, "{refused}");
+                }
+            }
+        }
+        assert_eq!(trade_state(&musig, &trade_id), state, "unchanged");
+        let without = CloseTradeRequest {
+            trade_id: trade_id.clone(),
+            my_output_peers_prv_key_share: None,
+            swap_tx: None,
+            penalty_tx_fee_rate: None,
+        };
+        let stored = musig
+            .steps
+            .lookup::<CloseTradeResponse>(&trade_id, StepRequest::step(&without));
+        assert!(matches!(stored, Ok(Replay::New)), "no step was stored");
     }
 
     #[tokio::test]
@@ -3366,6 +3498,99 @@ mod tests {
                 .await
                 .is_ok(),
             "a deposit in a block"
+        );
+    }
+
+    #[tokio::test]
+    async fn warning_obligations_ended_is_read_from_the_snapshot_of_a_live_trade_only() {
+        // BT-40 (iii): false without an engine, before the first snapshot and for a setup or
+        // degraded trade; true for a live trade whose snapshot holds a final terminal spend,
+        // here the buyer's key-path sweep of BP in the seller's view.
+        let trade = crate::protocol::trade_tests::Trade::set_up(false).unwrap();
+        let (buyer, seller) = (trade.buyer.model, trade.seller.model);
+        let deposit_tx = buyer
+            .signed_deposit_tx_with(seller.deposit_psbt().unwrap().clone())
+            .unwrap();
+        let trade_id = seller.trade_id().to_owned();
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let engine = Arc::new(ChainEngine::new(
+            Arc::clone(&chain) as _,
+            Arc::clone(&chain) as _,
+            Arc::new(MemoryOutbox::default()),
+            chain.tip().height,
+        ));
+        let tracked = seller.tracked_trade(chain.tip().height).unwrap();
+        engine.track(&trade_id, tracked.clone());
+        let trade_models = Arc::new(TradeModelMemoryStore::default());
+        assert!(trade_models.add_trade_model(seller));
+        let store = tempfile::tempdir().unwrap();
+        let musig = |engine: Option<&Arc<ChainEngine>>, durable: Arc<DurableTrades>| MusigImpl {
+            trade_models: Arc::clone(&trade_models),
+            steps: Arc::default(),
+            trade_wallet: None,
+            chain_engine: engine.cloned(),
+            durable,
+            fee_estimator: Arc::default(),
+        };
+        let ended = |musig: MusigImpl| {
+            let trade_id = trade_id.clone();
+            async move {
+                let status = musig
+                    .get_trade_status(Request::new(GetTradeStatusRequest { trade_id }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                (status.status, status.warning_obligations_ended)
+            }
+        };
+        let live = || ("live".to_owned(), true);
+        assert_eq!(
+            ended(musig(Some(&engine), Arc::default())).await,
+            ("live".to_owned(), false),
+            "no snapshot before the first sync"
+        );
+
+        let sweep = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                previous_output: tracked.buyer_payout,
+                witness: bdk_wallet::bitcoin::Witness::from_slice(&[[7u8; 64]]),
+                ..bdk_wallet::bitcoin::TxIn::default()
+            }],
+            output: vec![],
+        };
+        chain.mine_with(vec![deposit_tx]);
+        chain.mine_with(vec![sweep]);
+        chain.mine_blocks(protocol::chain_watch::FINAL_DEPTH - 2);
+        engine.sync(&NoSwapTx).await.unwrap();
+        assert_eq!(
+            ended(musig(Some(&engine), Arc::default())).await,
+            ("live".to_owned(), false),
+            "FINAL_DEPTH - 1 deep"
+        );
+        chain.mine();
+        engine.sync(&NoSwapTx).await.unwrap();
+        assert_eq!(ended(musig(Some(&engine), Arc::default())).await, live());
+        assert_eq!(
+            ended(musig(None, Arc::default())).await,
+            ("live".to_owned(), false),
+            "no chain engine"
+        );
+        let degraded = Arc::new(DurableTrades::default());
+        degraded.mark_degraded_for_test(&trade_id);
+        assert_eq!(
+            ended(musig(Some(&engine), degraded)).await,
+            ("degraded".to_owned(), false)
+        );
+        // A store that holds no commit of the trade: still in setup.
+        let uncommitted = Arc::new(DurableTrades::in_dir(
+            store.path().to_path_buf(),
+            Arc::default(),
+        ));
+        assert_eq!(
+            ended(musig(Some(&engine), uncommitted)).await,
+            ("setup".to_owned(), false)
         );
     }
 

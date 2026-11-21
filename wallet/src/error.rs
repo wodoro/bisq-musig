@@ -78,6 +78,10 @@ pub enum WalletErrorKind {
     TransactionNotPending(Txid),
     #[error("transaction {0} stays pending: the given spend does not conflict with it")]
     NoConflict(Txid),
+    /// The tx spends a coin that is locked or reserved, which only a trade's txs do: the outbox
+    /// may still resubmit it, so it is not abandoned (ADR-0005 D8, INV-0005-16).
+    #[error("transaction {0} spends a coin a trade holds, so it is not abandoned")]
+    TransactionHeldByTrade(Txid),
 }
 
 impl WalletErrorKind {

@@ -49,6 +49,14 @@ pub enum PersistenceError {
     MissingMemorySalt { name: String },
     #[error("no staged salt is available to commit")]
     MissingStagedSalt,
+    /// SR-65: a wallet file or directory whose mode cannot be set, such as one owned by another
+    /// user. The wallet does not open, as its files might be readable by others.
+    #[error("cannot make {path:?} owner-only (mode {mode:o}): {source}")]
+    OwnerOnly {
+        path: PathBuf,
+        mode: u32,
+        source: std::io::Error,
+    },
 }
 
 impl DBStorage {
@@ -85,19 +93,19 @@ impl DBStorage {
         }
     }
 
-    pub fn open(&self, db_name: &str) -> rusqlite::Result<Connection> {
+    pub fn open(&self, db_name: &str) -> Result<Connection> {
         match self {
             Self::File(path) => {
-                let path = path.join(db_name);
-                Connection::open(path)
+                restrict_to_owner(path, db_name)?;
+                Ok(Connection::open(path.join(db_name))?)
             }
             #[cfg(any(test, feature = "test-utils"))]
-            Self::Memory(_) => Connection::open_with_flags(
+            Self::Memory(_) => Ok(Connection::open_with_flags(
                 self.open_uri(),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
                     | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
                     | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-            ),
+            )?),
         }
     }
 
@@ -106,9 +114,13 @@ impl DBStorage {
     /// neither `key` nor plaintext opens is an error, and is left as it is. The connection is
     /// never a plaintext one. In-memory test databases are not encrypted.
     pub fn open_keyed(&self, db_name: &str, key: &[u8; 32]) -> Result<Connection> {
-        let Self::File(dir) = self else {
-            return Ok(self.open(db_name)?);
+        let dir = match self {
+            Self::File(dir) => dir,
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::Memory(_) => return self.open(db_name),
         };
+        // Before the plaintext copy below, which takes the mode of the file it replaces.
+        restrict_to_owner(dir, db_name)?;
         let path = dir.join(db_name);
         let raw_key = Zeroizing::new(format!("x'{}'", key.to_lower_hex_string()));
         match open_with_raw_key(&path, &raw_key) {
@@ -138,7 +150,7 @@ impl DBStorage {
                 let full_p = self
                     .committed_salt_path(db_name)
                     .expect("file-backed storage should have a committed salt path");
-                fs::write(full_p, general_purpose::STANDARD.encode(salt))?;
+                write_owner_only(&full_p, general_purpose::STANDARD.encode(salt).as_bytes())?;
             }
             #[cfg(any(test, feature = "test-utils"))]
             Self::Memory(name) => {
@@ -214,10 +226,7 @@ impl DBStorage {
                 let staged = self
                     .staged_salt_path(db_name)
                     .expect("file-backed storage should have a staged salt path");
-                let mut staged_salt_file = fs::File::create(&staged)?;
-                staged_salt_file.write_all(general_purpose::STANDARD.encode(salt).as_bytes())?;
-                staged_salt_file.sync_all()?;
-                Ok(())
+                write_owner_only(&staged, general_purpose::STANDARD.encode(salt).as_bytes())
             }
             #[cfg(any(test, feature = "test-utils"))]
             Self::Memory(name) => {
@@ -286,6 +295,108 @@ impl DBStorage {
             }
         }
     }
+}
+
+/// Makes `dir` and the files of the database `db_name` in it owner-only, 0700 and 0600, as they
+/// hold the encrypted seed and keys and the salt of their key (SR-65). The database file is
+/// created here if it is missing, as `SQLite` would create it with the process umask; its
+/// journals get its mode from `SQLite`. A file that an earlier version left readable by others
+/// is tightened, and so is `dir`, whatever directory it is, each change with a warning that names
+/// the path and both modes. The modes follow symlinks, so a symlinked wallet directory has its
+/// target tightened. A mode that cannot be set (a file of another user, a filesystem without
+/// modes, or one that accepts the change and keeps its own mode) is
+/// [`PersistenceError::OwnerOnly`] with its path, and the wallet does not open.
+#[cfg(unix)]
+fn restrict_to_owner(dir: &Path, db_name: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let failed = |path: &Path, mode: u32| {
+        let path = path.to_owned();
+        move |source| PersistenceError::OwnerOnly { path, mode, source }
+    };
+    let set_mode = |path: &Path, permissions| fs::set_permissions(path, permissions);
+    tighten(dir, 0o700, set_mode)?;
+    let db = dir.join(db_name);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&db)
+    {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(failed(&db, 0o600)(e));
+        }
+        _ => {}
+    }
+    // A journal takes the database's mode when SQLite creates it, so only one left from an
+    // earlier version, made while the database was readable by others, needs this. The wallet
+    // does not use WAL mode, but WAL is a setting stored in the file, which another SQLite tool
+    // may have set, so its `-wal` and `-shm` are tightened too.
+    for suffix in ["", "-journal", "-wal", "-shm", ".salt", ".salt.new"] {
+        tighten(&dir.join(format!("{db_name}{suffix}")), 0o600, set_mode)?;
+    }
+    Ok(())
+}
+
+/// Gives `path` the `mode` by `set_mode` unless it is missing or has it, and reads the mode back:
+/// some filesystems accept a mode change and keep their fixed mode (CIFS without Unix extensions,
+/// vfat). The warning comes only after the read-back shows the change.
+#[cfg(unix)]
+fn tighten(
+    path: &Path,
+    mode: u32,
+    set_mode: impl Fn(&Path, fs::Permissions) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let failed = |source| PersistenceError::OwnerOnly {
+        path: path.to_owned(),
+        mode,
+        source,
+    };
+    let mode_of = |meta: fs::Metadata| meta.permissions().mode() & 0o777;
+    let old = match fs::metadata(path) {
+        Ok(meta) => mode_of(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(failed(e)),
+    };
+    if old == mode {
+        return Ok(());
+    }
+    set_mode(path, fs::Permissions::from_mode(mode)).map_err(failed)?;
+    let new = fs::metadata(path).map(mode_of).map_err(failed)?;
+    if new != mode {
+        let kept = format!("the filesystem kept mode {new:o}");
+        return Err(failed(std::io::Error::other(kept)));
+    }
+    // Only on a change, so that an operator learns why a mode they set is gone.
+    tracing::warn!(
+        path = %path.display(),
+        "Made a wallet path owner-only: mode {old:o} is now {mode:o}."
+    );
+    Ok(())
+}
+
+/// Changes nothing: off Unix the wallet files have the access that the ACL of their directory
+/// gives, which the daemon does not check (SR-65 is Unix only).
+#[cfg(not(unix))]
+fn restrict_to_owner(_dir: &Path, _db_name: &str) -> Result<()> {
+    Ok(())
+}
+
+/// Writes `contents` to `path`, synced, in a file that is owner-only before it holds them.
+fn write_owner_only(path: &Path, contents: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path)?;
+    // The mode above applies only to a file this call creates.
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// A connection to `path` with `raw_key`, checked to decrypt the file.
@@ -468,7 +579,7 @@ impl BMPWalletPersister for Connection {
     type DB = Self;
 
     fn new(db_location: DBStorage, db_name: &str) -> Result<Self::DB> {
-        Ok(db_location.open(db_name)?)
+        db_location.open(db_name)
     }
 
     fn persist_staged_changes(db: &mut Self::DB, cs: &ChangeSet) -> Result<()> {
@@ -690,6 +801,34 @@ impl BMPWalletPersister for Connection {
             &format!("DELETE FROM {table} WHERE owner = :owner"),
             named_params! { ":owner": owner },
         )?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// SR-65: a filesystem that accepts a mode change and keeps its own mode leaves the file
+    /// readable by others, so the wallet does not open. A test cannot mount such a filesystem
+    /// without root, so the mode change here does nothing instead.
+    #[test]
+    fn a_mode_the_filesystem_does_not_keep_is_an_error_naming_the_path() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wallet.db3");
+        fs::write(&path, b"")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let error = tighten(&path, 0o600, |_, _| Ok(())).expect_err("the mode did not take");
+        assert!(
+            matches!(&error, PersistenceError::OwnerOnly { path: p, mode: 0o600, .. } if *p == path),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("kept mode 644"), "{error}");
+
+        tighten(&path, 0o600, |p, m| fs::set_permissions(p, m))?;
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         Ok(())
     }
 }

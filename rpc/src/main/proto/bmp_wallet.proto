@@ -60,8 +60,14 @@ service Wallet {
     rpc ListTransactions (ListTransactionsRequest) returns (ListTransactionsResponse);
     rpc ListUtxos (ListUtxosRequest) returns (ListUtxosResponse);
     // Builds, signs and broadcasts a payment. `passphrase` must be the wallet password
-    // (PERMISSION_DENIED otherwise). If broadcasting fails, the transaction stays recorded in
-    // the wallet; its id is in the `x-broadcast-failed-txid` response metadata.
+    // (PERMISSION_DENIED otherwise). The wallet records the payment before it broadcasts it, so
+    // that its coins count as spent. A payment the node refused is not recorded: its coins are
+    // as before (FAILED_PRECONDITION with reason BROADCAST_REJECTED, or UNAVAILABLE with
+    // CHAIN_BACKEND_UNAVAILABLE while the node starts up). A payment whose broadcast outcome is
+    // unknown stays recorded, as it may have reached the network (INTERNAL with reason
+    // BROADCAST_FAILED; use RebroadcastTransaction or AbandonTransaction). The txid is in the
+    // `x-broadcast-failed-txid` response metadata of both errors: the reason, not the metadata,
+    // tells whether the payment is recorded.
     rpc SendToAddress (SendToAddressRequest) returns (SendToAddressResponse);
     rpc RebroadcastTransaction (RebroadcastTransactionRequest) returns (RebroadcastTransactionResponse);
     // Local only: does not cancel the transaction, which may still confirm.

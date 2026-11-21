@@ -114,6 +114,26 @@ impl TradeChainStatus {
     pub fn spend(&self, class: SpendClass) -> Option<&SpendStatus> {
         self.spends.iter().find(|s| s.class == class)
     }
+
+    /// Whether no Warning Tx of the trade can confirm any more: a spend of BP or SP that ends
+    /// every Warning obligation is final (ADR-0005 D2, retirement; ADR-0001 D4, terminal spends),
+    /// and nothing puts that in doubt, as any alert does. It is the payout arm of the chain
+    /// driver's `reserve_release_due` without the own Warning Tx, whose escrow still needs an
+    /// answer. A conflicted deposit spends a deposit input, never BP or SP, so it does not count.
+    /// Only a reorg deeper than [`FINAL_DEPTH`] undoes the spend, with an alert. The outbox and
+    /// reorg alerts live in memory only, so a restart can turn it from false to true, and a sync
+    /// publishes the status before its resubmission adds an outbox alert.
+    pub fn warning_obligations_ended(&self) -> bool {
+        self.alerts.is_empty()
+            && self.spends.iter().any(|s| {
+                matches!(
+                    s.watched,
+                    WatchedOutput::BuyerPayout | WatchedOutput::SellerPayout
+                ) && s.confirmations >= FINAL_DEPTH
+                    && s.class != SpendClass::DepositConflicted
+                    && s.class.ends_warning_obligations()
+            })
+    }
 }
 
 /// A spend of a trade's output, reported once per spending tx and block.

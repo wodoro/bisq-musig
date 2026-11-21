@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use bdk_bitcoind_rpc::bitcoincore_rpc::json::{CreateRawTransactionInput, SignRawTransactionInput};
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Client, RpcApi as _};
 use bdk_wallet::bitcoin::transaction::Version;
-use bdk_wallet::bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, Transaction};
+use bdk_wallet::bitcoin::{Amount, FeeRate, OutPoint, ScriptBuf, Transaction, Witness};
 use bdk_wallet::serde_json::{Value, json};
 use chain::observe::{
     BroadcastOutcome, Broadcaster as _, ChainSource as _, ChainWatcher, Submission, Watch,
@@ -367,6 +367,74 @@ async fn a_parent_below_the_dynamic_mempool_minimum_goes_out_with_a_child() -> R
         chain.submit(&package).await,
         BroadcastOutcome::Accepted,
         "with a child"
+    );
+    Ok(())
+}
+
+/// The node's answer to `sendrawtransaction`, the call of the wallet's payment broadcast: `None`
+/// when it answered the txid as sent, else its RPC error code.
+fn send_raw(client: &Client, tx: &Transaction) -> Result<Option<i32>> {
+    use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
+    use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
+    match client.send_raw_transaction(tx) {
+        Ok(txid) => {
+            anyhow::ensure!(txid == tx.compute_txid(), "the node answered another txid");
+            Ok(None)
+        }
+        Err(CoreError::JsonRpc(JsonRpcError::Rpc(error))) => Ok(Some(error.code)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_txid_is_answered_from_the_utxo_set_and_the_mempool_before_the_tx_is_checked()
+-> Result<()> {
+    // The limits of the payment refusal rule of ADR-0005 D8, against the node: a tx whose txid is
+    // in the mempool is answered as sent, whatever its witness; one in a block with an unspent
+    // output is -27; one in a block with every output spent is -25, as for missing inputs.
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let (mut env, client, _chain) = setup()?;
+    let (coin, value) = mature_coin(&client)?;
+    let payment = signed_tx(&client, &[coin], &[value - Amount::from_sat(1_000)])?;
+    // The same txid with a signature that does not verify, as the witness is not in the txid.
+    let mut other_witness = payment.clone();
+    let mut items = other_witness.input[0].witness.to_vec();
+    let signature = items
+        .first_mut()
+        .and_then(|item| item.last_mut())
+        .context("no signature")?;
+    *signature ^= 0x80;
+    other_witness.input[0].witness = Witness::from_slice(&items);
+    assert_eq!(other_witness.compute_txid(), payment.compute_txid());
+    assert_ne!(other_witness, payment);
+
+    assert_eq!(
+        send_raw(&client, &other_witness)?,
+        Some(-26),
+        "refused alone"
+    );
+    assert_eq!(send_raw(&client, &payment)?, None, "accepted");
+    assert_eq!(send_raw(&client, &payment)?, None, "in the mempool");
+    assert_eq!(
+        send_raw(&client, &other_witness)?,
+        None,
+        "in the mempool, with another witness"
+    );
+
+    env.mine_block()?;
+    assert_eq!(send_raw(&client, &payment)?, Some(-27), "an unspent output");
+
+    let spend = signed_tx(
+        &client,
+        &[output_of(&payment, value - Amount::from_sat(1_000))?],
+        &[value - Amount::from_sat(2_000)],
+    )?;
+    assert_eq!(send_raw(&client, &spend)?, None);
+    env.mine_block()?;
+    assert_eq!(
+        send_raw(&client, &payment)?,
+        Some(-25),
+        "every output spent"
     );
     Ok(())
 }

@@ -41,11 +41,10 @@ pub(crate) enum Step {
     BumpFee(i32, u64),
 }
 
-/// The three ways to close a trade; whether another may follow is the state machine's answer.
+/// The two ways to close a trade; whether another may follow is the state machine's answer.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum CloseBranch {
     PeerShare,
-    SuppliedSwapTx,
     Forced,
 }
 
@@ -124,21 +123,16 @@ impl StepRequest for SwapTxSignatureRequest {
 }
 
 impl StepRequest for CloseTradeRequest {
-    /// The branch is the first of peer share, supplied Swap Tx and neither (forced) that the
-    /// request has, as in the handler; it uses its own field and the Penalty Tx fee rate.
+    /// The branch is peer share if the request has one, else forced, as in the handler; it uses
+    /// its own field and the Penalty Tx fee rate. A request with a Swap Tx is refused before the
+    /// lookup (SR-21).
     fn step(&self) -> (Step, sha256::Hash) {
-        let (branch, used) = if self.my_output_peers_prv_key_share.is_some() {
-            let used = Self {
-                swap_tx: None,
-                ..self.clone()
-            };
-            (CloseBranch::PeerShare, used)
-        } else if self.swap_tx.is_some() {
-            (CloseBranch::SuppliedSwapTx, self.clone())
+        let branch = if self.my_output_peers_prv_key_share.is_some() {
+            CloseBranch::PeerShare
         } else {
-            (CloseBranch::Forced, self.clone())
+            CloseBranch::Forced
         };
-        (Step::CloseTrade(branch), digest(&used))
+        (Step::CloseTrade(branch), digest(self))
     }
 }
 
@@ -456,17 +450,10 @@ mod tests {
                 penalty_tx_fee_rate: fee_rate,
             };
         let (peer_share, _) = close(Some(1), None, None).step();
-        let (supplied, _) = close(None, Some(1), None).step();
         let (forced, _) = close(None, None, None).step();
         assert_eq!(peer_share, Step::CloseTrade(CloseBranch::PeerShare));
-        assert_eq!(supplied, Step::CloseTrade(CloseBranch::SuppliedSwapTx));
         assert_eq!(forced, Step::CloseTrade(CloseBranch::Forced));
 
-        // The handler ignores a Swap Tx next to a peer share, and so does the step.
-        assert_eq!(
-            close(Some(1), None, None).step(),
-            close(Some(1), Some(2), None).step()
-        );
         assert_ne!(
             close(Some(1), None, None).step(),
             close(Some(2), None, None).step()

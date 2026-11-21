@@ -46,6 +46,23 @@ Every entry is Proposed (needs maintainer ratification). An ADR that names a com
 | ADR-0004 | A `degraded` trade still takes chain-driven closes (the buyer's close on a Swap Tx, the seller's keyless forced close) | D3 `degraded`, INV-0004-16 | 934fff4 |
 | ADR-0005 | Implementation of the seller's Swap Tx rule and the deposit deadline, with its provisional choices | D7, Implementation bullet | d07ea46 |
 | ADR-0005 | Deposit timeout residuals | Open point 15 | 8800b36 |
+| ADR-0005 | RW-07: the in-memory send outcome and INV-0005-11, the wallet record of trade txs as a display aid, the abandon guard (INV-0005-16), the payment path, and the effort decision on #186 and #235 | D8, Executable invariants, Open point 10 | 951fa49 |
+| ADR-0005 | SR-21: `CloseTradeRequest.swapTx` refused in every build | Implementation step 4 | 7b645f1 |
+| ADR-0001, ADR-0004, ADR-0008, ADR-0009 | SR-21: the passages on the client-supplied SwapTx match its refusal | ADR-0001 implementation step 5, ADR-0004 D7 table, ADR-0008 Context, ADR-0009 D4 table | 1e7c0ce |
+| ADR-0005 | RW-07: limits of the payment path's refusal rule (same txid, -25) | D8, payment path | d77a961 |
+| ADR-0005 | BT-40: bound and record of the maker's payload release | Open point 8 | 1c788e8 |
+| ADR-0005, ADR-0009 | BT-40: the maker's `PublishDepositTx` would be a rebroadcast at bisq2 HEAD and is not implemented | ADR-0005 D6 and Open point 8, ADR-0009 D4 table | 168e41f |
+| ADR-0004, ADR-0001 | BT-40: `TradeStatus.warningObligationsEnded`, the D6 table against `record_peers_warning`, client data retention | ADR-0004 D6, ADR-0001 D4 | 168e41f |
+| ADR-0004 | BT-40: residuals of a client that erases data on `warningObligationsEnded` (non-monotonic reading, reorg deeper than `FINAL_DEPTH`) | D6 implementation note | 73cc416, 580ca27 |
+| ADR-0009 | BT-02: Open point 13 binds any FSM that drives musigd | Open point 13 | 0c0752e; the scope document marked as to be added in 3538962, 3ab4148 |
+| ADR-0009 | SR-65: the owner-only wallet directory and files | D2, INV-0009-41 | cc7de6e |
+| ADR-0009 | Behaviour changes of `SendToAddress` and `CloseTrade`; field registry rows for `TradeStatus` field 10 and the kept `CloseTradeRequest` field 3 | D5 | 081a94d, 3538962 |
+| ADR-0008 | PM-01: effort decision on the BETA values, the date rule and release criteria 9 to 12 | Open point 1 | 770a3ec |
+| ADR-0005 | RW-07: the limits of the payment refusal rule as the harness node answers them in a test, the take-back of every other RPC error answer; the release case of the abandon guard; the bisq2 commit for "no client sends swapTx" | D8, INV-0005-16, Implementation step 4 | 42c11ae |
+| ADR-0004 | BT-40: the tested and the reasoned part of the daemon's answer after a deep reorg, and the named E2E tests | D6 implementation note | c34a948 |
+| ADR-0009 | SR-65: the mode change warning, the way forward when a mode cannot be set, the trust in a directory others could write; the -27 answer of `SendToAddress` and the bisq2 commit read | D2, D5 | 29bab92 |
+| ADR-0005 | RW-07: the bound of a payment take-back (a retry from other coins can pay twice) and the question of narrowing the take-back codes | D8, Open point 16 | 357eb25 |
+| ADR-0004 | BT-40: the Redirect reserve released at the same final spend, and the question of when to release it | D6 implementation note, Open point 13 | e1fb1dd |
 | ADR-0006 A1 | `PreviewCustomPayoutTx` and the RP-17 readjustment before the signature | Amendments | 53659a1 |
 | ADR-0006 A2 | D1 in the daemon: the states and chain conditions in which a signature is taken | Amendments | 53659a1 |
 | ADR-0006 A3 | D5 order and storage: verify, store, queue, send, then close | Amendments | 53659a1 |

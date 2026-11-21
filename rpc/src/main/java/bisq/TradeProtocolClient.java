@@ -345,15 +345,9 @@ public class TradeProtocolClient {
             System.out.println("Got reply: " + sellersCloseTradeResponse);
             // *********************************
 
-            // Buyer never got Message F from seller -- picks up Swap Tx from bitcoin network instead.
-
-            // *** BUYER CLOSES TRADE ***
-            var buyersCloseTradeResponse = stub.closeTrade(CloseTradeRequest.newBuilder()
-                    .setTradeId(buyerTradeId)
-                    .setSwapTx(sellersCloseTradeResponse.getSwapTx())
-                    .build());
-            System.out.println("Got reply: " + buyersCloseTradeResponse);
-            // **************************
+            // Buyer never got Message F from seller. Its daemon's chain engine sees the Swap Tx in a
+            // block and closes the buyer's trade itself: a CloseTrade with the Swap Tx is refused
+            // with INVALID_ARGUMENT (SR-21).
         }
     }
 

@@ -16,7 +16,6 @@ use chain::ChainApiError;
 use chain::observe::Submission;
 use prost::Message as _;
 use thiserror::Error;
-use wallet::persisted::DBStorage;
 use zeroize::Zeroizing;
 
 use crate::chain_engine::{Outbox, OutboxEntry};
@@ -120,7 +119,7 @@ impl TradeStore {
         restrict_dir(dir)?;
         let path = dir.join(STORE_FILE);
         create_private_file(&path)?;
-        let conn = DBStorage::File(dir.to_path_buf()).open(STORE_FILE)?;
+        let conn = Connection::open(&path)?;
         restrict_file(&path)?;
         Self::with_connection(conn, key)
     }

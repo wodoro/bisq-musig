@@ -49,7 +49,7 @@ mod tests {
     use crate::error::WalletErrorKind;
     use crate::error::WalletErrorKind::InvalidUTXO;
     use crate::password::Password;
-    use crate::persisted::{BMPWalletPersister as _, DBStorage};
+    use crate::persisted::{BMPWalletPersister as _, DBStorage, PersistenceError};
     use crate::protocol_wallet_api::ProtocolWalletApi as _;
     use crate::test_utils::{
         MemDbHandle, MockedBDKElectrum, MockedBDKElectrumWithCoinbase,
@@ -2294,6 +2294,141 @@ mod tests {
         Ok(())
     }
 
+    /// The mode of `path` and of every entry in it, by name ("." for `path` itself).
+    #[cfg(unix)]
+    fn modes_in(path: &std::path::Path) -> anyhow::Result<BTreeSet<(String, u32)>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &std::path::Path| -> std::io::Result<u32> {
+            Ok(std::fs::metadata(p)?.permissions().mode() & 0o777)
+        };
+        let mut modes = BTreeSet::from([(".".to_owned(), mode(path)?)]);
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            modes.insert((
+                entry.file_name().to_string_lossy().into_owned(),
+                mode(&entry.path())?,
+            ));
+        }
+        Ok(modes)
+    }
+
+    #[cfg(unix)]
+    fn assert_owner_only(dir: &std::path::Path) -> anyhow::Result<()> {
+        let modes = modes_in(dir)?;
+        assert!(modes.len() > 3, "the wallet's files are there: {modes:?}");
+        for (name, mode) in &modes {
+            let expected = if name == "." { 0o700 } else { 0o600 };
+            assert_eq!(*mode, expected, "{name} in {modes:?}");
+        }
+        Ok(())
+    }
+
+    /// SR-65: the wallet's directory and files hold its encrypted seed and keys and the salt of
+    /// their key, so no other local user may read them. New files are created owner-only, and
+    /// files an earlier version left readable are tightened when the wallet opens.
+    #[cfg(unix)]
+    #[test]
+    fn wallet_files_are_owner_only_when_created_and_tightened_when_opened() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let set_mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        };
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("wallet");
+        // As `create_dir_all` leaves it with the usual umask of 022.
+        std::fs::create_dir(&dir)?;
+        set_mode(&dir, 0o755)?;
+        let storage = DBStorage::from(dir.as_path());
+        let fresh: Password = "Fresh#2024".parse()?;
+        let mut wallet = BMPWallet::new(storage.clone(), &test_password(), Network::Regtest)?;
+        wallet.import_private_key(new_private_key(), None)?;
+        wallet.change_password(&test_password(), &fresh)?;
+        drop(wallet);
+        assert_owner_only(&dir)?;
+
+        // As an earlier version left them, with a staged salt of an interrupted password change.
+        let staged = storage
+            .staged_salt_path(BMPWallet::DB_NAME)
+            .expect("a file storage");
+        std::fs::write(&staged, "stale")?;
+        for entry in std::fs::read_dir(&dir)? {
+            set_mode(&entry?.path(), 0o644)?;
+        }
+        set_mode(&dir, 0o755)?;
+        let wallet = BMPWallet::load_wallet(storage.clone(), Network::Regtest, &fresh)?;
+        assert_eq!(wallet.imported_keys().len(), 1, "every database was opened");
+        assert_owner_only(&dir)?;
+
+        // A staged salt written over a readable file is owner-only before it holds the salt.
+        std::fs::write(&staged, "stale")?;
+        set_mode(&staged, 0o644)?;
+        storage.write_staged_salt(BMPWallet::DB_NAME, &[7; 16])?;
+        assert_owner_only(&dir)?;
+        Ok(())
+    }
+
+    /// SR-65: a wallet file that cannot be made owner-only keeps the wallet closed, and the error
+    /// names the file, so that the operator can fix its owner or the directory. Of the three
+    /// sources of [`PersistenceError::OwnerOnly`] this reaches the create of the database file;
+    /// a refused mode change needs a file of another user, which a test cannot make.
+    #[cfg(unix)]
+    #[test]
+    fn a_wallet_file_that_cannot_be_made_owner_only_is_an_error_naming_it() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        // A file where the wallet directory should be, so no database can be created in it.
+        let not_a_dir = root.path().join("wallet");
+        std::fs::write(&not_a_dir, b"")?;
+        let error = DBStorage::from(not_a_dir.as_path())
+            .open(BMPWallet::DB_NAME)
+            .expect_err("no database in a file");
+        let db = not_a_dir.join(BMPWallet::DB_NAME);
+        assert!(
+            matches!(&error, PersistenceError::OwnerOnly { path, mode: 0o600, .. } if *path == db),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(&format!("{db:?}")), "{error}");
+        Ok(())
+    }
+
+    /// SR-65 with RW-19: a plaintext imported-key database that an earlier version left readable
+    /// by others is encrypted into an owner-only file, as the wallet tightens it before the
+    /// encrypted copy takes its mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_readable_plaintext_database_is_encrypted_into_an_owner_only_file() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("wallet");
+        std::fs::create_dir(&dir)?;
+        let storage = DBStorage::from(dir.as_path());
+        let mut wallet = BMPWallet::new(storage.clone(), &test_password(), Network::Regtest)?;
+        let key = new_private_key();
+        wallet.import_private_key(key, None)?;
+        wallet.persist()?;
+        drop(wallet);
+        let imported = ImportedKey::new(key, None)?;
+        let db_path = dir.join(format!("bmp_{}.db3", imported.internal_key()));
+        std::fs::remove_file(&db_path)?;
+        {
+            let mut db = Connection::open(&db_path)?;
+            let mut sub = bdk_wallet::Wallet::create_single(imported.descriptor().to_string())
+                .network(Network::Regtest)
+                .create_wallet(&mut db)?;
+            sub.reveal_next_address(KeychainKind::External);
+            sub.persist(&mut db)?;
+        }
+        let plaintext = |path: &std::path::Path| -> std::io::Result<bool> {
+            Ok(std::fs::read(path)?.starts_with(b"SQLite format 3"))
+        };
+        assert!(plaintext(&db_path)?);
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644))?;
+        let loaded = BMPWallet::load_wallet(storage, Network::Regtest, &test_password())?;
+        assert_eq!(loaded.imported_keys(), vec![imported]);
+        drop(loaded);
+        assert!(!plaintext(&db_path)?, "encrypted on load");
+        assert_owner_only(&dir)
+    }
+
     // --- address reservation for trades (ADR-0003 D4 (a)) -----------------------------------
 
     fn external_index(wallet: &BMPWallet, address: &Address) -> u32 {
@@ -3325,11 +3460,15 @@ mod tests {
 
         let addresses = wallet.list_wallet_addresses();
         assert!(
-            addresses.iter().any(|info| info.address == external.address),
+            addresses
+                .iter()
+                .any(|info| info.address == external.address),
             "missing external address"
         );
         assert!(
-            addresses.iter().any(|info| info.address == internal.address),
+            addresses
+                .iter()
+                .any(|info| info.address == internal.address),
             "missing change address"
         );
         assert_eq!(addresses.len(), 2, "one per keychain so far: {addresses:?}");
@@ -3901,6 +4040,190 @@ mod tests {
         assert_eq!(wallet.abandon_transaction(txid)?, vec![txid]);
         assert_gone(&wallet, &[txid]);
         assert_eq!(wallet.abandon_transaction(txid)?, Vec::<Txid>::new());
+        Ok(())
+    }
+
+    /// The wallet's coins, by outpoint.
+    fn coins(wallet: &BMPWallet) -> Vec<OutPoint> {
+        wallet
+            .list_utxos()
+            .iter()
+            .map(|u| OutPoint::new(u.tx_id, u.vout))
+            .collect()
+    }
+
+    /// Records a tx that spends `inputs` and pays 1,000 sat to a new address of `wallet`, as a
+    /// trade tx or a CPFP child is recorded once handed out for broadcast.
+    fn record_spend_of(wallet: &mut BMPWallet, inputs: &[OutPoint]) -> anyhow::Result<Txid> {
+        let to = wallet.get_new_address()?.address;
+        let tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: inputs
+                .iter()
+                .map(|previous_output| bdk_wallet::bitcoin::TxIn {
+                    previous_output: *previous_output,
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![bdk_wallet::bitcoin::TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: to.script_pubkey(),
+            }],
+        };
+        wallet.record_unconfirmed_tx(&tx)?;
+        Ok(tx.compute_txid())
+    }
+
+    fn assert_held(result: &Result<Vec<Txid>, WalletErrorKind>, by: Txid) {
+        assert!(
+            matches!(result, Err(WalletErrorKind::TransactionHeldByTrade(id)) if *id == by),
+            "{result:?}"
+        );
+    }
+
+    /// INV-0005-16 (RW-07): a tx that spends a coin a trade holds is not abandoned, whether the
+    /// coin is reserved (the Redirect reserve) or only locked (a deposit input at HEAD), and the
+    /// wallet and its database stay as they were.
+    #[tokio::test]
+    async fn abandon_refuses_a_tx_that_spends_a_coin_a_trade_holds_and_changes_nothing()
+    -> anyhow::Result<()> {
+        for reserved in [true, false] {
+            let (mem_storage, mut wallet) = funded_wallet().await?;
+            let [coin] = coins(&wallet)[..] else {
+                panic!("one funded coin");
+            };
+            if reserved {
+                wallet.reserve_utxos("trade", &[coin])?;
+            } else {
+                wallet.lock_utxo(coin)?;
+            }
+            let txid = record_spend_of(&mut wallet, &[coin])?;
+            let before = txid_set(&wallet);
+            assert!(before.contains(&txid));
+
+            assert_held(&wallet.abandon_transaction(txid), txid);
+            assert_eq!(txid_set(&wallet), before, "reserved: {reserved}");
+            let wallet = reload(&mem_storage, wallet)?;
+            assert_eq!(txid_set(&wallet), before, "reserved: {reserved}, reloaded");
+        }
+        Ok(())
+    }
+
+    /// INV-0005-16: the guard holds only while a trade holds the coin. Once the trade released
+    /// its reservation or its lock (RW-02 for a dropped deposit, the daemon's start for a stray
+    /// lock), the tx is abandoned like any other.
+    #[tokio::test]
+    async fn abandon_takes_a_tx_whose_coin_the_trade_released() -> anyhow::Result<()> {
+        for reserved in [true, false] {
+            let (_mem_storage, mut wallet) = funded_wallet().await?;
+            let [coin] = coins(&wallet)[..] else {
+                panic!("one funded coin");
+            };
+            if reserved {
+                wallet.reserve_utxos("trade", &[coin])?;
+            } else {
+                wallet.lock_utxo(coin)?;
+            }
+            let txid = record_spend_of(&mut wallet, &[coin])?;
+            assert_held(&wallet.abandon_transaction(txid), txid);
+            if reserved {
+                assert_eq!(wallet.release_utxos("trade")?, vec![coin]);
+            } else {
+                wallet.unlock_utxo(coin)?;
+            }
+            assert_eq!(
+                wallet.abandon_transaction(txid)?,
+                vec![txid],
+                "reserved: {reserved}"
+            );
+            assert_gone(&wallet, &[txid]);
+        }
+        Ok(())
+    }
+
+    /// INV-0005-16: a CPFP child pays from a locked coin, so it is refused, and so is the
+    /// payment it spends from, whose abandon would take the child along.
+    #[tokio::test]
+    async fn abandon_refuses_a_child_on_a_locked_coin_and_a_payment_with_such_a_descendant()
+    -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet) = wallet_with_imported_key().await?;
+        let [locked, _] = coins(&wallet)[..] else {
+            panic!("two funded coins");
+        };
+        wallet.lock_utxo(locked)?;
+        let payment = wallet.send_to_address(&payee(), Amount::from_sat(10_000), FEE_RATE)?;
+        let payment = payment.compute_txid();
+        let change = coins(&wallet)
+            .into_iter()
+            .find(|coin| coin.txid == payment)
+            .expect("the payment's change");
+        let child = record_spend_of(&mut wallet, &[change, locked])?;
+        let before = txid_set(&wallet);
+
+        assert_held(&wallet.abandon_transaction(child), child);
+        assert_held(&wallet.abandon_transaction(payment), child);
+        assert_eq!(txid_set(&wallet), before);
+        Ok(())
+    }
+
+    /// The guard looks at the inputs only: a payment with its descendants abandons as before
+    /// next to a held coin it does not spend, and so does a tx that spends no coin of the
+    /// wallet, such as a closing tx that spends only the escrow output. That narrowness is the
+    /// documented one (ADR-0005 D8): the outbox, not the wallet, keeps resubmitting such a tx.
+    #[tokio::test]
+    async fn abandon_still_takes_a_payment_next_to_a_held_coin_and_an_escrow_only_spend()
+    -> anyhow::Result<()> {
+        let (_mem_storage, mut wallet) = wallet_with_imported_key().await?;
+        let [held, _] = coins(&wallet)[..] else {
+            panic!("two funded coins");
+        };
+        wallet.reserve_utxos("trade", &[held])?;
+        let payment = wallet.send_to_address(&payee(), Amount::from_sat(10_000), FEE_RATE)?;
+        let payment = payment.compute_txid();
+        let change = coins(&wallet)
+            .into_iter()
+            .find(|coin| coin.txid == payment)
+            .expect("the payment's change");
+        let child = record_spend_of(&mut wallet, &[change])?;
+        let abandoned: BTreeSet<_> = wallet.abandon_transaction(payment)?.into_iter().collect();
+        assert_eq!(abandoned, BTreeSet::from([payment, child]));
+        assert_gone(&wallet, &[payment, child]);
+
+        let escrow = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+        let closing = record_spend_of(&mut wallet, &[escrow])?;
+        assert_eq!(wallet.abandon_transaction(closing)?, vec![closing]);
+        assert_gone(&wallet, &[closing]);
+        Ok(())
+    }
+
+    /// A tx recorded again after an abandon is pending again, even with a `last_seen` that the
+    /// eviction did not pass (RW-07): a refused payment that is retried unchanged, or recorded
+    /// again because its eviction could not be saved, must not stay evicted while it is sent.
+    #[tokio::test]
+    async fn a_tx_recorded_again_after_its_abandon_is_pending_again() -> anyhow::Result<()> {
+        let (mem_storage, mut wallet) = funded_wallet().await?;
+        let tx = wallet.send_to_address(&payee(), Amount::from_sat(60_000_000), FEE_RATE)?;
+        let txid = tx.compute_txid();
+        // A last_seen ahead of the clock makes the eviction later than any stamp of now.
+        let last_seen = std::time::UNIX_EPOCH.elapsed()?.as_secs() + 86_400;
+        wallet
+            .sync_all(&MockedBDKElectrumWithSeenTx {
+                tx: tx.clone(),
+                last_seen,
+            })
+            .await?;
+        assert_eq!(wallet.abandon_transaction(txid)?, vec![txid]);
+        assert_gone(&wallet, &[txid]);
+
+        wallet.record_unconfirmed_tx(&tx)?;
+        assert!(txid_set(&wallet).contains(&txid));
+        assert!(
+            !coins(&wallet).contains(&tx.input[0].previous_output),
+            "its input is spent again"
+        );
+        let wallet = reload(&mem_storage, wallet)?;
+        assert!(txid_set(&wallet).contains(&txid), "reloaded");
         Ok(())
     }
 

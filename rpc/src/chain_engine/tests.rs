@@ -1319,3 +1319,230 @@ async fn a_queued_tx_that_a_reorg_takes_out_is_resubmitted_until_it_is_final() {
     assert!(!f.engine.is_queued(txid), "final: out of the outbox");
     assert_eq!(f.chain.submissions().len(), 2);
 }
+
+#[tokio::test]
+async fn a_queued_version_whose_twin_the_node_took_goes_on_as_sent_until_it_is_invalid() {
+    // INV-0005-11, the witness window of ADR-0005 D8, for a deposit entry and a closing-tx
+    // entry: the outbox holds version A, the node took version B with the same txid and other
+    // witnesses, and the daemon stopped before the requeue. While B is in the mempool, A's
+    // resubmission is answered as already there: a send, with no alert. Once B left the mempool
+    // and A is refused as invalid, the entry is dropped, with an alert that lasts until a block
+    // holds the txid. That drop is accepted for both (ADR-0005 D8): a deposit is published
+    // again by the client with B, which queues B; a closing tx has one stored version that the
+    // daemon signed, so its twins do not arise, and an invalid one could never be mined.
+    let twins = |base: Transaction| {
+        let mut a = base;
+        let mut b = a.clone();
+        a.input[0].witness = Witness::from_slice(&[[1u8; 64]]);
+        b.input[0].witness = Witness::from_slice(&[[2u8; 64]]);
+        assert_eq!(a.compute_txid(), b.compute_txid());
+        (a, b)
+    };
+    for closing in [false, true] {
+        let f = fixture(Party::Seller);
+        f.engine.track(TRADE, f.trade.clone());
+        let (a, b) = if closing {
+            f.chain.mine_with(vec![f.deposit.clone()]);
+            twins(tx(&[f.trade.seller_payout], 70, false))
+        } else {
+            twins(f.deposit.clone())
+        };
+        let txid = a.compute_txid();
+        let entry = OutboxEntry {
+            trade_id: TRADE.to_owned(),
+            submission: Submission::Single(a),
+            parent_fee_rate: None,
+            package_fee: None,
+        };
+        f.engine.enqueue(&entry).unwrap();
+        assert_eq!(
+            f.chain.submit(&Submission::Single(b)).await,
+            BroadcastOutcome::Accepted
+        );
+
+        let s = status(&f).await;
+        assert!(f.engine.is_queued(txid), "closing {closing}: as sent");
+        assert_eq!(f.engine.last_send(txid), Some(SendOutcome::Sent));
+        assert_eq!(s.alerts, Vec::<String>::new(), "closing {closing}");
+
+        assert!(f.chain.evict(txid));
+        f.chain
+            .script_outcome(Some(BroadcastOutcome::Invalid("bad witness".to_owned())));
+        f.chain.mine();
+        let s = status(&f).await;
+        f.chain.script_outcome(None);
+        assert!(!f.engine.is_queued(txid), "closing {closing}: dropped");
+        let dropped = txid.to_string();
+        assert!(
+            s.alerts.iter().any(|a| a.contains(&dropped)),
+            "closing {closing}: {:?}",
+            s.alerts
+        );
+    }
+}
+
+/// A status at `confirmations` of one spend of `watched` classed `class`, with `alerts`.
+fn status_with(
+    watched: WatchedOutput,
+    class: SpendClass,
+    confirmations: u32,
+    alerts: &[&str],
+) -> TradeChainStatus {
+    let spend = tx(
+        &[OutPoint::new(Txid::from_byte_array([2; 32]), 0)],
+        70,
+        true,
+    );
+    TradeChainStatus {
+        revision: 1,
+        tip_height: 200,
+        deposit: TxChainStatus {
+            txid: Txid::from_byte_array([1; 32]),
+            confirmations: 20,
+            block_height: Some(181),
+        },
+        spends: vec![SpendStatus {
+            watched,
+            class,
+            txid: spend.compute_txid(),
+            tx: Arc::new(spend),
+            confirmations,
+            block: BlockRef {
+                height: 201 - confirmations,
+                hash: bdk_wallet::bitcoin::BlockHash::all_zeros(),
+            },
+        }],
+        alerts: alerts.iter().map(|&alert| alert.to_owned()).collect(),
+    }
+}
+
+#[test]
+fn warning_obligations_end_with_a_final_terminal_spend_of_a_payout_only() {
+    // BT-40 (i): the payout arm of `reserve_release_due` without the own Warning Tx.
+    use Party::{Buyer, Seller};
+    use WatchedOutput::{BuyerPayout, DepositInput, Escrow, SellerPayout};
+    let terminal = [
+        SpendClass::Swap,
+        SpendClass::PayoutSweep(Buyer),
+        SpendClass::PayoutSweep(Seller),
+        SpendClass::CustomPayout,
+    ];
+    for class in terminal {
+        for watched in [BuyerPayout, SellerPayout] {
+            let ended = |depth| status_with(watched, class, depth, &[]).warning_obligations_ended();
+            assert!(!ended(0), "{class:?} on {watched:?} in no block");
+            assert!(
+                !ended(FINAL_DEPTH - 1),
+                "{class:?} on {watched:?} not final"
+            );
+            assert!(ended(FINAL_DEPTH), "{class:?} on {watched:?} final");
+            assert!(ended(FINAL_DEPTH + 10), "{class:?} on {watched:?} deep");
+        }
+    }
+    let never = [
+        (BuyerPayout, SpendClass::Warning(Buyer)),
+        (SellerPayout, SpendClass::Warning(Seller)),
+        (BuyerPayout, SpendClass::Warning(Seller)),
+        (Escrow(Buyer), SpendClass::Redirect(Seller)),
+        (Escrow(Seller), SpendClass::Claim(Seller)),
+        (Escrow(Buyer), SpendClass::Penalty(Seller)),
+        (DepositInput, SpendClass::DepositConflicted),
+        // The classifier never puts it on a payout, so this pins the guard against a change.
+        (BuyerPayout, SpendClass::DepositConflicted),
+        (SellerPayout, SpendClass::DepositConflicted),
+        (DepositInput, SpendClass::Deposit),
+        (BuyerPayout, SpendClass::UnknownSpend),
+        (SellerPayout, SpendClass::UnknownSpend),
+    ];
+    for (watched, class) in never {
+        for depth in [0, FINAL_DEPTH - 1, FINAL_DEPTH, FINAL_DEPTH + 100] {
+            let status = status_with(watched, class, depth, &[]);
+            assert!(
+                !status.warning_obligations_ended(),
+                "{class:?} on {watched:?} at {depth}"
+            );
+        }
+    }
+    let mut none = status_with(BuyerPayout, SpendClass::Swap, FINAL_DEPTH, &[]);
+    none.spends.clear();
+    assert!(!none.warning_obligations_ended(), "no spends");
+}
+
+#[test]
+fn any_alert_keeps_the_warning_obligations_open() {
+    // BT-40 (ii) and, as a unit test, (xvii): the predicate takes no alert at all, so each kind
+    // the engine raises vetoes a final terminal spend. The deep reorg of (xvii) is a unit case
+    // here, as the reorged spend and its alert stand together only on a status the engine
+    // publishes between the reorg and the spend's next final block; the engine test below shows
+    // the reorg on the mock chain, and `deep_reorg_of_a_final_sweep` in `test_trade_e2e.rs` on
+    // regtest.
+    let outpoint = OutPoint::new(Txid::from_byte_array([3; 32]), 1);
+    let alerts = [
+        STALE_ALERT.to_owned(),
+        format!("a reorg deeper than {FINAL_DEPTH} blocks undid the final spend of {outpoint}"),
+        format!(
+            "unknown spend {} of {outpoint}",
+            Txid::from_byte_array([4; 32])
+        ),
+        "the peer's Warning Tx is on chain and not answered yet".to_owned(),
+        format!(
+            "tx {} is invalid and will not be mined",
+            Txid::from_byte_array([5; 32])
+        ),
+        format!(
+            "tx {} was handed to peers at the last {FINAL_DEPTH} blocks and is still in no block",
+            Txid::from_byte_array([6; 32])
+        ),
+    ];
+    for watched in [WatchedOutput::BuyerPayout, WatchedOutput::SellerPayout] {
+        assert!(
+            status_with(watched, SpendClass::Swap, FINAL_DEPTH, &[]).warning_obligations_ended()
+        );
+        for alert in &alerts {
+            let status = status_with(watched, SpendClass::Swap, FINAL_DEPTH, &[alert]);
+            assert!(!status.warning_obligations_ended(), "{alert}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_final_payout_sweep_ends_the_warning_obligations_until_an_alert_or_a_deep_reorg() {
+    // BT-40 (xvii) and the stale alert on the engine: the seller's key-path spend of SP is its
+    // payout sweep. It reads true once final, false while syncs fail (the stale alert), false
+    // after a reorg deeper than FINAL_DEPTH takes it out (the spend is gone and the reorg alert
+    // stands), and true again once a block holds it FINAL_DEPTH deep.
+    let f = fixture(Party::Seller);
+    f.engine.track(TRADE, f.trade.clone());
+    f.chain.mine_with(vec![f.deposit.clone()]);
+    let sweep = tx(&[f.trade.seller_payout], 60, true);
+    f.chain.mine_with(vec![sweep.clone()]);
+    f.chain.mine_blocks(FINAL_DEPTH - 2);
+    let ended = |s: TradeChainStatus| s.warning_obligations_ended();
+    assert!(!ended(status(&f).await), "FINAL_DEPTH - 1 deep");
+    f.chain.mine();
+    let s = status(&f).await;
+    assert_eq!(
+        s.spend(SpendClass::PayoutSweep(Party::Seller))
+            .map(|s| s.confirmations),
+        Some(FINAL_DEPTH)
+    );
+    assert!(ended(s), "final");
+    f.engine.mark_stale();
+    let stale = f.engine.subscribe(TRADE).borrow().clone().unwrap();
+    assert!(!ended(stale), "while the syncs fail");
+    assert!(ended(status(&f).await), "the next sync");
+
+    f.chain.disconnect(FINAL_DEPTH + 1);
+    let s = status(&f).await;
+    assert!(
+        s.alerts.iter().any(|a| a.contains("reorg deeper")),
+        "{:?}",
+        s.alerts
+    );
+    assert!(!ended(s), "the reorg alert");
+    f.chain.mine_with(vec![f.deposit.clone(), sweep]);
+    f.chain.mine_blocks(FINAL_DEPTH - 2);
+    assert!(!ended(status(&f).await), "not final again yet");
+    f.chain.mine();
+    assert!(ended(status(&f).await), "final again");
+}

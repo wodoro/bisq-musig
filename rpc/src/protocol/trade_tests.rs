@@ -1948,7 +1948,7 @@ fn a_peer_warning_is_answered_with_the_penalty_exactly_when_the_key_is_held() ->
 
 /// Collects the fields of every tracing event and span, at every level.
 #[derive(Clone, Default)]
-struct CapturedLog(Arc<std::sync::Mutex<String>>);
+pub(crate) struct CapturedLog(Arc<std::sync::Mutex<String>>);
 
 impl CapturedLog {
     /// The log of the whole test process. A scoped subscriber would miss events: tracing caches
@@ -1959,7 +1959,7 @@ impl CapturedLog {
     /// of tests on other threads land here too, which can only add matches, never hide one.
     // TODO(INV-0001-16): this covers the trade model only. The ADR asks for the four-role trade
     //  through the gRPC server with real wallets, so that what `handle_request` logs is checked.
-    fn global() -> &'static Self {
+    pub(crate) fn global() -> &'static Self {
         static LOG: std::sync::OnceLock<CapturedLog> = std::sync::OnceLock::new();
         LOG.get_or_init(|| {
             let log = Self::default();
@@ -1969,7 +1969,7 @@ impl CapturedLog {
         })
     }
 
-    fn contents(&self) -> String {
+    pub(crate) fn contents(&self) -> String {
         self.0.lock().expect("not poisoned").clone()
     }
 

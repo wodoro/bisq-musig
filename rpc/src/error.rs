@@ -376,6 +376,8 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         ) => Reason::IllegalState,
         // A coin of another trade: the request that asked for it cannot get it, whatever retries.
         W::AlreadyReserved(_) => Reason::IllegalState,
+        // A trade's tx, which the outbox may still resubmit: the same request fails again.
+        W::TransactionHeldByTrade(_) => Reason::IllegalState,
         W::NotTaprootAddress => Reason::InvalidRequest,
         W::MalformedPsbt | W::Signer(SignerError::MissingWitnessUtxo) => Reason::PeerPsbtInvalid,
         W::Persistence(_) => Reason::StoreFailure,

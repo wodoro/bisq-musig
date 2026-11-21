@@ -346,6 +346,20 @@ message TradeStatus {
   uint32 swapDueTip = 8;
   // The trader's signed Custom Payout Tx, once SignCustomPayoutTx signed it (ADR-0006).
   CustomPayoutStatus customPayout = 9;
+  // True only when the chain snapshot of the trade holds a spend of the buyer's or the seller's
+  // deposit payout that is at least FINAL_DEPTH (6) blocks deep and is a Swap Tx, a Custom
+  // Payout Tx or a key-path sweep of a payout, and the snapshot has no alert. No Warning Tx can
+  // then confirm, so the trade's closure cannot be replaced by a Warning path closure (ADR-0005
+  // D2 retirement, ADR-0001 D4 terminal spends). False while both payouts are unspent (a
+  // cooperative close puts nothing on chain), while a Warning Tx is on chain, without a
+  // snapshot (before the daemon's first sync), on a daemon without a chain engine, with any
+  // alert, and for a trade whose status is not "live". A true reading always rests on such a
+  // final spend, which only a reorg deeper than FINAL_DEPTH undoes, with an alert. The alerts
+  // are fail-closed, and those the daemon keeps in memory only (an outbox drop, a tx still in no
+  // block, a deep reorg) end at a restart: the field can read false until a restart and true
+  // after it, and true for a moment in the sync in which the spend turns final, before the
+  // resubmission drops a beaten tx with an alert. An older daemon does not send it: false.
+  bool warningObligationsEnded = 10;
 }
 
 message CustomPayoutStatus {
@@ -417,6 +431,9 @@ message SwapTxSignatureResponse {
 message CloseTradeRequest {
   string tradeId = 1;
   optional bytes myOutputPeersPrvKeyShare = 2;
+  // Refused in every build (SR-21): a request that sets it is INVALID_ARGUMENT with reason
+  // INVALID_REQUEST and changes nothing. The daemon reads the Swap Tx from the chain itself. The
+  // field stays so that such a request is refused, not read as a close without it.
   optional bytes swapTx = 3;
   optional uint64 penaltyTxFeeRate = 4;
 }

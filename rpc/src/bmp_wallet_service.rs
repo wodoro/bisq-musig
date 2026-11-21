@@ -236,7 +236,10 @@ pub trait BmpWalletService {
     ///
     /// `password` must be the wallet password; a wrong one fails with [`InvalidPassword`].
     /// `address` is tied to the wallet's network here, which is why it arrives unchecked.
-    /// If broadcasting fails, the payment stays recorded and the error is [`BroadcastFailed`].
+    /// The payment is recorded before it is broadcast. If the node definitely refused it, the
+    /// record is taken back and the error is [`BroadcastRejected`]. If the outcome is unknown,
+    /// or the take-back could not be saved, the payment stays recorded and the error is
+    /// [`BroadcastFailed`].
     async fn send_to_address(
         &self,
         password: &str,
@@ -576,7 +579,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         // load failure most likely means a wrong password was given, and creating a wallet
         // rewrites the Argon2 salt the existing database's key was derived from — which would
         // render that wallet, and any funds in it, permanently unrecoverable.
-        fs::create_dir_all(&self.wallet_dir)?;
+        create_wallet_dir(&self.wallet_dir)?;
         let db_path = self.db_path();
         let wallet = if db_path.exists() {
             let wallet = match BMPWallet::load_wallet(
@@ -635,7 +638,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         let mnemonic = Mnemonic::parse_normalized(&phrase).map_err(InvalidSeedWords)?;
         let password = Password::new(password)?;
 
-        fs::create_dir_all(&self.wallet_dir)?;
+        create_wallet_dir(&self.wallet_dir)?;
         // Refuses a directory that holds a wallet before writing to it.
         let wallet = BMPWallet::restore(
             self.wallet_dir.as_path().into(),
@@ -721,14 +724,18 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         // With the wallet lock released (RW-13), so syncs and trade calls go on while the node
         // answers. `transaction_broadcast` is a blocking network call, so it must not run
         // directly on an async worker thread.
-        let txid =
-            task::block_in_place(|| broadcaster.transaction_broadcast(&tx)).map_err(|source| {
-                BroadcastFailed {
-                    txid: tx.compute_txid(),
-                    source,
-                }
-            })?;
-        info!(%txid, "Broadcast wallet payment.");
+        let txid = tx.compute_txid();
+        match task::block_in_place(|| broadcaster.transaction_broadcast(&tx)) {
+            Ok(_) => info!(%txid, "Broadcast wallet payment."),
+            Err(e) if is_already_in_utxo_set(&e) => {
+                info!(%txid, "Wallet payment is already in the node's UTXO set.");
+            }
+            Err(source) if is_rejected_by_node(&source) => {
+                return Err(self.take_back_refused_payment(&tx, source).await);
+            }
+            // It may have reached the network, so it stays recorded.
+            Err(source) => return Err(BroadcastFailed { txid, source }.into()),
+        }
         Ok(txid)
     }
 
@@ -804,6 +811,46 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         let password = Password::check(password)?;
         let mnemonic = wallet.get_seed_phrase(&password)?;
         Ok(mnemonic.words().map(ToOwned::to_owned).collect())
+    }
+}
+
+impl<S: ChainDataSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
+    /// Takes back the record that `send_to_address` made of `tx` before the node refused it, so
+    /// that its coins count as unspent again (RW-07). The caller still holds `tx_operation`, so
+    /// no other payment spent the outputs of `tx` since; the wallet lock is taken afresh, and the
+    /// wallet's own eviction is used, not [`BmpWalletService::abandon_transaction`], which would
+    /// take `tx_operation` again. Fails closed: if the eviction is refused or not saved, `tx` is
+    /// recorded again, in memory too, so that the session shows what the disk holds, and the
+    /// error is the unknown outcome of [`BroadcastFailed`], never a claim that it is not recorded.
+    async fn take_back_refused_payment(
+        &self,
+        tx: &Transaction,
+        source: ChainApiError,
+    ) -> anyhow::Error {
+        let txid = tx.compute_txid();
+        let mut guard = self.wallet.lock().await;
+        let Some(wallet) = guard.as_mut() else {
+            return BroadcastFailed { txid, source }.into();
+        };
+        let evicted = wallet.abandon_transaction(txid);
+        let taken_back = evicted.is_ok()
+            && !wallet
+                .list_transactions()
+                .iter()
+                .any(|recorded| recorded.tx_id == txid);
+        if !taken_back {
+            if let Err(e) = wallet.record_unconfirmed_tx(tx) {
+                error!(%txid, "Saving the refused payment again failed: {e}");
+            }
+        }
+        self.refresh(wallet);
+        if taken_back {
+            warn!(%txid, "The node refused the wallet payment, so its record was taken back.");
+            BroadcastRejected { txid, source }.into()
+        } else {
+            error!(%txid, ?evicted, "The node refused the wallet payment, which stays recorded.");
+            BroadcastFailed { txid, source }.into()
+        }
     }
 }
 
@@ -1403,7 +1450,8 @@ fn is_invalid_password(error: &anyhow::Error) -> bool {
 
 /// The wallet recorded the payment but broadcasting it failed. The outcome is unknown: the node
 /// may have accepted it. The transaction stays tracked and its inputs stay unavailable until it
-/// is rebroadcast and confirms, or the user abandons it.
+/// is rebroadcast and confirms, or the user abandons it. A payment the node refused whose record
+/// could not be taken back is reported so too, as it is still recorded.
 #[derive(Debug, Error)]
 #[error("{}: {source}", self.description())]
 pub struct BroadcastFailed {
@@ -1423,9 +1471,10 @@ impl BroadcastFailed {
     }
 }
 
-/// The node did not take the transaction, so it was not recorded by the wallet and its inputs
-/// stay as they were. A retry can succeed once the cause is gone (a node still starting up, a
-/// fee floor, a parent the node does not know yet), but never for an invalid signature.
+/// The node did not take the transaction, so the wallet does not hold it: a trade tx is not
+/// recorded, and the record of a payment is taken back. Its inputs are as before it. A retry can
+/// succeed once the cause is gone (a node still starting up, a fee floor, a parent the node does
+/// not know yet), but never for an invalid signature.
 #[derive(Debug, Error)]
 #[error("transaction {txid} was refused by the node and not recorded: {source}")]
 pub struct BroadcastRejected {
@@ -1535,8 +1584,8 @@ fn is_already_in_utxo_set(error: &ChainApiError) -> bool {
 ///
 /// This is broader than the chain engine's `Invalid`, which is consensus failures only: a policy
 /// refusal (a fee below the mempool minimum, a too long chain) counts here, so `PublishDepositTx`
-/// forgets such a deposit and the client retries, while the engine keeps resubmitting a tx it
-/// queued itself.
+/// forgets such a deposit and `SendToAddress` takes back such a payment, and the client retries,
+/// while the engine keeps resubmitting a tx it queued itself.
 fn is_rejected_by_node(error: &ChainApiError) -> bool {
     use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
     use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
@@ -1563,6 +1612,19 @@ fn is_rejected_by_node(error: &ChainApiError) -> bool {
 /// that refused the credentials (HTTP 401 or 403) read nothing of the tx.
 fn is_verdict_of_node(error: &ChainApiError) -> bool {
     rpc_error_code(error).is_some_and(|code| code != RPC_IN_WARMUP)
+}
+
+/// Creates the wallet directory and any missing parent owner-only (0700 on Unix, SR-65), so that
+/// it is not listable by others until the wallet tightens it at its first open. An existing
+/// directory keeps its mode here.
+fn create_wallet_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)
 }
 
 const ABANDON_WARNING: &str = "The transaction was abandoned in this wallet only. It was not \
@@ -1877,6 +1939,116 @@ mod tests {
         syncing.open_or_create_wallet(PASSWORD).await.unwrap();
         assert!(syncing.is_open());
         assert!(!syncing.is_ready(), "no sync has run yet");
+    }
+
+    /// SR-65: the wallet directory, and a parent it creates with it, are owner-only from their
+    /// creation, before the wallet's first open tightens them.
+    #[cfg(unix)]
+    #[test]
+    fn the_wallet_dir_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir().unwrap();
+        let wallet_dir = dir.path().join("data").join("wallet");
+        create_wallet_dir(&wallet_dir).unwrap();
+        for created in [wallet_dir.parent().unwrap(), wallet_dir.as_path()] {
+            let mode = fs::metadata(created).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", created.display());
+        }
+    }
+
+    /// SR-65 through the daemon's own path: the `--wallet-dir` it creates, and one an earlier
+    /// version left readable, end up owner-only with every file in them. Each mode change is
+    /// logged once, with the path and both modes, and an open that changes nothing logs nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wallet_dir_and_its_files_are_owner_only() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+        let modes = |dir: &Path| -> Vec<(String, u32)> {
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            let mut modes = vec![(".".to_owned(), mode(dir))];
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                modes.push((name, mode(&entry.path())));
+            }
+            modes
+        };
+        let assert_owner_only = |dir: &Path| {
+            let modes = modes(dir);
+            assert!(modes.len() > 2, "the database and its salt: {modes:?}");
+            for (name, mode) in &modes {
+                let expected = if name == "." { 0o700 } else { 0o600 };
+                assert_eq!(*mode, expected, "{name} in {modes:?}");
+            }
+        };
+        let log = crate::protocol::trade_tests::CapturedLog::global();
+        // The mode change warnings about `dir` and its files, by name ("." for `dir`), from the
+        // log of the whole process. An event's fields are logged together, the message first.
+        let warnings = |dir: &Path| -> BTreeSet<(String, String)> {
+            let log = log.contents();
+            let lines: Vec<&str> = log.lines().collect();
+            let mut warnings = BTreeSet::new();
+            for pair in lines.windows(2) {
+                let Some(path) = pair[1].strip_prefix("path=").map(Path::new) else {
+                    continue;
+                };
+                let Ok(name) = path.strip_prefix(dir) else {
+                    continue;
+                };
+                let name = name.to_string_lossy();
+                let name = if name.is_empty() { "." } else { &name };
+                let Some(message) = pair[0]
+                    .strip_prefix("message=")
+                    .filter(|m| m.starts_with("Made a wallet path owner-only"))
+                else {
+                    continue;
+                };
+                assert!(
+                    warnings.insert((name.to_owned(), message.to_owned())),
+                    "one warning per change: {name} {message}"
+                );
+            }
+            warnings
+        };
+        let open = |wallet_dir: &Path| {
+            BMPWalletServiceImpl::<NoopChainDataSource>::new(wallet_dir, Network::Regtest)
+        };
+        let dir = tempdir().unwrap();
+        let wallet_dir = dir.path().join("wallet");
+        let service = open(&wallet_dir);
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+        drop(service);
+        assert_owner_only(&wallet_dir);
+        assert_eq!(warnings(&wallet_dir), BTreeSet::new(), "nothing changed");
+
+        let mut expected = BTreeSet::from([(
+            ".".to_owned(),
+            "Made a wallet path owner-only: mode 755 is now 700.".to_owned(),
+        )]);
+        for entry in fs::read_dir(&wallet_dir).unwrap() {
+            let entry = entry.unwrap();
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o644)).unwrap();
+            expected.insert((
+                entry.file_name().to_string_lossy().into_owned(),
+                "Made a wallet path owner-only: mode 644 is now 600.".to_owned(),
+            ));
+        }
+        fs::set_permissions(&wallet_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let reopened = open(&wallet_dir);
+        reopened.open_or_create_wallet(PASSWORD).await.unwrap();
+        drop(reopened);
+        assert_owner_only(&wallet_dir);
+        assert_eq!(warnings(&wallet_dir), expected, "a warning for each change");
+
+        let again = open(&wallet_dir);
+        again.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert_eq!(
+            warnings(&wallet_dir),
+            expected,
+            "no warning without a change"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2917,6 +3089,278 @@ mod tests {
             .txid
     }
 
+    /// A payment of 10,000 sat from the funded wallet of `service`.
+    async fn pay<S: ChainDataSource + Send + Sync + 'static>(
+        service: &BMPWalletServiceImpl<S>,
+    ) -> anyhow::Result<Txid> {
+        service
+            .send_to_address(
+                PASSWORD,
+                REGTEST_ADDRESS.parse().unwrap(),
+                Amount::from_sat(10_000),
+                None,
+            )
+            .await
+    }
+
+    async fn is_recorded<S: ChainDataSource + Send + Sync + 'static>(
+        service: &BMPWalletServiceImpl<S>,
+        txid: Txid,
+    ) -> bool {
+        service
+            .transactions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|t| t.tx_id == txid)
+    }
+
+    async fn holds_coin<S: ChainDataSource + Send + Sync + 'static>(
+        service: &BMPWalletServiceImpl<S>,
+        coin: OutPoint,
+    ) -> bool {
+        service
+            .utxos()
+            .await
+            .unwrap()
+            .iter()
+            .any(|u| OutPoint::new(u.tx_id, u.vout) == coin)
+    }
+
+    /// What a payment the wallet took back leaves: as before it, with no coin locked.
+    async fn assert_as_before<S: ChainDataSource + Send + Sync + 'static>(
+        service: &BMPWalletServiceImpl<S>,
+        txid: Txid,
+        utxos: &[UtxoInfo],
+        balance: &Balance,
+    ) {
+        assert!(!is_recorded(service, txid).await, "{txid} is not recorded");
+        let now = service.utxos().await.unwrap();
+        assert_eq!(&now, utxos, "the inputs are back");
+        assert!(now.iter().all(|u| !u.is_locked), "no coin is locked");
+        assert_eq!(&service.full_balance().await.unwrap(), balance);
+    }
+
+    /// RW-07: a payment the node definitely refused (-26, such as a fee below the mempool
+    /// minimum, or -25, missing inputs) is taken back, so its coins count as unspent again, in
+    /// this session and after a reopen, and the next payment spends them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_payment_the_node_refuses_is_taken_back_and_its_coins_pay_again() {
+        for code in [-26, -25] {
+            let broadcaster = ScriptedBroadcaster::new([Outcome::Rpc(code), Outcome::Accept]);
+            let (dir, service) = funded_service().await;
+            let service = service.with_broadcaster(Arc::clone(&broadcaster) as _);
+            let utxos = service.utxos().await.unwrap();
+            let balance = service.full_balance().await.unwrap();
+
+            let err = pay(&service).await.unwrap_err();
+            let txid = err
+                .downcast_ref::<BroadcastRejected>()
+                .unwrap_or_else(|| panic!("{code}: expected BroadcastRejected, got: {err}"))
+                .txid;
+            let status = status_from(&err);
+            assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{code}");
+            let detail = error::detail(&status).expect("a detail");
+            assert_eq!(detail.reason(), Reason::BroadcastRejected, "{code}");
+            assert_eq!(detail.outcome(), error::Outcome::NotAppliedPermanent);
+            assert!(status.message().contains("not recorded"), "{status:?}");
+            assert_as_before(&service, txid, &utxos, &balance).await;
+            drop(service);
+
+            let reopened =
+                BMPWalletServiceImpl::<FundingChainDataSource>::new(dir.path(), Network::Regtest)
+                    .with_broadcaster(Arc::clone(&broadcaster) as _);
+            reopened.open_or_create_wallet(PASSWORD).await.unwrap();
+            assert_as_before(&reopened, txid, &utxos, &balance).await;
+
+            let next = pay(&reopened).await.unwrap();
+            assert!(
+                is_recorded(&reopened, next).await,
+                "the next payment is pending"
+            );
+            let [refused, sent] = &broadcaster.seen_txs()[..] else {
+                panic!("two broadcasts");
+            };
+            let inputs = |tx: &Transaction| -> Vec<OutPoint> {
+                tx.input.iter().map(|i| i.previous_output).collect()
+            };
+            assert_eq!(inputs(sent), inputs(refused), "from the same coins");
+            assert!(
+                reopened
+                    .utxos()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|u| !inputs(sent).contains(&OutPoint::new(u.tx_id, u.vout))),
+                "its inputs are spent"
+            );
+        }
+    }
+
+    /// The refused payment sent again unchanged, with the same txid, is pending and its coins
+    /// spent, though its record was taken back a moment before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_payment_sent_again_unchanged_is_recorded_again() {
+        let broadcaster = ScriptedBroadcaster::new([Outcome::Rpc(-26), Outcome::Accept]);
+        let (dir, service) = funded_service().await;
+        let service = service.with_broadcaster(Arc::clone(&broadcaster) as _);
+        let err = pay(&service).await.unwrap_err();
+        assert!(err.downcast_ref::<BroadcastRejected>().is_some(), "{err}");
+        let [refused] = &broadcaster.seen_txs()[..] else {
+            panic!("one broadcast");
+        };
+        let txid = refused.compute_txid();
+
+        assert_eq!(TradeWallet::publish(&service, refused).await.unwrap(), txid);
+        let spent = refused.input[0].previous_output;
+        assert!(is_recorded(&service, txid).await);
+        assert!(!holds_coin(&service, spent).await, "its input is spent");
+        drop(service);
+        let reopened =
+            BMPWalletServiceImpl::<FundingChainDataSource>::new(dir.path(), Network::Regtest);
+        reopened.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert!(is_recorded(&reopened, txid).await, "after a reopen");
+        assert!(!holds_coin(&reopened, spent).await, "after a reopen");
+    }
+
+    /// RW-07: only a definite refusal takes a payment back. A tx already confirmed (-27) was
+    /// sent; every unknown outcome keeps it recorded with its txid for a rebroadcast; a node
+    /// that refused the credentials (401, 403) or is still starting up (-28) read no tx, and
+    /// with no peers to try the payment went nowhere. The trailer comes with both errors: the
+    /// reason, not the trailer, tells whether the tx is recorded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_payment_stays_recorded_unless_the_node_definitely_refused_it() {
+        enum Expect {
+            Sent,
+            Unknown,
+            TakenBack(tonic::Code, Reason),
+        }
+        let cases = [
+            (Outcome::Rpc(-27), None, Expect::Sent),
+            (Outcome::Fail, None, Expect::Unknown),
+            (Outcome::Http(500), None, Expect::Unknown),
+            (
+                Outcome::Rpc(RPC_IN_WARMUP),
+                Some(Outcome::Fail),
+                Expect::Unknown,
+            ),
+            (
+                Outcome::Http(401),
+                None,
+                Expect::TakenBack(tonic::Code::FailedPrecondition, Reason::BroadcastRejected),
+            ),
+            (
+                Outcome::Http(403),
+                None,
+                Expect::TakenBack(tonic::Code::FailedPrecondition, Reason::BroadcastRejected),
+            ),
+            (
+                Outcome::Rpc(RPC_IN_WARMUP),
+                None,
+                Expect::TakenBack(tonic::Code::Unavailable, Reason::ChainBackendUnavailable),
+            ),
+        ];
+        for (case, (node, peers, expect)) in cases.into_iter().enumerate() {
+            let node: Arc<dyn ChainApi> = ScriptedBroadcaster::new([node]);
+            let broadcaster: Arc<dyn ChainApi> = match peers {
+                Some(peers) => Arc::new(CoreThenPeersChainApi::new(
+                    node,
+                    ScriptedBroadcaster::new([peers]),
+                )),
+                None => node,
+            };
+            let (_dir, service) = funded_service().await;
+            let service = service.with_broadcaster(broadcaster);
+            let utxos = service.utxos().await.unwrap();
+            let balance = service.full_balance().await.unwrap();
+            match (pay(&service).await, expect) {
+                (Ok(txid), Expect::Sent) => assert!(is_recorded(&service, txid).await, "{case}"),
+                (Err(err), Expect::Unknown) => {
+                    let txid = err
+                        .downcast_ref::<BroadcastFailed>()
+                        .unwrap_or_else(|| panic!("{case}: expected BroadcastFailed, got: {err}"))
+                        .txid;
+                    assert!(is_recorded(&service, txid).await, "{case}");
+                    let status = status_from(&err);
+                    assert_eq!(status.code(), tonic::Code::Internal, "{case}");
+                    let trailer = status.metadata().get("x-broadcast-failed-txid").unwrap();
+                    assert_eq!(trailer.to_str().unwrap(), txid.to_string(), "{case}");
+                }
+                (Err(err), Expect::TakenBack(code, reason)) => {
+                    let txid = err
+                        .downcast_ref::<BroadcastRejected>()
+                        .unwrap_or_else(|| panic!("{case}: expected BroadcastRejected, got: {err}"))
+                        .txid;
+                    assert_as_before(&service, txid, &utxos, &balance).await;
+                    let status = status_from(&err);
+                    assert_eq!(status.code(), code, "{case}");
+                    assert_eq!(error::detail(&status).unwrap().reason(), reason, "{case}");
+                    // The txid comes with a taken-back payment too; the reason tells it apart.
+                    let trailer = status.metadata().get("x-broadcast-failed-txid").unwrap();
+                    assert_eq!(trailer.to_str().unwrap(), txid.to_string(), "{case}");
+                }
+                (result, _) => panic!("{case}: {result:?}"),
+            }
+        }
+    }
+
+    /// Refuses every broadcast after making the wallet's database fail any eviction, so that
+    /// the record of the payment, made before the broadcast, succeeds and its take-back fails.
+    struct RefusingAndBreakingEvictions {
+        dir: PathBuf,
+    }
+
+    impl ChainApi for RefusingAndBreakingEvictions {
+        fn transaction_broadcast(&self, _tx: &Transaction) -> Result<Txid, ChainApiError> {
+            let storage = DBStorage::File(self.dir.clone());
+            let salt = storage.load_salt(BMPWallet::DB_NAME).unwrap();
+            let db = storage.open(BMPWallet::DB_NAME).unwrap();
+            let key = derive_key_from_password(&PASSWORD.parse().unwrap(), &salt).unwrap();
+            db.pragma_update(None, "key", key.as_str()).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER fail_eviction BEFORE UPDATE OF last_evicted ON bdk_txs \
+                 BEGIN SELECT RAISE(ABORT, 'eviction write failed'); END",
+            )
+            .unwrap();
+            Err(rpc_error(-26))
+        }
+    }
+
+    /// RW-07, fail closed: a refused payment whose take-back cannot be saved stays recorded, in
+    /// this session as on disk, and is reported as of unknown outcome, never as not recorded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_payment_whose_take_back_fails_stays_recorded_everywhere() {
+        let (dir, service) = funded_service().await;
+        let service = service.with_broadcaster(Arc::new(RefusingAndBreakingEvictions {
+            dir: dir.path().to_path_buf(),
+        }));
+        let utxos = service.utxos().await.unwrap();
+
+        let err = pay(&service).await.unwrap_err();
+        let txid = err
+            .downcast_ref::<BroadcastFailed>()
+            .unwrap_or_else(|| panic!("expected BroadcastFailed, got: {err}"))
+            .txid;
+        let status = status_from(&err);
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(
+            error::detail(&status).unwrap().reason(),
+            Reason::BroadcastFailed
+        );
+        let [coin] = &utxos[..] else {
+            panic!("one funded coin");
+        };
+        let coin = OutPoint::new(coin.tx_id, coin.vout);
+        assert!(is_recorded(&service, txid).await, "in this session");
+        assert!(!holds_coin(&service, coin).await, "in this session");
+        drop(service);
+        let reopened =
+            BMPWalletServiceImpl::<FundingChainDataSource>::new(dir.path(), Network::Regtest);
+        reopened.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert!(is_recorded(&reopened, txid).await, "on disk");
+        assert!(!holds_coin(&reopened, coin).await, "on disk");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn failed_send_returns_the_txid_and_keeps_the_transaction_recorded() {
         let (_dir, service) = funded_service().await;
@@ -2945,12 +3389,14 @@ mod tests {
         Accept,
         Fail,
         Rpc(i32),
+        /// An HTTP status from the node before it ran the call.
+        Http(u16),
     }
 
     /// Answers successive broadcasts with the scripted outcomes and records what it was asked.
     struct ScriptedBroadcaster {
         outcomes: Mutex<VecDeque<Outcome>>,
-        seen: Mutex<Vec<Txid>>,
+        seen: Mutex<Vec<Transaction>>,
     }
 
     impl ScriptedBroadcaster {
@@ -2962,14 +3408,25 @@ mod tests {
         }
 
         fn seen(&self) -> Vec<Txid> {
+            self.seen_txs()
+                .iter()
+                .map(Transaction::compute_txid)
+                .collect()
+        }
+
+        fn seen_txs(&self) -> Vec<Transaction> {
             self.seen.lock().unwrap().clone()
         }
     }
 
     impl ChainApi for ScriptedBroadcaster {
         fn transaction_broadcast(&self, tx: &Transaction) -> Result<Txid, ChainApiError> {
+            use bdk_bitcoind_rpc::bitcoincore_rpc::Error as CoreError;
+            use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::error::Error as JsonRpcError;
+            use bdk_bitcoind_rpc::bitcoincore_rpc::jsonrpc::simple_http::Error as HttpError;
+
             let txid = tx.compute_txid();
-            self.seen.lock().unwrap().push(txid);
+            self.seen.lock().unwrap().push(tx.clone());
             match self
                 .outcomes
                 .lock()
@@ -2982,6 +3439,9 @@ mod tests {
                     "node unreachable",
                 ))),
                 Outcome::Rpc(code) => Err(rpc_error(code)),
+                Outcome::Http(code) => Err(ChainApiError::backend(CoreError::JsonRpc(
+                    JsonRpcError::Transport(Box::new(HttpError::HttpErrorCode(code))),
+                ))),
             }
         }
     }
@@ -3309,6 +3769,12 @@ mod tests {
             // `publish` checks this one first: the tx is already confirmed.
             (rpc_error(-27), true, true, false),
             (rpc_error(-28), true, false, true),
+            // Any other RPC error answer is the node's too, so a refusal: a misc error, a bad
+            // parameter, a tx that does not decode, and an internal error.
+            (rpc_error(-1), true, false, false),
+            (rpc_error(-8), true, false, false),
+            (rpc_error(-22), true, false, false),
+            (rpc_error(-32603), true, false, false),
             (transport(HttpError::HttpErrorCode(401)), true, false, false),
             (transport(HttpError::HttpErrorCode(403)), true, false, false),
             // The node may have run the call: the client may have resent it before failing.
@@ -3642,6 +4108,34 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(status_from(&err).code(), tonic::Code::NotFound);
+    }
+
+    /// INV-0005-16 at the RPC: a trade tx, whose coin the trade holds, is not abandoned, and
+    /// the refusal is a permanent `FAILED_PRECONDITION` that names no table or path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abandon_transaction_of_a_trade_tx_is_an_illegal_state() {
+        let (_dir, service, _coin, tx) = trade_tx_with([Outcome::Accept]).await;
+        let txid = TradeWallet::publish(&service, &tx).await.unwrap();
+
+        let err = service
+            .abandon_transaction(PASSWORD, txid)
+            .await
+            .unwrap_err();
+        let status = status_from(&err);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        let detail = error::detail(&status).expect("a detail");
+        assert_eq!(detail.reason(), Reason::IllegalState);
+        assert_eq!(detail.outcome(), error::Outcome::NotAppliedPermanent);
+        assert!(status.message().contains(&txid.to_string()), "{status:?}");
+        assert!(
+            service
+                .transactions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|t| t.tx_id == txid),
+            "still recorded"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
