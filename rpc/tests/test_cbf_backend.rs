@@ -204,6 +204,7 @@ async fn a_two_block_reorg_that_drops_the_spend_arms_the_watch_again() -> Result
     for _ in 0..3 {
         let _: Value = client.call("generateblock", &[json!(address), json!([])])?;
     }
+    env.wait_for_filter_index()?;
     sync(&mut watcher, &chain, &client).await?;
     assert_eq!(watcher.fact(&key), Some(WatchFact::Unseen));
 

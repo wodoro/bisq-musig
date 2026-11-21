@@ -485,7 +485,8 @@ impl<S: ChainDataSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
     ///
     /// A failed sync is logged and retried, never returned: the chain source failing for a while
     /// (e.g. a peer dropping out mid-scan) must not freeze the wallet, and with it every trade's
-    /// confirmation stream, until musigd restarts.
+    /// confirmation stream, until musigd restarts. Until the first sync succeeds, the wait before
+    /// a retry doubles up to the poll period.
     ///
     /// # Errors
     /// Never returns.
@@ -499,13 +500,17 @@ impl<S: ChainDataSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
 
         info!("Waiting for the wallet to be opened, to perform the initial sync...");
         let mut failures = SyncFailures::default();
+        let mut failed_in_a_row = 0;
         loop {
             match self.sync_once(chain_data_source).await {
                 Ok(true) => break,
-                Ok(false) => {}
-                Err(e) => failures.log(&e),
+                Ok(false) => failed_in_a_row = 0,
+                Err(e) => {
+                    failures.log(&e);
+                    failed_in_a_row = u32::saturating_add(failed_in_a_row, 1);
+                }
             }
-            time::sleep(WALLET_OPEN_POLL_PERIOD).await;
+            time::sleep(initial_sync_retry(failed_in_a_row, self.poll_period)).await;
         }
         failures.record_success();
         self.ready.store(true, Ordering::Release);
@@ -968,6 +973,19 @@ impl SyncFailures {
         }
         self.last_success = Some(Instant::now());
     }
+}
+
+/// How long the initial sync waits before it tries again after `failed` failures in a row:
+/// [`WALLET_OPEN_POLL_PERIOD`], doubled from the second failure on, up to the poll period. A
+/// peer that stays down then costs a sync, with its thread and dial, once per poll period, not
+/// twice a second.
+fn initial_sync_retry(failed: u32, poll_period: Duration) -> Duration {
+    let factor = 1u32
+        .checked_shl(failed.saturating_sub(1))
+        .unwrap_or(u32::MAX);
+    WALLET_OPEN_POLL_PERIOD
+        .saturating_mul(factor)
+        .min(poll_period.max(WALLET_OPEN_POLL_PERIOD))
 }
 
 /// Whether a failed sync is logged at warn, given how long ago this run of failures was last
@@ -3664,6 +3682,22 @@ mod tests {
                 "the spent coin must be gone"
             );
         }
+    }
+
+    #[test]
+    fn a_failing_initial_sync_is_retried_less_often_up_to_the_poll_period() {
+        let poll = Duration::from_secs(30);
+        let waits = (0..=8)
+            .map(|failed| initial_sync_retry(failed, poll).as_millis())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            waits,
+            [500, 500, 1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]
+        );
+        assert_eq!(initial_sync_retry(u32::MAX, poll), poll);
+        // A poll period below the wait for an open wallet does not shorten it.
+        let fast = Duration::from_millis(200);
+        assert_eq!(initial_sync_retry(9, fast), WALLET_OPEN_POLL_PERIOD);
     }
 
     #[test]

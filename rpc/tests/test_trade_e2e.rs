@@ -3472,6 +3472,7 @@ fn mine_exactly(env: &TestEnv, txs: &[&Transaction]) -> anyhow::Result<u32> {
             bdk_wallet::serde_json::json!(txids),
         ],
     )?;
+    env.wait_for_filter_index()?;
     Ok(u32::try_from(env.block_count()?)?)
 }
 
@@ -3494,6 +3495,7 @@ fn mine_raw(env: &TestEnv, tx: &Transaction) -> anyhow::Result<u32> {
             bdk_wallet::serde_json::json!([raw]),
         ],
     )?;
+    env.wait_for_filter_index()?;
     Ok(u32::try_from(env.block_count()?)?)
 }
 
@@ -4817,6 +4819,7 @@ async fn stale_warning_penalised(stale: Side) -> anyhow::Result<()> {
         "generateblock",
         &[miner.into(), bdk_wallet::serde_json::json!([])],
     )?;
+    env.wait_for_filter_index()?;
     let first_txid = first.compute_txid();
     let bumped = wait_for("the bumped Penalty Tx in the mempool", || {
         let spend = mempool_spend_of(&env, escrow);
@@ -5213,6 +5216,7 @@ async fn a_deposit_tx_in_the_mempool_past_the_deadline_is_replaced_by_the_makers
             &[miner.clone().into(), bdk_wallet::serde_json::json!([])],
         )?;
     }
+    env.wait_for_filter_index()?;
     assert_eq!(
         u32::try_from(env.block_count()?)?,
         signed.signed_at + 3,
@@ -5387,6 +5391,7 @@ async fn a_deposit_tx_mined_after_its_deadline_withdraws_the_reclaim_and_allows_
             &[miner.clone().into(), bdk_wallet::serde_json::json!([])],
         )?;
     }
+    env.wait_for_filter_index()?;
     let reclaim = wait_for("the maker's reclaim in the mempool", || {
         let spend = mempool_spend_of(&env, coin);
         async move { Ok(spend?.filter(|tx| tx.compute_txid() != deposit_txid)) }

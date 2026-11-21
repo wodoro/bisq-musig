@@ -647,6 +647,7 @@ impl TestEnv {
             self.bitcoind
                 .client
                 .generate_to_address(101, &self.new_address()?)?;
+            self.wait_for_filter_index()?;
         }
 
         // Send money to the address
@@ -668,14 +669,53 @@ impl TestEnv {
             .require_network(NETWORK)?)
     }
 
-    /// Waits until electrs, if any, serves the node's best block as its tip. Not a wait for a
-    /// header notification: one that came before the wait, or none at all for a block electrs
-    /// indexed before it, would end it too early or never.
+    /// Waits until the node's basic block filter index and electrs, if any, have the node's
+    /// best block. Not a wait for a header notification: one that came before the wait, or none
+    /// at all for a block electrs indexed before it, would end it too early or never.
     pub fn wait_for_block(&self) -> Result<()> {
         self.wait_for_block_within(self.timeout)
     }
 
+    /// Waits until the node's basic block filter index has the node's best block, at once on a
+    /// node without that index. Bitcoin Core builds the index behind its tip, and v29 reads as
+    /// leaving a filter request for a block the index lacks unanswered (H2, from a summary of
+    /// `ProcessGetCFHeaders`, not seen in a run), so a compact block filter node started before
+    /// the index caught up could lose its peer.
+    pub fn wait_for_filter_index(&self) -> Result<()> {
+        self.wait_for_filter_index_within(self.timeout)
+    }
+
+    fn wait_for_filter_index_within(&self, timeout: Duration) -> Result<()> {
+        const INDEX: &str = "basic block filter index";
+        let rpc = self.bitcoin_core_rpc_client()?;
+        let best = rpc.get_block_count()?;
+        let start = std::time::Instant::now();
+        loop {
+            let info: serde_json::Value = rpc.call("getindexinfo", &[INDEX.into()])?;
+            let Some(index) = info.get(INDEX) else {
+                return Ok(());
+            };
+            let height = index["best_block_height"].as_u64().unwrap_or(0);
+            if index["synced"] == true && height >= best {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                start.elapsed() < timeout,
+                "the node's filter index is at {height}, not at its tip {best}, after {timeout:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The number of peers connected to the node that it did not dial itself, such as the
+    /// compact block filter nodes of a test.
+    pub fn inbound_peer_count(&self) -> Result<usize> {
+        let peers = self.bitcoin_core_rpc_client()?.get_peer_info()?;
+        Ok(peers.iter().filter(|peer| peer.inbound).count())
+    }
+
     fn wait_for_block_within(&self, timeout: Duration) -> Result<()> {
+        self.wait_for_filter_index_within(timeout)?;
         let Some(electrs) = &self.electrs else {
             return Ok(());
         };

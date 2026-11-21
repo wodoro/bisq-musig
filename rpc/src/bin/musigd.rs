@@ -84,7 +84,10 @@ struct Cli {
     wallet_network: Network,
 
     /// Peer (host:port) for compact-block-filter syncing of the BMP wallet. Repeatable. With no
-    /// peer given the wallet does not sync, but every non-chain operation still works.
+    /// peer given the wallet does not sync, but every non-chain operation still works. A sync
+    /// dials these peers only and fails once it has lost all of them, and the next poll starts
+    /// it over; name two or more for a wallet restore, whose scan may take hours. A second peer
+    /// is a failover only, not a cross-check: the sync trusts whichever peer serves it.
     #[arg(long = "wallet-peer")]
     wallet_peers: Vec<String>,
 

@@ -1,7 +1,15 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+// Through bip157's re-export, as the runtime and `time` features are bip157's: this crate's
+// own `tokio` declares none, and declaring them would change `Cargo.toml`. To revisit with the
+// dependency upgrade (MM08), which also removes the need for `NodeRuntime`.
+use bdk_kyoto::bip157::tokio::runtime::{self, Handle, Runtime};
+use bdk_kyoto::bip157::tokio::sync::Notify;
+use bdk_kyoto::bip157::tokio::task::JoinHandle;
+use bdk_kyoto::bip157::tokio::time;
 use bdk_kyoto::bip157::{Builder, Network};
 use bdk_kyoto::{
     BuilderExt as _, Info, Receiver, ScanType, TrustedPeer, UnboundedReceiver, Update, Warning,
@@ -27,8 +35,88 @@ pub enum SyncError {
     Build(#[from] bdk_kyoto::builder::BuilderError),
     #[error("compact-filter client stopped before producing updates: {0}")]
     Updates(#[from] bdk_kyoto::UpdateError),
-    #[error("failed to shut down compact-filter client: {0}")]
-    Shutdown(#[from] bdk_kyoto::ClientError),
+    #[error("failed to start a runtime for the compact-filter client: {0}")]
+    Runtime(std::io::Error),
+    #[error("compact-filter client made no progress for {} s", .0.as_secs())]
+    Stalled(Duration),
+}
+
+/// How long a peer has to answer a request of a `bip157` node, the wallet's and the chain
+/// engine's: twice `bip157`'s default of 5 s, so that a peer slowed down by validating a block or
+/// by a slow link is not dropped. A request that the peer leaves unanswered is never repeated by
+/// `bip157`, so a longer timeout only delays the drop: with the wallet lock held during a sync,
+/// it stays short. Bitcoin Core v29 reads as leaving a filter request unanswered while its index
+/// lacks the block (H2, from a summary of `ProcessGetCFHeaders`, not seen in a run).
+pub const PEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The maximum connection time of a `bip157` node, the wallet's or the chain engine's: none.
+/// Both nodes dial the named peers only, and `bip157` 0.6.3 pops a named peer when it dials it
+/// and never dials it again in the same node (`network/peer_map.rs` `next_peer`), so its default
+/// of two hours would end a wallet sync after two hours per named peer, a restore's scan among
+/// them, and stop the engine's node every two hours, which then syncs again from its checkpoint.
+///
+/// This does not keep a connection for as long as the peer answers. A node in `FiltersSynced`
+/// that has had no `headers` message for 30 minutes disconnects every peer (`node.rs:359-365`,
+/// `THIRTY_MINS` in `network/mod.rs`, not configurable in 0.6.3) and, with no named peer left,
+/// stops with `NoReachablePeers`: the engine's node after a block gap of over 30 minutes, or
+/// after 30 idle minutes on regtest, and a long wallet scan whose filters are synced over 30
+/// minutes after its last `headers` message, which then fails fetching its blocks unless a named
+/// peer is left. A known limit until the `bip157` 0.9 upgrade (MM08), read from the source, not
+/// reproduced.
+///
+/// Without a limit, a peer task that outlives its node keeps its connection until the peer closes
+/// it, so only the shutdown of the node's [`NodeRuntime`] ends it.
+pub const MAX_PEER_CONNECTION_TIME: Duration = Duration::MAX;
+
+/// How long a wallet sync may go without progress from its node, a handshake, a batch of
+/// headers or filters, or a block, before it fails. `bip157` drops a peer that leaves a request
+/// unanswered past its response timeout or takes over 20 s for a batch of filters, so a sync
+/// that makes progress never waits this long. The bound is for a stall `bip157` does not see,
+/// during which the wallet lock is held; a sync that keeps making progress has no total bound,
+/// as a recovery scan on mainnet may take hours.
+pub const SYNC_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A Tokio runtime of its own for one `bip157` node, which is shut down when this is dropped.
+///
+/// `bip157` 0.6.3 detaches the task of each peer, and a peer task outlives its node: once the
+/// node is gone, it spins on the closed channel with its connection still open
+/// (`network/peer.rs:184`, fixed upstream in 0.8.0). Shutting the runtime down drops every task
+/// the node spawned, and so closes their connections (H2).
+pub(crate) struct NodeRuntime {
+    handle: Handle,
+    runtime: Option<Runtime>,
+}
+
+impl NodeRuntime {
+    /// One worker thread named `name`, with the timer and IO drivers that `bip157` uses.
+    pub(crate) fn new(name: &str) -> std::io::Result<Self> {
+        let runtime = runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name(name)
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            handle: runtime.handle().clone(),
+            runtime: Some(runtime),
+        })
+    }
+
+    pub(crate) fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle.spawn(future)
+    }
+}
+
+impl Drop for NodeRuntime {
+    fn drop(&mut self) {
+        // Not a plain drop of the runtime, which blocks and so panics on an async thread.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// A `--wallet-peer` that is not `host:port`.
@@ -126,18 +214,107 @@ pub trait ChainScanner {
     ) -> Result<FullScanResponse<K>, FullScanError>;
 }
 
+/// How often a warning that `bip157` repeats on every pass of its 10 ms loop is logged: one
+/// that it is looking for a peer, or that a dial failed.
+const REPEATED_WARNING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Lets one warning of a kind through per interval and counts the others.
+#[derive(Debug, Default)]
+struct Throttle {
+    last_logged: Option<Instant>,
+    held_back: u64,
+}
+
+impl Throttle {
+    /// Whether a warning seen at `now` is logged, with the number held back since the last one
+    /// that was.
+    fn admit(&mut self, now: Instant, interval: Duration) -> Option<u64> {
+        if self
+            .last_logged
+            .is_some_and(|logged| now.saturating_duration_since(logged) < interval)
+        {
+            self.held_back = self.held_back.saturating_add(1);
+            return None;
+        }
+        self.last_logged = Some(now);
+        Some(std::mem::take(&mut self.held_back))
+    }
+}
+
+/// The throttles of the warnings that `bip157` repeats, shared by the nodes one after another
+/// of a scanner or of the chain engine, so that a daemon whose syncs keep losing their peer logs
+/// one line per interval, not one per sync. The count held back is logged with the next warning
+/// of its kind that is let through, so the count after the last one is never logged.
+#[derive(Debug, Default)]
+pub(crate) struct WarningThrottles {
+    need_connections: Throttle,
+    could_not_connect: Throttle,
+}
+
+impl WarningThrottles {
+    /// Whether `warning`, seen at `now`, is logged, with the number of its kind held back since
+    /// the last one logged. A warning that is not repeated on every loop is always logged.
+    fn admit(&mut self, warning: &Warning, now: Instant) -> Option<u64> {
+        let throttle = match warning {
+            Warning::NeedConnections { .. } => &mut self.need_connections,
+            Warning::CouldNotConnect => &mut self.could_not_connect,
+            _ => return Some(0),
+        };
+        throttle.admit(now, REPEATED_WARNING_INTERVAL)
+    }
+}
+
+/// Tells the "Looking for connections" warnings with which a node dials its first peers, one per
+/// required peer at every start, from those of a node that lost a peer or could not reach one.
+#[derive(Debug, Default)]
+struct InitialDials {
+    seen: usize,
+}
+
+impl InitialDials {
+    /// Whether `warning` is one of the node's first `NeedConnections`, up to its required peers.
+    const fn is_initial(&mut self, warning: &Warning) -> bool {
+        match warning {
+            Warning::NeedConnections { required, .. } if self.seen < *required => {
+                self.seen += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 pub struct CBFScanner {
     pub peers: Vec<TrustedPeer>,
+    stall_timeout: Duration,
+    max_connection_time: Duration,
+    warnings: Arc<Mutex<WarningThrottles>>,
 }
 
 impl CBFScanner {
-    #[expect(
-        clippy::missing_const_for_fn,
-        reason = "a const CBFScanner isn't useful, as a \
-        non-empty peer list can't be built at compile time; keeps the body free to grow"
-    )]
     pub fn new(peers: Vec<TrustedPeer>) -> Self {
-        Self { peers }
+        Self {
+            peers,
+            stall_timeout: SYNC_STALL_TIMEOUT,
+            max_connection_time: MAX_PEER_CONNECTION_TIME,
+            warnings: Arc::default(),
+        }
+    }
+
+    /// With `stall_timeout` instead of [`SYNC_STALL_TIMEOUT`], for a test.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
+        self.stall_timeout = stall_timeout;
+        self
+    }
+
+    /// With `max_connection_time` instead of [`MAX_PEER_CONNECTION_TIME`], for a test.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_max_connection_time(mut self, max_connection_time: Duration) -> Self {
+        self.max_connection_time = max_connection_time;
+        self
     }
 
     /// Builds a scanner from plain `host:port` peer addresses, so callers don't need to depend
@@ -154,32 +331,58 @@ impl CBFScanner {
             .map(Self::new)
     }
 
+    /// Logs the node's info and its warnings as `warnings` admits them, and notifies
+    /// `progress`, if any, of each info. The node's initial dials are logged at debug, so that
+    /// a healthy daemon, which starts a node at every wallet sync, logs no warning for them.
     pub(crate) async fn traces(
         mut info_subscriber: Receiver<Info>,
         mut warning_subscriber: UnboundedReceiver<Warning>,
+        progress: Option<Arc<Notify>>,
+        warnings: Arc<Mutex<WarningThrottles>>,
     ) {
-        loop {
+        // Until both channels are drained: the node closes them together when it stops, and the
+        // warnings that tell why come last.
+        let (mut infos_open, mut warnings_open) = (true, true);
+        let mut initial_dials = InitialDials::default();
+        while infos_open || warnings_open {
             select! {
-                info = info_subscriber.recv() => {
-                    if let Some(info) = info {
-                        match info {
-                            Info::Progress(p) => {
-                                tracing::info!("chain height: {}, filter download progress: {}%", p.chain_height(), p.percentage_complete());
-                            },
-                            Info::BlockReceived(b) => {
-                                tracing::info!("downloaded block: {b}");
-                            },
-                            _ => (),
-                        }
-                    } else {
-                        break;
+                info = info_subscriber.recv(), if infos_open => {
+                    let Some(info) = info else {
+                        infos_open = false;
+                        continue;
+                    };
+                    if let Some(progress) = &progress {
+                        progress.notify_one();
+                    }
+                    match info {
+                        Info::Progress(p) => {
+                            tracing::info!("chain height: {}, filter download progress: {}%", p.chain_height(), p.percentage_complete());
+                        },
+                        Info::BlockReceived(b) => {
+                            tracing::info!("downloaded block: {b}");
+                        },
+                        _ => (),
                     }
                 }
-                warn = warning_subscriber.recv() => {
-                    if let Some(warn) = warn {
-                        tracing::warn!("{warn}");
-                    } else {
-                        break;
+                warn = warning_subscriber.recv(), if warnings_open => {
+                    let Some(warn) = warn else {
+                        warnings_open = false;
+                        continue;
+                    };
+                    if initial_dials.is_initial(&warn) {
+                        tracing::debug!("{warn}");
+                        continue;
+                    }
+                    let admitted = warnings
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .admit(&warn, Instant::now());
+                    match admitted {
+                        Some(0) => tracing::warn!("{warn}"),
+                        Some(held_back) => {
+                            tracing::warn!("{warn} ({held_back} more like it held back)");
+                        }
+                        None => {}
                     }
                 }
             }
@@ -191,24 +394,72 @@ impl CBFScanner {
         network: Network,
         wallets: Vec<(&Wallet, ScanType)>,
     ) -> Result<BTreeMap<DescriptorId, Update>, SyncError> {
+        // Only the peers the user named, as for the chain engine's node: no DNS seeds and no
+        // peers they gossip, which would learn the wallet's filter and block requests. A peer
+        // that drops then ends the sync at once, instead of a redial every 10 ms from the
+        // address book; the next poll tries again.
         let client = Builder::new(network)
             .add_peers(self.peers.iter().cloned())
+            .whitelist_only()
+            .response_timeout(PEER_RESPONSE_TIMEOUT)
+            .maximum_connection_time(self.max_connection_time)
             .build_with_wallets(wallets)?;
 
         let (client, logging, mut update_subscriber) = client.subscribe();
-
-        tokio::task::spawn(async move {
-            Self::traces(logging.info_subscriber, logging.warning_subscriber).await;
-        });
-        let client = client.start();
+        let (client, node) = client.managed_start();
         let requester = client.requester();
+        // TODO(MM08): a thread of its own per sync until `bip157` 0.8 or later ends a node's peer
+        //  tasks, and a new connection per sync until a long-lived node feeds the wallet
+        //  (ADR-0005 Q3 (iii)).
+        let runtime = NodeRuntime::new("cbf-wallet-sync").map_err(SyncError::Runtime)?;
+        let progress = Arc::new(Notify::new());
+        runtime.spawn(async {
+            // At debug: the sync then fails with "the node halted execution", which the caller
+            // logs, throttled, while a peer stays down.
+            if let Err(e) = node.run().await {
+                tracing::debug!("The node of a wallet sync stopped: {e}");
+            }
+        });
+        // Not on the node's runtime, which is dropped as soon as the sync ends: the forwarder
+        // still logs the warnings queued before the node stopped, and ends once it has.
+        tokio::spawn(Self::traces(
+            logging.info_subscriber,
+            logging.warning_subscriber,
+            Some(Arc::clone(&progress)),
+            Arc::clone(&self.warnings),
+        ));
         // Updates are grouped with the `DescriptorId` of the public, external descriptor.
-        let updates = update_subscriber.updates().await;
+        let updates =
+            unless_stalled(update_subscriber.updates(), &progress, self.stall_timeout).await;
         // Shut the client down on every path, so that a failed sync leaves no node running.
         let shutdown = requester.shutdown();
-        let updates = updates?.collect::<BTreeMap<_, _>>();
-        shutdown?;
+        // Also on a path that drops this future: the runtime goes with it, and with the
+        // runtime the node's peer tasks and connections.
+        drop(runtime);
+        let updates = updates??.collect::<BTreeMap<_, _>>();
+        // Fails only when the node had stopped already, as when its peer drops right after the
+        // last batch; the updates are complete then, and the runtime's drop ended the node.
+        if let Err(e) = shutdown {
+            tracing::debug!("The node of a finished wallet sync had stopped already: {e}");
+        }
         Ok(updates)
+    }
+}
+
+/// The output of `work`, or [`SyncError::Stalled`] once `progress` was not notified for `stall`.
+async fn unless_stalled<T>(
+    work: impl Future<Output = T>,
+    progress: &Notify,
+    stall: Duration,
+) -> Result<T, SyncError> {
+    // Pinned once and polled by reference: `UpdateSubscriber::updates` is not cancel safe.
+    let mut work = std::pin::pin!(work);
+    loop {
+        select! {
+            output = &mut work => return Ok(output),
+            () = progress.notified() => {}
+            () = time::sleep(stall) => return Err(SyncError::Stalled(stall)),
+        }
     }
 }
 
@@ -219,6 +470,138 @@ mod tests {
     fn peers(list: &[&str]) -> Result<usize, PeerAddressError> {
         let list: Vec<String> = list.iter().map(|&p| p.to_owned()).collect();
         CBFScanner::from_hostnames(&list).map(|scanner| scanner.peers.len())
+    }
+
+    const STALL: Duration = Duration::from_millis(300);
+
+    /// T6: a warning repeated on every pass of the node's loop is logged once per interval, with
+    /// the count of those held back.
+    #[test]
+    fn a_repeated_warning_is_logged_once_per_interval_with_a_count() {
+        let interval = REPEATED_WARNING_INTERVAL;
+        let start = Instant::now();
+        let mut throttle = Throttle::default();
+        let logged = (0..1000u32)
+            .map(|ms| start + Duration::from_millis(u64::from(ms) * 10))
+            .filter_map(|at| throttle.admit(at, interval))
+            .collect::<Vec<_>>();
+        assert_eq!(logged, [0], "10 s of a warning every 10 ms");
+        let just_before = start + interval.saturating_sub(Duration::from_millis(1));
+        assert_eq!(throttle.admit(just_before, interval), None);
+        assert_eq!(throttle.admit(start + interval, interval), Some(1000));
+        assert_eq!(throttle.admit(start + interval, interval), None);
+        assert_eq!(throttle.admit(start + interval * 3, interval), Some(1));
+    }
+
+    /// The nodes of one scanner, one per sync, share the throttles: a sync every second that
+    /// loses its peer logs "Looking for connections" once per interval, not once per sync. The
+    /// initial dial of each node is not throttled but logged at debug. Other warnings are all
+    /// logged.
+    #[tokio::test]
+    async fn the_nodes_of_one_scanner_share_their_warning_throttles() {
+        use bdk_kyoto::bip157::tokio::sync::mpsc;
+
+        let scanner = CBFScanner::new(vec![]);
+        for _ in 0..3 {
+            let (info, info_subscriber) = mpsc::channel(1);
+            let (warn, warning_subscriber) = mpsc::unbounded_channel();
+            for _initial_then_lost in 0..2 {
+                warn.send(Warning::NeedConnections {
+                    connected: 0,
+                    required: 1,
+                })
+                .unwrap();
+            }
+            drop((info, warn));
+            // Ends once both channels are drained and closed.
+            CBFScanner::traces(
+                info_subscriber,
+                warning_subscriber,
+                None,
+                Arc::clone(&scanner.warnings),
+            )
+            .await;
+        }
+        let mut warnings = scanner.warnings.lock().unwrap();
+        assert_eq!(warnings.need_connections.held_back, 2);
+        assert_eq!(
+            warnings.admit(&Warning::PeerTimedOut, Instant::now()),
+            Some(0)
+        );
+        assert_eq!(
+            warnings.admit(&Warning::PeerTimedOut, Instant::now()),
+            Some(0)
+        );
+    }
+
+    /// A node dials its first peers with one "Looking for connections" per required peer; only
+    /// the ones after those tell of a lost or unreachable peer.
+    #[test]
+    fn only_the_first_dials_of_a_node_up_to_its_required_peers_are_initial() {
+        let need = |connected| Warning::NeedConnections {
+            connected,
+            required: 2,
+        };
+        let mut dials = InitialDials::default();
+        assert!(!dials.is_initial(&Warning::CouldNotConnect));
+        assert!(dials.is_initial(&need(0)));
+        assert!(dials.is_initial(&need(1)));
+        assert!(!dials.is_initial(&need(1)));
+        assert!(!dials.is_initial(&need(0)));
+    }
+
+    /// The node closes both channels when it stops, and the warnings that tell why may still be
+    /// queued when the info channel is seen closed: the forwarder logs them all.
+    #[tokio::test]
+    async fn the_warnings_of_a_stopped_node_are_all_forwarded() {
+        use bdk_kyoto::bip157::tokio::sync::mpsc;
+
+        const WARNINGS: u64 = 8;
+        let (info, info_subscriber) = mpsc::channel(1);
+        let (warn, warning_subscriber) = mpsc::unbounded_channel();
+        drop(info);
+        for _ in 0..WARNINGS {
+            warn.send(Warning::CouldNotConnect).unwrap();
+        }
+        drop(warn);
+        let throttles = Arc::<Mutex<WarningThrottles>>::default();
+        CBFScanner::traces(
+            info_subscriber,
+            warning_subscriber,
+            None,
+            Arc::clone(&throttles),
+        )
+        .await;
+        let throttles = throttles.lock().unwrap();
+        assert_eq!(throttles.could_not_connect.held_back, WARNINGS - 1);
+    }
+
+    #[tokio::test]
+    async fn work_without_progress_fails_once_the_stall_timeout_has_passed() {
+        let progress = Notify::new();
+        let start = Instant::now();
+        let result = unless_stalled(std::future::pending::<()>(), &progress, STALL).await;
+        assert!(
+            matches!(result, Err(SyncError::Stalled(stall)) if stall == STALL),
+            "{result:?}"
+        );
+        assert!(start.elapsed() >= STALL);
+    }
+
+    #[tokio::test]
+    async fn work_that_makes_progress_may_take_longer_than_the_stall_timeout() {
+        let progress = Arc::new(Notify::new());
+        let notifier = Arc::clone(&progress);
+        let work = async move {
+            for _ in 0..10 {
+                time::sleep(STALL / 3).await;
+                notifier.notify_one();
+            }
+            7
+        };
+        let start = Instant::now();
+        assert_eq!(unless_stalled(work, &progress, STALL).await.ok(), Some(7));
+        assert!(start.elapsed() > STALL * 3);
     }
 
     #[test]

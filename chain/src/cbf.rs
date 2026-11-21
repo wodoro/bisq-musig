@@ -51,7 +51,10 @@ use tracing::{debug, info, warn};
 use crate::observe::{
     BlockRef, BoxFuture, BroadcastOutcome, Broadcaster, ChainSource, HeaderRef, Submission,
 };
-use crate::{CBFScanner, ChainApi, ChainApiError};
+use crate::{
+    CBFScanner, ChainApi, ChainApiError, MAX_PEER_CONNECTION_TIME, NodeRuntime,
+    PEER_RESPONSE_TIMEOUT, WarningThrottles,
+};
 
 /// How many filters below the synced tip are kept, besides those a scan still waits for. Older
 /// ones are downloaded again on demand.
@@ -62,8 +65,8 @@ pub const FILTER_KEEP: u32 = 2016;
 pub const RELAY_WAIT: Duration = Duration::from_secs(15);
 
 /// How long a stopped node waits before it is started again, so that a peer that refuses every
-/// connection does not have one started on every call.
-const RESTART_PAUSE: Duration = Duration::from_secs(10);
+/// connection does not have one started on every call. Public for the tests that count restarts.
+pub const RESTART_PAUSE: Duration = Duration::from_secs(10);
 
 /// How long a read of the node is waited for: a header, a block or the relay floor.
 pub const READ_WAIT: Duration = Duration::from_secs(30);
@@ -382,6 +385,8 @@ impl CbfChain {
             config,
             cache: Arc::clone(&cache),
             requester: Mutex::new(None),
+            warnings: Arc::default(),
+            new_runtime: NodeRuntime::new,
         };
         Ok(Self::with_node(
             Box::new(node),
@@ -790,6 +795,10 @@ struct Bip157Node {
     config: CbfConfig,
     cache: Arc<Mutex<FilterCache>>,
     requester: Mutex<Option<(Requester, Instant)>>,
+    /// Shared by the node and the ones started after it stopped.
+    warnings: Arc<Mutex<WarningThrottles>>,
+    /// [`NodeRuntime::new`], or one that fails in a test.
+    new_runtime: fn(&str) -> std::io::Result<NodeRuntime>,
 }
 
 impl Bip157Node {
@@ -816,10 +825,15 @@ impl Bip157Node {
             checkpoint = config.checkpoint.height,
             "Starting the compact block filter node of the chain engine."
         );
-        // Only the peers the user named: no DNS seeds, no peers they gossip.
+        // Only the peers the user named: no DNS seeds, no peers they gossip. So the node stops
+        // once it has used them all, also when `bip157` drops every peer after 30 minutes
+        // without a new header (`MAX_PEER_CONNECTION_TIME`); the next start, after
+        // `RESTART_PAUSE`, syncs the headers and filters from the checkpoint again.
         let (node, client) = Builder::new(config.network)
             .add_peers(config.peers.iter().cloned())
             .whitelist_only()
+            .response_timeout(PEER_RESPONSE_TIMEOUT)
+            .maximum_connection_time(MAX_PEER_CONNECTION_TIME)
             .required_peers(config.required_peers)
             .chain_state(ChainState::Checkpoint(config.checkpoint))
             .fetch_witness_data()
@@ -830,15 +844,36 @@ impl Bip157Node {
             warn_rx,
             event_rx,
         } = client;
+        // A node that stops for want of peers leaves its other peers' tasks connected and
+        // spinning, one more set at each restart, unless their runtime goes with it (H2). So
+        // without a runtime of its own the node does not run: its requester is returned
+        // stopped, its calls fail, and the next start is due after `RESTART_PAUSE`.
+        let runtime = match (self.new_runtime)("cbf-engine") {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                warn!("The compact block filter node did not start, for want of a runtime: {e}");
+                return requester;
+            }
+        };
         let cache = Arc::clone(&self.cache);
         tokio::spawn(async move {
-            match node.run().await {
+            let stopped = match runtime.spawn(node.run()).await {
+                Ok(stopped) => stopped.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match stopped {
                 Ok(()) => info!("The compact block filter node stopped."),
                 Err(e) => warn!("The compact block filter node stopped: {e}"),
             }
+            drop(runtime);
             lock(&cache).stopped(generation);
         });
-        tokio::spawn(CBFScanner::traces(info_rx, warn_rx));
+        tokio::spawn(CBFScanner::traces(
+            info_rx,
+            warn_rx,
+            None,
+            Arc::clone(&self.warnings),
+        ));
         tokio::spawn(follow(event_rx, Arc::clone(&self.cache), generation));
         requester
     }
