@@ -36,7 +36,7 @@
 
   - affected branch, commit, crate, protocol document, RPC endpoint, or test
     environment;
-  - affected component, such as `protocol`, `wallet`, `rpc`, `mem`, `testenv`,
+  - affected component, such as `protocol`, `wallet`, `rpc`, `testenv`,
     PSBT handling, MuSig/adaptor-signature flow, swap transaction construction,
     script paths, wallet service, storage, or chain-access logic;
   - whether the issue affects key aggregation, nonce generation or reuse,
