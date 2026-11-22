@@ -41,16 +41,17 @@ use crate::fee_estimate::{FeeEstimate, FeeEstimator};
 use crate::pb::convert::{CheckInSignedRange as _, SentNonceShares, TryProtoInto};
 pub use crate::pb::musigrpc::musig_server::MusigServer;
 use crate::pb::musigrpc::{
-    BumpFeeRequest, BumpFeeResponse, CloseTradeRequest, CloseTradeResponse,
-    CustomCloseTradeRequest, CustomCloseTradeResponse, CustomPayoutPreview, CustomPayoutPsbt,
-    CustomPayoutPsbtRequest, CustomPayoutStatus, DepositPsbt, DepositTxSignatureRequest,
-    FeeRateBounds, FeeRateNegotiation, GetTradeStatusRequest, NonceSharesMessage,
-    NonceSharesRequest, PartialSignaturesMessage, PartialSignaturesRequest, PubKeySharesRequest,
-    PubKeySharesResponse, PublishDepositTxRequest, PublishWarningTxRequest,
-    PublishWarningTxResponse, SetFeeRateEstimateRequest, SetFeeRateEstimateResponse,
-    SubscribeTradeChainStatusRequest, SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest,
-    SwapTxSignatureResponse, TradeChainStatus as TradeChainStatusProto, TradeOutputSpend,
-    TradeStatus, TxConfirmationStatus, TxKind, musig_server,
+    AbortTradeSetupRequest, AbortTradeSetupResponse, BumpFeeRequest, BumpFeeResponse,
+    CloseTradeRequest, CloseTradeResponse, CustomCloseTradeRequest, CustomCloseTradeResponse,
+    CustomPayoutPreview, CustomPayoutPsbt, CustomPayoutPsbtRequest, CustomPayoutStatus,
+    DepositPsbt, DepositTxSignatureRequest, FeeRateBounds, FeeRateNegotiation,
+    GetTradeStatusRequest, NonceSharesMessage, NonceSharesRequest, PartialSignaturesMessage,
+    PartialSignaturesRequest, PubKeySharesRequest, PubKeySharesResponse, PublishDepositTxRequest,
+    PublishWarningTxRequest, PublishWarningTxResponse, SetFeeRateEstimateRequest,
+    SetFeeRateEstimateResponse, SubscribeTradeChainStatusRequest,
+    SubscribeTxConfirmationStatusRequest, SwapTxSignatureRequest, SwapTxSignatureResponse,
+    TradeChainStatus as TradeChainStatusProto, TradeOutputSpend, TradeStatus, TxConfirmationStatus,
+    TxKind, musig_server,
 };
 pub use crate::pb::walletrpc::wallet_server::WalletServer;
 use crate::pb::walletrpc::{
@@ -62,6 +63,8 @@ use crate::protocol::{
     TradeModelMemoryStore, TradeModelStore as _,
 };
 use crate::replay::{Replay, StepRequest, StepStore};
+pub use crate::setups::{SETUP_SWEEP_PERIOD, SETUP_TTL, WallClock};
+use crate::setups::{SetupAbort, SetupStarts};
 use crate::trade_store::StoreOutbox;
 use crate::trade_wallet::TradeWallet;
 use crate::wallet::{TxConfidence, WalletService};
@@ -83,6 +86,8 @@ pub struct MusigImpl {
     /// The client's or the node's fee estimate (ADR-0003 D1): what a new trade's fee rate ranges
     /// are taken from, and a lower bound of a bump target.
     fee_estimator: Arc<FeeEstimator>,
+    /// When each setup of this run started, for `SETUP_TTL` (ADR-0002 D2).
+    setup_starts: Arc<SetupStarts>,
 }
 
 impl MusigImpl {
@@ -127,6 +132,30 @@ impl MusigImpl {
         };
         let task = tokio::spawn(driver.run(interval));
         self.chain_engine = Some(engine);
+        (self, task)
+    }
+
+    /// Measures `SETUP_TTL` on `clock` instead of the system's wall clock, also in the task of
+    /// [`Self::with_setup_expiry`] if it already started. For tests: musigd keeps the system
+    /// clock. A setup started before the call keeps the start time its `InitTrade` read from the
+    /// clock before, so set the clock before the first setup.
+    #[must_use]
+    pub fn with_wall_clock(self, clock: WallClock) -> Self {
+        self.setup_starts.set_clock(clock);
+        self
+    }
+
+    /// Starts the task that aborts each setup still uncommitted `SETUP_TTL` after its `InitTrade`
+    /// and releases its coins (ADR-0002 D2, ADR-0004 D5), and retries the pending releases of
+    /// aborted setups, every `period`. The task also opens the trade store, so the coins of the
+    /// setups that a restart aborted are released with no client call. Call it after
+    /// [`Self::with_trade_store`] and inside a Tokio runtime; without a trade wallet no task
+    /// starts. The task runs until the runtime ends, so its handle ends only if it panicked.
+    pub fn with_setup_expiry(self, period: Duration) -> (Self, Option<JoinHandle<()>>) {
+        let task = self
+            .setup_abort()
+            .ok()
+            .map(|abort| tokio::spawn(abort.run_sweeps(period)));
         (self, task)
     }
 
@@ -304,6 +333,17 @@ impl MusigImpl {
         })
     }
 
+    /// The abort of this daemon's setups, which needs the trade wallet.
+    pub(crate) fn setup_abort(&self) -> Result<SetupAbort> {
+        Ok(SetupAbort {
+            models: Arc::clone(&self.trade_models),
+            durable: Arc::clone(&self.durable),
+            steps: Arc::clone(&self.steps),
+            starts: Arc::clone(&self.setup_starts),
+            wallet: Arc::clone(self.trade_wallet()?),
+        })
+    }
+
     /// Opens the trade store and reloads its trades, once the trade wallet is open. Not on the
     /// blocking pool nor under the wallet lock, as the open waits for the wallet.
     async fn trades_ready(&self) -> Result<()> {
@@ -334,6 +374,7 @@ impl MusigImpl {
             run_blocking(move || {
                 let mut trade_model = lock_trade_model(&trade_model)?;
                 let trade_id = request.trade_id().to_owned();
+                refuse_if_aborted(&durable, &trade_id)?;
                 steps.run(&trade_id, request.step(), || {
                     let outcome = refuse_if_degraded(&durable, &trade_id)
                         .and_then(|()| handler(request, &mut trade_model));
@@ -395,6 +436,7 @@ impl MusigImpl {
                     .block_on(trade_wallet.lock())
                     .map_err(|e| status_from(&e))?;
                 let mut trade_model = lock_trade_model(&trade_model)?;
+                refuse_if_aborted(&durable, &trade_id)?;
                 steps.run(&trade_id, request.step(), || {
                     let gate = if exempt(&request, &trade_model) {
                         Ok(())
@@ -497,7 +539,7 @@ fn outbox_failure(trade_id: &str, error: &impl Display) -> Status {
     error::status(Reason::StoreFailure, "trade store failure")
 }
 
-fn trade_not_found(trade_id: &str) -> Status {
+pub(crate) fn trade_not_found(trade_id: &str) -> Status {
     error::status(
         Reason::TradeNotFound,
         format!("missing trade with id: {trade_id}"),
@@ -514,8 +556,17 @@ fn decode_own_tx(bytes: &[u8]) -> Result<Transaction> {
 
 /// Locks a trade model. One whose lock was poisoned by a panicking handler may be half updated,
 /// so it is refused rather than used: the trade is quarantined, the others go on.
-fn lock_trade_model(trade_model: &Mutex<TradeModel>) -> Result<MutexGuard<'_, TradeModel>> {
+pub(crate) fn lock_trade_model(
+    trade_model: &Mutex<TradeModel>,
+) -> Result<MutexGuard<'_, TradeModel>> {
     trade_model.lock().map_err(|_| quarantined())
+}
+
+/// Refuses a step of a setup aborted while the step waited for the trade's lock (ADR-0004 D5):
+/// the abort runs under that lock and marks the trade before its write, so a step that holds it
+/// and finds no abort signs and locks coins only for a setup that is not aborted.
+fn refuse_if_aborted(durable: &DurableTrades, trade_id: &str) -> Result<()> {
+    durable.unavailable(trade_id).map_or(Ok(()), Err)
 }
 
 /// Refuses a new step of a degraded trade (ADR-0004 D3, INV-0004-16), which is watch-only: a
@@ -762,7 +813,27 @@ fn fresh_estimate(estimate: FeeEstimate) -> Result<FeeRate> {
 
 /// The longest trade id `InitTrade` takes, in bytes. Each id gets a row of the trade store that
 /// outlives a restart, so its size is bounded; bisq2's ids are far shorter.
-const MAX_TRADE_ID_LEN: usize = 256;
+pub(crate) const MAX_TRADE_ID_LEN: usize = 256;
+
+/// Refuses an empty trade id or one longer than [`MAX_TRADE_ID_LEN`].
+fn check_trade_id(trade_id: &str) -> Result<()> {
+    if trade_id.is_empty() {
+        return Err(
+            DaemonError::new(Reason::InvalidRequest, "trade id must not be empty")
+                .with_field("tradeId")
+                .into(),
+        );
+    }
+    if trade_id.len() > MAX_TRADE_ID_LEN {
+        return Err(DaemonError::new(
+            Reason::InvalidRequest,
+            format!("trade id must not be longer than {MAX_TRADE_ID_LEN} bytes"),
+        )
+        .with_field("tradeId")
+        .into());
+    }
+    Ok(())
+}
 
 /// Whether trades may run on `network`. Only test networks: the daemon is not ready for real
 /// coins yet.
@@ -791,8 +862,12 @@ const MAX_TRADE_ID_LEN: usize = 256;
 /// - `PublishDepositTx` returns once the deposit is durable and submits it in the background
 ///   (ADR-0005 D5); it still waits for the node, and no work package owns this yet (WP-07, which
 ///   was to, left it open);
-/// - the reserved coins of an aborted, abandoned or lost trade can be released, by the daemon or
-///   through an RPC (RP-04); no RPC unlocks a coin today;
+/// - the reserved coins of a committed trade that never spends them are released (RP-04): a setup
+///   that its own `SignDepositTx` did not commit is released by `AbortTradeSetup`, at `SETUP_TTL`
+///   and at a restart (ADR-0004 D5), and a maker's deposit inputs by the deposit timeout's reclaim,
+///   but those of a trade closed cooperatively before its deposit was published, or moved on by its
+///   own step before its deposit confirmed, stay locked; and the aborted setup rows and their
+///   in-memory marks, one per setup a taker starts, are never pruned (D10);
 /// - a replaced or dropped deposit is noticed, reported to the client, and its wallet record and
 ///   coin reservation released (RW-02);
 /// - the daemon checks the deposit's confirmation before it releases a key share, or the protocol
@@ -924,21 +999,7 @@ impl musig_server::Musig for MusigImpl {
             let trade_wallet = Arc::clone(self.trade_wallet()?);
             // The first precondition of ADR-0009 D3: STORE_LOCKED until the wallet is open.
             self.trades_ready().await?;
-            if request.trade_id.is_empty() {
-                return Err(
-                    DaemonError::new(Reason::InvalidRequest, "trade id must not be empty")
-                        .with_field("tradeId")
-                        .into(),
-                );
-            }
-            if request.trade_id.len() > MAX_TRADE_ID_LEN {
-                return Err(DaemonError::new(
-                    Reason::InvalidRequest,
-                    format!("trade id must not be longer than {MAX_TRADE_ID_LEN} bytes"),
-                )
-                .with_field("tradeId")
-                .into());
-            }
+            check_trade_id(&request.trade_id)?;
             // A stored trade that is not served: an aborted setup is SETUP_ABORTED (ADR-0009 D4),
             // an unloadable record TRADE_QUARANTINED.
             if let Some(refused) = self.durable.unavailable(&request.trade_id) {
@@ -951,10 +1012,11 @@ impl musig_server::Musig for MusigImpl {
             }
             // Read before the wallet is locked, as a fetch from the node can take its timeout.
             let estimate = self.fee_estimator.estimate(Instant::now()).await;
-            let (steps, trade_models, durable) = (
+            let (steps, trade_models, durable, setup_starts) = (
                 Arc::clone(&self.steps),
                 Arc::clone(&self.trade_models),
                 Arc::clone(&self.durable),
+                Arc::clone(&self.setup_starts),
             );
             run_blocking(move || {
                 // Checked again before waiting for the wallet, and under its lock, which every
@@ -966,6 +1028,11 @@ impl musig_server::Musig for MusigImpl {
                 let mut wallet = Handle::current()
                     .block_on(trade_wallet.lock())
                     .map_err(|e| status_from(&e))?;
+                // An abort, which takes the wallet lock too, may have ended the setup meanwhile
+                // and dropped its model and stored steps: its id is never set up again.
+                if let Some(refused) = durable.unavailable(&request.trade_id) {
+                    return Err(refused);
+                }
                 if let Some(response) = init_trade_replay(&steps, &trade_models, &request)? {
                     return Ok(response);
                 }
@@ -1009,6 +1076,7 @@ impl musig_server::Musig for MusigImpl {
                         "trade already exists",
                     ));
                 }
+                setup_starts.start(&request.trade_id);
                 Ok(response)
             })
             .await
@@ -1676,6 +1744,23 @@ impl musig_server::Musig for MusigImpl {
             );
             Ok(SetFeeRateEstimateResponse {})
         })
+    }
+
+    #[instrument(skip_all)]
+    async fn abort_trade_setup(
+        &self,
+        request: Request<AbortTradeSetupRequest>,
+    ) -> Result<Response<AbortTradeSetupResponse>> {
+        handle_request_async(request, |request| async move {
+            let abort = self.setup_abort()?;
+            self.trades_ready().await?;
+            check_trade_id(&request.trade_id)?;
+            let trade_id = request.trade_id;
+            run_blocking(move || abort.abort(&trade_id))
+                .await
+                .map(Into::into)
+        })
+        .await
     }
 
     #[instrument(skip_all)]
@@ -3028,6 +3113,7 @@ mod tests {
                 chain_engine: Some(Arc::clone(&engine)),
                 durable: Arc::default(),
                 fee_estimator: Arc::default(),
+                setup_starts: Arc::default(),
             };
             let published = musig
                 .broadcast_trade_tx("trade", &tx, forget_if_refused)
@@ -3096,6 +3182,7 @@ mod tests {
                 chain_engine: Some(Arc::clone(&engine)),
                 durable: Arc::default(),
                 fee_estimator: Arc::default(),
+                setup_starts: Arc::default(),
             };
             let tx = Transaction {
                 version: Version::TWO,
@@ -3177,6 +3264,7 @@ mod tests {
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let published = musig.broadcast_trade_tx("trade", &b, true).await;
         assert_eq!(published.ok(), Some(b.compute_txid()));
@@ -3242,6 +3330,7 @@ mod tests {
             chain_engine: None,
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: "trade".to_owned(),
@@ -3301,6 +3390,7 @@ mod tests {
             ))),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let trade_id = "no-tip";
         assert!(musig.trade_models.add_trade_model(TradeModel::new(
@@ -3338,6 +3428,7 @@ mod tests {
             ))),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let release = || {
             Request::new(SwapTxSignatureRequest {
@@ -3393,6 +3484,7 @@ mod tests {
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: trade_id.clone(),
@@ -3456,6 +3548,7 @@ mod tests {
             chain_engine: engine,
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let with_engine = musig(Some(Arc::clone(&engine)));
         let without_engine = musig(None);
@@ -3531,6 +3624,7 @@ mod tests {
             chain_engine: engine.cloned(),
             durable,
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let ended = |musig: MusigImpl| {
             let trade_id = trade_id.clone();
@@ -3608,6 +3702,7 @@ mod tests {
             ))),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let subscribe = |trade_id: &str| {
             musig.subscribe_trade_chain_status(Request::new(SubscribeTradeChainStatusRequest {
@@ -3714,6 +3809,7 @@ mod tests {
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         (musig, engine, outbox)
     }
@@ -3810,6 +3906,7 @@ mod tests {
             chain_engine: Some(engine),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         assert_eq!(
             state_of(&musig),
@@ -3923,6 +4020,7 @@ mod tests {
             chain_engine: Some(Arc::clone(&engine)),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let with_witness = |byte| Transaction {
             version: Version::TWO,
@@ -4071,6 +4169,7 @@ mod tests {
                 chain_engine: Some(Arc::clone(&self.engine)),
                 durable: Arc::default(),
                 fee_estimator: Arc::default(),
+                setup_starts: Arc::default(),
             }
         }
     }
@@ -4521,6 +4620,7 @@ mod tests {
             chain_engine: first.chain_engine.clone(),
             durable: Arc::clone(&first.durable),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let again = rerun
             .publish_warning_tx(publish_warning())
@@ -4753,6 +4853,7 @@ mod tests {
             trade_models: Arc::clone(&first.trade_models),
             durable: Arc::clone(&first.durable),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let again = rerun
             .publish_warning_tx(publish_warning())
@@ -5274,6 +5375,7 @@ mod tests {
             chain_engine: Some(engine),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
 
         let response = musig
@@ -5368,6 +5470,7 @@ mod tests {
             chain_engine: Some(engine),
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         let response = musig
             .publish_warning_tx(publish_warning())
@@ -5481,6 +5584,7 @@ mod tests {
             chain_engine: None,
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         (musig, wallet)
     }
@@ -5652,6 +5756,7 @@ mod tests {
             chain_engine: None,
             durable: Arc::default(),
             fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
         };
         (restarted, wallet)
     }

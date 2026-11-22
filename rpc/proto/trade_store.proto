@@ -50,6 +50,14 @@ message TradeRecord {
   optional bytes custom_payout_signed_tx = 22;
 }
 
+// The record of a setup row (status setup or aborted), which holds no secret: the coins that
+// the setup's GetNonceShares locked (ADR-0004 D5), each a consensus-encoded outpoint. A setup row
+// lists them from that step on; an aborted row keeps them until the wallet unlocked them, and is
+// emptied then. A row written before this message has an empty record: it lists nothing.
+message SetupRecord {
+  repeated bytes reserved_coins = 1;
+}
+
 // Block counts, each at most 65535.
 message TimingPolicy {
   uint32 swap_margin = 1;

@@ -81,7 +81,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ])
         .serde_serialized_types(&[
             "SubscribeTradeChainStatusRequest", "GetTradeStatusRequest", "TradeStatus",
-            "SetFeeRateEstimateResponse", "CustomPayoutStatus", "CustomPayoutPreview"
+            "SetFeeRateEstimateResponse", "CustomPayoutStatus", "CustomPayoutPreview",
+            "AbortTradeSetupRequest", "AbortTradeSetupResponse"
         ])
         .serde_serialized_type("TradeChainStatus", &[
             rev_hex("depositTxId")

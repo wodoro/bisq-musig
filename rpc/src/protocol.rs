@@ -36,6 +36,8 @@ pub trait TradeModelStore {
     /// one is kept and `false` returned.
     fn add_trade_model(&self, trade_model: TradeModel) -> bool;
     fn get_trade_model(&self, trade_id: &str) -> Option<Arc<Mutex<TradeModel>>>;
+    /// Removes the trade, as an aborted setup is (ADR-0004 D5); returns whether it was there.
+    fn remove_trade_model(&self, trade_id: &str) -> bool;
 }
 
 pub type TradeModelMemoryStore = Mutex<BTreeMap<String, Arc<Mutex<TradeModel>>>>;
@@ -62,6 +64,13 @@ impl TradeModelStore for TradeModelMemoryStore {
             .unwrap_or_else(PoisonError::into_inner)
             .get(trade_id)
             .map(Arc::clone)
+    }
+
+    fn remove_trade_model(&self, trade_id: &str) -> bool {
+        self.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(trade_id)
+            .is_some()
     }
 }
 

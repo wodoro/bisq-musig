@@ -81,7 +81,8 @@ pub const fn class(reason: Reason) -> (Code, Outcome) {
         | R::TradeWalletNotConfigured
         | R::TradesDisabledOnNetwork
         | R::ProtocolVersionUnsupported
-        | R::DepositTimedOut => (Code::FailedPrecondition, NotAppliedPermanent),
+        | R::DepositTimedOut
+        | R::TradeCommitted => (Code::FailedPrecondition, NotAppliedPermanent),
         R::InvalidRequest
         | R::InvalidPeerData
         | R::PeerSignatureInvalid
@@ -511,6 +512,7 @@ mod tests {
                     R::TradesDisabledOnNetwork,
                     R::ProtocolVersionUnsupported,
                     R::DepositTimedOut,
+                    R::TradeCommitted,
                 ],
                 C::FailedPrecondition,
                 O::NotAppliedPermanent,

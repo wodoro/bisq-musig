@@ -10,25 +10,38 @@
 //! in a step of its own before it tries a transition. If a commit fails, the step fails, so no
 //! payload of an uncommitted state leaves, and the model is reloaded the same way.
 //! `Init` is not stored beyond a setup row with no secret: its unused secret nonces cannot be
-//! stored, so a restart aborts the setup (D5). A model past `Init` with no committed record cannot
-//! be reloaded, as its nonces are spent: it is committed as it stands, and if that fails it stays
-//! uncommitted until a later call commits it.
+//! stored, so a restart aborts the setup (D5). The row lists the coins that the setup locked, once
+//! a step locked them, so that whatever aborts the setup (a restart, the client, `SETUP_TTL`)
+//! releases them. A model past `Init` with no committed record cannot be reloaded, as its nonces
+//! are spent: it is committed as it stands, and if that fails it stays uncommitted until a later
+//! call commits it.
+//!
+//! Release rule of an aborted setup: the abort is on disk first and its row keeps the coins until
+//! the wallet unlocked them, so a lock that a crash or a failed unlock leaves is still listed; the
+//! row is emptied only then. A coin that a loaded trade's deposit or a queued tx spends is never
+//! unlocked. At open the coins of a row that was still a setup are released (they stayed locked
+//! since the setup took them, so no other trade can hold them), and those an aborted row still
+//! lists only when every record and outbox entry loaded, as a coin released before may since be
+//! another trade's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use bdk_wallet::bitcoin::OutPoint;
+use bdk_wallet::bitcoin::{OutPoint, consensus};
 use chain::observe::Submission;
+use prost::Message as _;
 use protocol::chain_watch::FINAL_DEPTH;
 use protocol::state::{TradeErrorState, TradeState};
 use tonic::Status;
 use tracing::{debug, error, info, warn};
+use wallet::protocol_wallet_api::ProtocolWalletApi;
 use zeroize::Zeroizing;
 
 use crate::bmp_wallet_service::WalletNotOpen;
-use crate::chain_engine::{ChainEngine, OutboxEntry};
+use crate::chain_engine::{ChainEngine, Outbox as _, OutboxEntry};
 use crate::error::{self, DaemonError, Reason};
+use crate::pb::trade_store as pb;
 use crate::protocol::{TradeModel, TradeModelMemoryStore, TradeModelStore as _};
 use crate::trade_store::{RowStatus, StoreError, StoreOutbox, TradeRow, TradeStore, blocking};
 use crate::trade_wallet::TradeWallet;
@@ -39,7 +52,7 @@ const STORE_FAILURE: &str = "trade store failure";
 /// Why a stored trade is not served.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Unavailable {
-    /// A setup that a restart ended (D5).
+    /// A setup that a restart, the client or `SETUP_TTL` ended (D5).
     Aborted,
     /// A record that does not load (D3, `quarantined`: nothing runs for it).
     Unloadable,
@@ -60,7 +73,7 @@ impl Unavailable {
         match self {
             Self::Aborted => error::status(
                 Reason::SetupAborted,
-                "the trade setup was aborted by a restart; start a new trade",
+                "the trade setup was aborted; start a new trade",
             ),
             Self::Unloadable => DaemonError::new(
                 Reason::TradeQuarantined,
@@ -77,6 +90,27 @@ struct Committed {
     state_seq: u64,
     /// `None` for a setup row.
     record: Option<Zeroizing<Vec<u8>>>,
+    /// The `SetupRecord` last written to a setup row; empty for other rows.
+    setup_record: Vec<u8>,
+}
+
+/// What an abort's release of a setup's coins did (D5).
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct Released {
+    /// The coins this release unlocked.
+    pub(crate) released: Vec<OutPoint>,
+    /// The coins that stay locked: the wallet refused the unlock, or a trade's coins could not
+    /// be read. Retried by [`DurableTrades::retry_releases`].
+    pub(crate) pending: Vec<OutPoint>,
+}
+
+/// What a reload found besides the served trades.
+#[derive(Default)]
+struct Reloaded {
+    /// Whether every live record loaded.
+    all_loaded: bool,
+    /// The coins still listed by rows that an earlier run aborted.
+    leftovers: Vec<(String, Vec<OutPoint>)>,
 }
 
 #[derive(Default)]
@@ -90,12 +124,20 @@ pub(crate) struct DurableTrades {
     opening: tokio::sync::Mutex<()>,
     committed: Mutex<BTreeMap<String, Committed>>,
     /// Stored trades that are not served, with the reason.
+    // TODO(RP-03): never pruned, like the aborted rows (ADR-0004 D10): one entry per setup that a
+    // taker starts, so a cheap cycle of aborted setups grows it for the life of the process.
     unavailable: Mutex<BTreeMap<String, Unavailable>>,
     /// The last reason the store did not open, logged once rather than at every try.
     open_failure: Mutex<Option<String>>,
     /// Served trades that a reload left without a part of their defence: one whose chain watch
     /// could not be set up, or whose stored outbox entry does not load and is not sent.
     degraded: Mutex<BTreeSet<String>>,
+    /// Aborted setups whose release is not complete, with the coins still locked; an empty list
+    /// is one whose row could not be emptied yet (D5).
+    releases: Mutex<BTreeMap<String, Vec<OutPoint>>>,
+    /// Coins that aborted rows of an earlier run still list, held back by the release rule as a
+    /// record or outbox entry did not load: reported as pending, released by no call of this run.
+    held_back: Mutex<BTreeMap<String, Vec<OutPoint>>>,
 }
 
 impl DurableTrades {
@@ -152,7 +194,7 @@ impl DurableTrades {
         // The key setup, pragma checks and the reload's reads and writes wait for the disk.
         let store = Arc::new(blocking(|| TradeStore::open(dir, &key)).map_err(fail)?);
         drop(key);
-        let all_loaded = blocking(|| self.reload(&store, models, wallet)).map_err(fail)?;
+        let reloaded = blocking(|| self.reload(&store, models, wallet)).map_err(fail)?;
         let mut queued = vec![];
         let mut all_entries_loaded = true;
         if let Some(outbox) = &self.outbox {
@@ -170,7 +212,24 @@ impl DurableTrades {
             queued = restored.entries;
         }
         lock_queued_child_coins(&queued, wallet).await;
-        if all_loaded && all_entries_loaded {
+        let all_loaded = reloaded.all_loaded && all_entries_loaded;
+        let leftovers = if all_loaded {
+            reloaded.leftovers
+        } else {
+            let coins: usize = reloaded.leftovers.iter().map(|(_, c)| c.len()).sum();
+            if coins > 0 {
+                warn!(
+                    coins,
+                    "Coins that aborted setups still list stay locked until a restart at which \
+                     every record and outbox entry loads: one may since be another trade's."
+                );
+            }
+            lock(&self.held_back).extend(reloaded.leftovers);
+            vec![]
+        };
+        self.release_at_open(&store, models, wallet, leftovers)
+            .await;
+        if all_loaded {
             release_stray_coin_locks(models, &queued, wallet).await;
         }
         *lock(&self.store) = Some(store);
@@ -193,15 +252,19 @@ impl DurableTrades {
     }
 
     /// Loads every row: a setup becomes aborted, a live trade is served again and watched from
-    /// its start height. Returns whether every live record loaded. A trade that an earlier,
-    /// failed open already loaded is skipped, so a retry loads and watches each trade once.
+    /// its start height. Returns whether every live record loaded, and the coins that setup rows
+    /// list. A trade that an earlier, failed open already loaded is skipped, so a retry loads and
+    /// watches each trade once.
     fn reload(
         &self,
         store: &TradeStore,
         models: &TradeModelMemoryStore,
         wallet: &dyn TradeWallet,
-    ) -> Result<bool, StoreError> {
-        let mut all_loaded = true;
+    ) -> Result<Reloaded, StoreError> {
+        let mut reloaded = Reloaded {
+            all_loaded: true,
+            ..Reloaded::default()
+        };
         for row in store.trades()? {
             let trade_id = row.trade_id.clone();
             if models.get_trade_model(&trade_id).is_some() {
@@ -214,7 +277,7 @@ impl DurableTrades {
                     {
                         if !self.track(&model) {
                             lock(&self.degraded).insert(trade_id.clone());
-                            all_loaded = false;
+                            reloaded.all_loaded = false;
                         }
                         if !model.fits_network_margins() {
                             warn!(
@@ -228,6 +291,7 @@ impl DurableTrades {
                             Committed {
                                 state_seq: row.state_seq,
                                 record: Some(row.record),
+                                setup_record: vec![],
                             },
                         );
                         info!(trade_id, state = %model.state(), "Trade reloaded.");
@@ -240,12 +304,21 @@ impl DurableTrades {
                         );
                         error!(trade_id, reason, "A stored trade cannot be loaded.");
                         lock(&self.unavailable).insert(trade_id, Unavailable::Unloadable);
-                        all_loaded = false;
+                        reloaded.all_loaded = false;
                     }
                 },
                 RowStatus::Setup | RowStatus::Aborted => {
+                    let coins = setup_coins(&trade_id, &row.record);
                     if row.status == RowStatus::Setup {
-                        if store.abort_setup(&trade_id)? {
+                        // Kept at once, so that an open that fails after this abort, or on a
+                        // write that was applied all the same, leaves the coins to the next
+                        // one, which reads the row as aborted. No release runs before an open
+                        // succeeds, and the next one aborts a row that is still a setup.
+                        let aborted = store.abort_setup(&trade_id);
+                        if !matches!(aborted, Ok(false)) && !coins.is_empty() {
+                            lock(&self.releases).insert(trade_id.clone(), coins);
+                        }
+                        if aborted? {
                             info!(trade_id, "Trade setup aborted by the restart.");
                         } else {
                             error!(
@@ -254,12 +327,44 @@ impl DurableTrades {
                                  may use this directory."
                             );
                         }
+                    } else if !coins.is_empty() && !lock(&self.releases).contains_key(&trade_id) {
+                        reloaded.leftovers.push((trade_id.clone(), coins));
                     }
                     lock(&self.unavailable).insert(trade_id, Unavailable::Aborted);
                 }
             }
         }
-        Ok(all_loaded)
+        Ok(reloaded)
+    }
+
+    /// Releases at open the coins that aborted setup rows list (see the release rule): those of
+    /// the setups that this or an earlier, failed open aborted always, and `leftovers` only when
+    /// the caller found every record and entry loaded. A wallet that is busy or fails leaves
+    /// them to [`Self::retry_releases`].
+    async fn release_at_open(
+        &self,
+        store: &TradeStore,
+        models: &TradeModelMemoryStore,
+        wallet: &dyn TradeWallet,
+        leftovers: Vec<(String, Vec<OutPoint>)>,
+    ) {
+        // Before the store is open no abort runs, so every pending release is of a setup that
+        // an open aborted.
+        let setups: Vec<_> = lock(&self.releases)
+            .iter()
+            .map(|(id, coins)| (id.clone(), coins.clone()))
+            .collect();
+        if setups.is_empty() && leftovers.is_empty() {
+            return;
+        }
+        let Ok(mut wallet) = wallet.lock().await else {
+            warn!("The wallet is not available: the coins of aborted setups are released later.");
+            lock(&self.releases).extend(leftovers);
+            return;
+        };
+        for (trade_id, coins) in setups.into_iter().chain(leftovers) {
+            self.release_coins(Some(store), &mut *wallet, models, &trade_id, coins);
+        }
     }
 
     /// Has the engine watch a reloaded trade from its start height, less the blocks a reorg may
@@ -324,6 +429,7 @@ impl DurableTrades {
             Committed {
                 state_seq: 0,
                 record: None,
+                setup_record: vec![],
             },
         );
         Ok(())
@@ -337,10 +443,11 @@ impl DurableTrades {
         self.store().map(Some).ok_or_else(store_locked)
     }
 
-    /// Commits `model` past `Init` if its record changed since the last commit.
+    /// Commits `model` past `Init` if its record changed since the last commit; in `Init`, the
+    /// coins it locked to its setup row.
     pub(crate) fn commit(&self, model: &TradeModel) -> Result<(), Status> {
         if model.state() == TradeState::Init {
-            return Ok(());
+            return self.commit_setup(model);
         }
         let Some(store) = self.writable()? else {
             return Ok(());
@@ -388,9 +495,214 @@ impl DurableTrades {
             Committed {
                 state_seq,
                 record: Some(record),
+                setup_record: vec![],
             },
         );
         Ok(())
+    }
+
+    /// Lists the coins that a setup in `Init` locked, its own half deposit's inputs, in its
+    /// setup row (D5), if they changed. A setup that locked none yet writes nothing. The coins
+    /// are locked before this runs, inside the step's wallet borrow, so a crash in between
+    /// leaves a lock that no row lists, which only the stray sweep at a clean open releases.
+    fn commit_setup(&self, model: &TradeModel) -> Result<(), Status> {
+        let Some(store) = self.writable()? else {
+            return Ok(());
+        };
+        let Ok(coins) = model.my_deposit_inputs() else {
+            return Ok(());
+        };
+        let trade_id = model.trade_id();
+        let record = setup_record(&coins);
+        match lock(&self.committed).get(trade_id) {
+            Some(c) if c.record.is_none() && c.setup_record != record => {}
+            _ => return Ok(()),
+        }
+        match store.write_setup_record(trade_id, &record) {
+            Ok(true) => {}
+            Ok(false) => {
+                error!(
+                    trade_id,
+                    "The setup's stored row is no longer a setup: another daemon uses this \
+                     directory, or the store was restored from a copy. Restart the daemon."
+                );
+                return Err(store_status(&StoreError::Stale));
+            }
+            Err(e) => return Err(store_failure(e)),
+        }
+        if let Some(committed) = lock(&self.committed).get_mut(trade_id) {
+            committed.setup_record = record;
+        }
+        Ok(())
+    }
+
+    /// Stores the abort of a setup (D5): its row becomes `aborted`, still listing its coins, and
+    /// every later call on the trade is `SETUP_ABORTED`. Without a store the abort lives in
+    /// memory. A row that is no longer a setup is left alone and the abort refused, unless it is
+    /// already aborted: an earlier write whose call failed was applied after all.
+    ///
+    /// The trade is marked aborted before the write, so a step queued behind a write that fails
+    /// is refused too: the write may have been applied, and then the store refuses every commit of
+    /// the trade. The caller keeps the setup's model until this succeeds; a repeat writes again.
+    pub(crate) fn abort_setup(&self, trade_id: &str) -> Result<(), Status> {
+        let store = self.writable()?;
+        lock(&self.unavailable).insert(trade_id.to_owned(), Unavailable::Aborted);
+        if let Some(store) = store {
+            match store.abort_setup(trade_id) {
+                Ok(true) => {}
+                Ok(false) if is_aborted_on_disk(&store, trade_id)? => {
+                    info!(trade_id, "A setup abort was already on disk.");
+                }
+                Ok(false) => {
+                    error!(
+                        trade_id,
+                        "The setup to abort has no setup row: another daemon uses this \
+                         directory, or the store was restored from a copy."
+                    );
+                    return Err(store_status(&StoreError::Stale));
+                }
+                Err(e) => return Err(store_failure(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases the `coins` of the aborted setup `trade_id` in `wallet`, which the caller holds,
+    /// by the release rule: a coin that a trade in `models` or a queued tx spends is not
+    /// unlocked, nor is any while those cannot be read; the wallet's holds of the trade end too.
+    /// Once nothing is pending the setup's row is emptied, and what is left is kept for
+    /// [`Self::retry_releases`].
+    pub(crate) fn release_setup_coins(
+        &self,
+        wallet: &mut dyn ProtocolWalletApi,
+        models: &TradeModelMemoryStore,
+        trade_id: &str,
+        coins: Vec<OutPoint>,
+    ) -> Result<Released, Status> {
+        let store = self.writable()?;
+        Ok(self.release_coins(store.as_deref(), wallet, models, trade_id, coins))
+    }
+
+    fn release_coins(
+        &self,
+        store: Option<&TradeStore>,
+        wallet: &mut dyn ProtocolWalletApi,
+        models: &TradeModelMemoryStore,
+        trade_id: &str,
+        coins: Vec<OutPoint>,
+    ) -> Released {
+        let mut done = Released::default();
+        match wallet.release_utxos(trade_id) {
+            Ok(held) => done.released.extend(held),
+            Err(e) => warn!(trade_id, error = %e, "A hold of an aborted setup stays."),
+        }
+        match self.coins_of_trades(models) {
+            None => done.pending = coins,
+            Some(owned) => {
+                for coin in coins {
+                    if owned.contains(&coin) || !wallet.is_utxo_locked(coin) {
+                        continue;
+                    }
+                    match wallet.unlock_utxo(coin) {
+                        Ok(()) => {
+                            info!(trade_id, %coin, "Coin of an aborted trade setup released.");
+                            done.released.push(coin);
+                        }
+                        Err(e) => {
+                            warn!(trade_id, %coin, error = %e, "A coin of an aborted setup stays locked.");
+                            done.pending.push(coin);
+                        }
+                    }
+                }
+            }
+        }
+        let cleared = done.pending.is_empty()
+            && store.is_none_or(|store| match store.clear_aborted_record(trade_id) {
+                Ok(_) => true,
+                Err(e) => {
+                    error!(trade_id, error = %e, "The row of a released setup is not emptied.");
+                    false
+                }
+            });
+        let mut releases = lock(&self.releases);
+        if cleared {
+            releases.remove(trade_id);
+        } else {
+            releases.insert(trade_id.to_owned(), done.pending.clone());
+        }
+        done
+    }
+
+    /// Takes up every release that is not complete, in `wallet`, which the caller holds.
+    pub(crate) fn retry_releases(
+        &self,
+        wallet: &mut dyn ProtocolWalletApi,
+        models: &TradeModelMemoryStore,
+    ) {
+        let pending: Vec<_> = lock(&self.releases)
+            .iter()
+            .map(|(id, coins)| (id.clone(), coins.clone()))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let Ok(store) = self.writable() else {
+            return;
+        };
+        for (trade_id, coins) in pending {
+            self.release_coins(store.as_deref(), wallet, models, &trade_id, coins);
+        }
+    }
+
+    /// Whether the release of any aborted setup is not complete.
+    pub(crate) fn has_pending_releases(&self) -> bool {
+        !lock(&self.releases).is_empty()
+    }
+
+    /// Whether the release of the aborted setup `trade_id` is not complete.
+    pub(crate) fn release_pending(&self, trade_id: &str) -> Option<Vec<OutPoint>> {
+        lock(&self.releases).get(trade_id).cloned()
+    }
+
+    /// The coins of the aborted setup `trade_id` that the release rule holds back in this run.
+    pub(crate) fn held_back(&self, trade_id: &str) -> Vec<OutPoint> {
+        lock(&self.held_back)
+            .get(trade_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The coins that the trades in `models` and the queued txs spend: a deposit's inputs, or a
+    /// setup's own half deposit's. `None` if one of them cannot be read.
+    fn coins_of_trades(&self, models: &TradeModelMemoryStore) -> Option<BTreeSet<OutPoint>> {
+        let queued = self
+            .outbox
+            .as_ref()
+            .map(|outbox| outbox.entries())
+            .unwrap_or_default();
+        let mut owned: BTreeSet<OutPoint> = queued
+            .iter()
+            .flat_map(|entry| entry.submission.txs())
+            .flat_map(|tx| tx.input.iter().map(|input| input.previous_output))
+            .collect();
+        let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
+        for model in models {
+            let Ok(model) = model.lock() else {
+                error!("A trade's lock is poisoned: no coin of an aborted setup is released.");
+                return None;
+            };
+            match model.deposit_inputs() {
+                Ok(inputs) => owned.extend(inputs),
+                Err(_) if model.state() == TradeState::Init => {
+                    owned.extend(model.my_deposit_inputs().unwrap_or_default());
+                }
+                Err(e) => {
+                    error!(trade_id = model.trade_id(), error = %e, "Deposit inputs unreadable: no coin of an aborted setup is released.");
+                    return None;
+                }
+            }
+        }
+        Some(owned)
     }
 
     /// Puts `model` back to its last committed record, if it has one, but keeps a peer share for
@@ -467,6 +779,31 @@ impl DurableTrades {
     }
 }
 
+/// The encoded `SetupRecord` that lists `coins`.
+pub(crate) fn setup_record(coins: &[OutPoint]) -> Vec<u8> {
+    pb::SetupRecord {
+        reserved_coins: coins.iter().map(consensus::serialize).collect(),
+    }
+    .encode_to_vec()
+}
+
+/// The coins that the record of a setup or aborted row lists; none, with an error logged, for a
+/// record that does not decode: its coins are then left to the stray sweep.
+fn setup_coins(trade_id: &str, record: &[u8]) -> Vec<OutPoint> {
+    let decoded = pb::SetupRecord::decode(record)
+        .map_err(|e| e.to_string())
+        .and_then(|r| {
+            r.reserved_coins
+                .iter()
+                .map(|coin| consensus::deserialize(coin).map_err(|e| e.to_string()))
+                .collect::<Result<Vec<OutPoint>, _>>()
+        });
+    decoded.unwrap_or_else(|e| {
+        error!(trade_id, error = %e, "The coins of an aborted setup cannot be read.");
+        vec![]
+    })
+}
+
 fn row<'a>(
     model: &'a TradeModel,
     state_seq: u64,
@@ -498,6 +835,12 @@ fn is_on_disk(store: &TradeStore, trade_id: &str, state_seq: u64, record: &[u8])
             false
         }
     }
+}
+
+/// Whether the row of `trade_id` is an aborted setup's.
+fn is_aborted_on_disk(store: &TradeStore, trade_id: &str) -> Result<bool, Status> {
+    let row = store.trade(trade_id).map_err(store_failure)?;
+    Ok(row.is_some_and(|row| row.status == RowStatus::Aborted))
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "a `map_err` function")]
@@ -689,6 +1032,8 @@ pub(crate) mod tests {
         pub(crate) open: std::sync::atomic::AtomicBool,
         pub(crate) tip_height: Option<u32>,
         pub(crate) network: Network,
+        /// The calls of [`TradeWallet::lock`] so far, each counted before it waits.
+        pub(crate) lock_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl StoreWallet {
@@ -698,13 +1043,21 @@ pub(crate) mod tests {
                 open: true.into(),
                 tip_height: Some(100),
                 network: Network::Regtest,
+                lock_calls: 0.into(),
             }
+        }
+
+        /// The test wallet itself, for its fault switches; waits for the wallet lock.
+        pub(crate) async fn test_wallet(&self) -> tokio::sync::MutexGuard<'_, TestWallet> {
+            self.wallet.lock().await
         }
     }
 
     #[tonic::async_trait]
     impl TradeWallet for StoreWallet {
         async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>> {
+            self.lock_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(tokio::sync::MutexGuard::map(
                 self.wallet.lock().await,
                 |wallet| wallet as &mut (dyn ProtocolWalletApi + Send),

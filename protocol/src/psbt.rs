@@ -121,9 +121,12 @@ fn half_deposit_placeholder_spk<R: RngCore + ?Sized>(rng: &mut R) -> ScriptBuf {
 /// none of those this call locked stay locked. Call it under the same wallet borrow as the coin
 /// selection that produced `psbt`, so nothing can select the coins in between.
 ///
-/// TODO(RP-04): Nothing releases the locks of a trade that never spends its coins: one that is
-///  aborted, abandoned or lost on a restart, or closed cooperatively before its deposit was
-///  published. No RPC unlocks a coin either, so such coins stay locked in the wallet database.
+/// The daemon releases these locks when it aborts a setup that its own `SignDepositTx` did not
+/// commit (ADR-0004 D5): on the client's `AbortTradeSetup`, at `SETUP_TTL` and at a restart.
+///
+/// TODO(RP-04): Nothing releases the locks of a committed trade that never spends its coins,
+///  besides the deposit timeout's reclaim (ADR-0005 D7): one closed cooperatively before its
+///  deposit was published, or moved on by its own step before its deposit confirmed.
 pub fn reserve_inputs(wallet: &mut (impl ProtocolWalletApi + ?Sized), psbt: &Psbt) -> Result<()> {
     let mut locked = Vec::new();
     for outpoint in prevout_set(psbt) {

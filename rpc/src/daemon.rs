@@ -150,8 +150,8 @@ mod tests {
     use crate::pb::bmp_protocol::InitializeRequest;
     use crate::pb::bmp_protocol::bmp_protocol_service_client::BmpProtocolServiceClient;
     use crate::pb::musigd::daemon_client::DaemonClient;
-    use crate::pb::musigrpc::PubKeySharesRequest;
     use crate::pb::musigrpc::musig_client::MusigClient;
+    use crate::pb::musigrpc::{AbortTradeSetupRequest, PubKeySharesRequest};
     use crate::pb::walletrpc::WalletBalanceRequest;
     use crate::pb::walletrpc::wallet_client::WalletClient;
 
@@ -403,6 +403,23 @@ mod tests {
 
         for wrong in [None, Some(AuthToken::generate())] {
             let channel = channel.clone();
+            // The setup abort releases coins: it is a trade call like the others.
+            let abort = AbortTradeSetupRequest {
+                trade_id: "t".to_owned(),
+            };
+            let aborted = match &wrong {
+                None => {
+                    MusigClient::new(channel.clone())
+                        .abort_trade_setup(abort)
+                        .await
+                }
+                Some(other) => {
+                    MusigClient::with_interceptor(channel.clone(), BearerAuth::new(other))
+                        .abort_trade_setup(abort)
+                        .await
+                }
+            };
+            unauthenticated(aborted.expect_err("no token, no abort"));
             let (musig, daemon) = match &wrong {
                 None => (
                     MusigClient::new(channel.clone())

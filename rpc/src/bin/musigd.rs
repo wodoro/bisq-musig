@@ -23,7 +23,7 @@ use rpc::chain_engine::ChainEngine;
 use rpc::daemon::{self, DaemonImpl, DaemonWallet, Services};
 use rpc::fee_estimate::FeeEstimator;
 use rpc::lifecycle::{self, DataDir, DataDirError, OwnerWatch, exit_code};
-use rpc::server::{MusigImpl, WalletImpl, trades_allowed_on};
+use rpc::server::{MusigImpl, SETUP_SWEEP_PERIOD, WalletImpl, trades_allowed_on};
 use rpc::trade_store::{STORE_FILE, StoreOutbox};
 use rpc::wallet::WalletServiceImpl;
 use tokio::net::TcpListener;
@@ -498,6 +498,29 @@ fn cbf_chain(
 type BmpWallet = Arc<BMPWalletServiceImpl<CBFScanner>>;
 type WalletSync = JoinHandle<rpc::wallet::Result<Never>>;
 
+/// The `Musig` service on the trade wallet `service`, with its trade store, its chain watch and
+/// its setup sweep, and the tasks of the latter two.
+async fn trade_service(
+    service: &BmpWallet,
+    data_dir: &DataDir,
+    cli: &Cli,
+    backend: ChainBackend,
+    rpc_client: &Arc<BitcoinCoreClient>,
+    cbf: Option<&CbfChain>,
+) -> Result<(MusigImpl, Option<JoinHandle<()>>, Option<JoinHandle<()>>), Failure> {
+    // In the locked data directory, so that one daemon per directory is also one writer of the
+    // store (ADR-0004 D2, INV-0004-15): the store opens only after `DataDir::lock`.
+    let outbox = Arc::new(StoreOutbox::default());
+    let dir = data_dir.path().to_owned();
+    info!(store = %dir.join(STORE_FILE).display(), "Trades are kept in the trade store.");
+    let musig = MusigImpl::with_trade_wallet(Arc::clone(service) as _)
+        .with_trade_store(dir, Arc::clone(&outbox));
+    let (musig, chain_driver) =
+        with_chain_watch(musig, cli, backend, rpc_client, cbf, outbox).await?;
+    let (musig, setup_sweep) = musig.with_setup_expiry(SETUP_SWEEP_PERIOD);
+    Ok((musig, chain_driver, setup_sweep))
+}
+
 /// The bisq2-facing wallet service is optional: without `--wallet-dir` there is no `BMPWallet` to
 /// serve, and so no wallet to fund trades from either.
 ///
@@ -562,27 +585,20 @@ async fn serve(
     let (bmp_wallet, wallet_sync) = bmp_wallet(&cli, &rpc_client, peers, cbf.as_ref()).unzip();
 
     // Trades are funded from, signed by and paid out to the same BMPWallet the user sees.
-    let (musig, chain_driver) = if let Some(service) = &bmp_wallet {
+    let (musig, chain_driver, setup_sweep) = if let Some(service) = &bmp_wallet {
         if !trades_allowed_on(cli.wallet_network) {
             warn!(
                 network = %cli.wallet_network,
                 "MuSig trades are disabled on this network: the daemon is not ready for real funds."
             );
         }
-        // In the locked data directory, so that one daemon per directory is also one writer of
-        // the store (ADR-0004 D2, INV-0004-15): the store opens only after `DataDir::lock`.
-        let outbox = Arc::new(StoreOutbox::default());
-        let dir = data_dir.path().to_owned();
-        info!(store = %dir.join(STORE_FILE).display(), "Trades are kept in the trade store.");
-        let musig = MusigImpl::with_trade_wallet(Arc::clone(service) as _)
-            .with_trade_store(dir, Arc::clone(&outbox));
-        with_chain_watch(musig, &cli, backend, &rpc_client, cbf.as_ref(), outbox).await?
+        trade_service(service, data_dir, &cli, backend, &rpc_client, cbf.as_ref()).await?
     } else {
         warn!("No --wallet-dir given: the MuSig trade service will refuse every trade.");
         if cli.chain_watch {
             warn!("--chain-watch needs --wallet-dir; no chain engine runs.");
         }
-        (MusigImpl::default(), None)
+        (MusigImpl::default(), None, None)
     };
 
     let instance_id = InstanceId::generate();
@@ -637,12 +653,13 @@ async fn serve(
         }
     };
     let chain_driver_ended = ended(chain_driver, |()| "it returned".to_owned());
+    let setup_sweep_ended = ended(setup_sweep, |()| "it returned".to_owned());
     // Steps already started run on to their end, within the grace of `block_on_bounded`.
     let server = daemon::serve(listener, token, services, std::future::pending());
 
-    // Trades and their confirmation streams rely on the wallet seeing the chain, and open trades
-    // on the chain engine watching it, so the daemon stops rather than serve on with either task
-    // silently gone.
+    // Trades and their confirmation streams rely on the wallet seeing the chain, open trades on
+    // the chain engine watching it, and the coins of abandoned setups on the sweep, so the daemon
+    // stops rather than serve on with any of these tasks silently gone.
     let outcome = tokio::select! {
         result = server => result.map_err(Failure::other),
         () = owner_ended => {
@@ -654,6 +671,9 @@ async fn serve(
         }
         reason = chain_driver_ended => {
             Err(Failure::Other(format!("the chain engine task ended: {reason}")))
+        }
+        reason = setup_sweep_ended => {
+            Err(Failure::Other(format!("the setup sweep task ended: {reason}")))
         }
     };
     drop(cookie);

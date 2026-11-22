@@ -136,6 +136,25 @@ service Musig {
   // the floor. INVALID_REQUEST for a rate outside [250, 250000] sat/kwu (1 sat/vB = 250 sat/kwu):
   // the client clamps its source's value into it first, a source below 1 sat/vB included.
   rpc SetFeeRateEstimate (SetFeeRateEstimateRequest) returns (SetFeeRateEstimateResponse);
+
+  // Ends a trade setup that its own SignDepositTx has not committed, and releases the coins it
+  // reserved (ADR-0004 D5, RP-04): the client calls it as soon as it gives up a trade with no
+  // successful SignDepositTx answer, for a refused take, a peer gone, a user cancel, or a refused
+  // SignDepositTx (ADR-0004 D7). Decided from the daemon's own record under the trade's lock, never
+  // from the client's word: a trade whose SignDepositTx committed is TRADE_COMMITTED and keeps its
+  // coins reserved until its Deposit Tx or a conflicting spend is final (ADR-0003 D4 (e)); the
+  // deposit timeout reclaims them (ADR-0005 D7). The abort is stored before any coin is unlocked;
+  // after it every call on the trade is SETUP_ABORTED, and InitTrade never reuses the id.
+  // Idempotent: a repeat after a successful abort, also after a restart or after the SETUP_TTL
+  // sweep aborted the setup, answers alreadyAborted and releases what is still pending.
+  // TRADE_NOT_FOUND for an id the daemon never had (nothing is reserved for it), TRADE_QUARANTINED
+  // for a stored trade whose record does not load (it is not a setup), STORE_FAILURE (maybe
+  // applied) when the abort could not be stored: from then on no step of the trade runs anew
+  // (SETUP_ABORTED; a replay of a step answered before and GetTradeStatus may still answer), and a
+  // repeat completes the abort, whether or not the failed write was applied, and answers as a first
+  // abort, unless the trade's row is gone or live (another daemon, a restored store), which stays
+  // STORE_FAILURE in this run.
+  rpc AbortTradeSetup (AbortTradeSetupRequest) returns (AbortTradeSetupResponse);
 }
 
 // TODO: Same as 'trade.TradeRole' from Bisq2 protos (minus 'UNSPECIFIED' variant, which should probably be added):
@@ -515,4 +534,21 @@ message SetFeeRateEstimateRequest {
 }
 
 message SetFeeRateEstimateResponse {
+}
+
+message AbortTradeSetupRequest {
+  string tradeId = 1;
+}
+
+message AbortTradeSetupResponse {
+  // True if the setup was aborted before this call: by an earlier call, by the SETUP_TTL sweep
+  // or by a restart. The answer is then about the coins still pending at this call.
+  bool alreadyAborted = 1;
+  // The coins this call unlocked, as "txid:vout".
+  repeated string releasedCoins = 2;
+  // The coins that stay locked for now, as "txid:vout": the wallet refused the unlock, which the
+  // daemon retries at every SETUP_TTL sweep and at its next start, or a stored record does not
+  // load, which holds them back until a start at which every record loads. A later call reports
+  // them.
+  repeated string pendingCoins = 3;
 }

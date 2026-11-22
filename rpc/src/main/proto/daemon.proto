@@ -194,4 +194,8 @@ enum Reason {
   // TradeStatus.depositTimeout reads RECLAIMING. The retries end: the Deposit Tx confirms after
   // all and the same request signs, or the reclaim is final and the answer is DEPOSIT_TIMED_OUT.
   REASON_DEPOSIT_RECLAIMING = 47;
+  // FAILED_PRECONDITION, permanent: AbortTradeSetup for a trade whose own SignDepositTx
+  // committed. Nothing changed: the trade goes on, and its coins stay reserved until its Deposit
+  // Tx or a conflicting spend is final (ADR-0003 D4 (e), ADR-0004 D5).
+  REASON_TRADE_COMMITTED = 48;
 }

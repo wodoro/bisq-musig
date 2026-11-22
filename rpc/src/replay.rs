@@ -225,6 +225,14 @@ impl StepStore {
             );
     }
 
+    /// Drops every stored step of an aborted setup, whose responses no call gets any more.
+    pub(crate) fn forget(&self, trade_id: &str) {
+        self.steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(id, _), _| id != trade_id);
+    }
+
     /// The stored response of `step` if it completed with an equal request,
     /// `CONFLICTING_REPLAY` if with another, else nothing.
     pub(crate) fn replayed<Res: Message + Default>(

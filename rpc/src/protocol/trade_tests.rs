@@ -49,7 +49,7 @@ const RECEIVER_ADDRESS: &str = "bcrt1p88h9s6lq8jw3ehdlljp7sa85kwpp9lvyrl077twvjn
 const FUNDS: Amount = Amount::from_sat(1_000_000);
 pub(super) const TRADE_AMOUNT: Amount = Amount::from_sat(200_000);
 pub(super) const SECURITY_DEPOSIT: Amount = Amount::from_sat(30_000);
-pub(super) const FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(2_500);
+pub(crate) const FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(2_500);
 
 /// A wallet holding one confirmed coin, which accepts key imports (`Wallet` itself panics).
 #[expect(
@@ -71,6 +71,8 @@ pub(crate) struct TestWallet {
     pub(crate) refuses_signing: bool,
     /// Spoils every script path signature that `sign_selected_inputs` makes, as a faulty signer.
     pub(crate) spoils_signatures: bool,
+    /// Fails `unlock_utxo`, as a wallet whose database refuses the write.
+    pub(crate) refuses_unlocks: bool,
 }
 
 impl TestWallet {
@@ -155,6 +157,7 @@ impl TestWallet {
             refuses_holds: false,
             refuses_signing: false,
             spoils_signatures: false,
+            refuses_unlocks: false,
         })
     }
 }
@@ -229,6 +232,11 @@ impl ProtocolWalletApi for TestWallet {
     }
 
     fn unlock_utxo(&mut self, utxo: OutPoint) -> wallet::error::Result<()> {
+        if self.refuses_unlocks {
+            return Err(wallet::error::WalletErrorKind::Signer(
+                bdk_wallet::signer::SignerError::UserCanceled,
+            ));
+        }
         self.wallet.unlock_utxo(utxo)
     }
 
@@ -420,7 +428,7 @@ impl Trader {
 }
 
 /// The receiver list the client would pass, paying all of `available_msat` to one receiver.
-pub(super) fn receivers(available_msat: u64) -> Vec<Receiver> {
+pub(crate) fn receivers(available_msat: u64) -> Vec<Receiver> {
     let address = RECEIVER_ADDRESS
         .parse::<Address<_>>()
         .expect("valid address")

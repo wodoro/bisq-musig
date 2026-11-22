@@ -24,6 +24,7 @@ mod observable;
 mod protocol;
 mod replay;
 pub mod server;
+mod setups;
 mod storage;
 pub mod trade_store;
 pub mod trade_wallet;

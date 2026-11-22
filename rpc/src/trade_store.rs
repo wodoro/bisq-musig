@@ -64,7 +64,7 @@ pub enum RowStatus {
     Setup,
     /// Committed from `Deposit` on.
     Live,
-    /// A setup that a restart ended.
+    /// A setup that a restart, the client or `SETUP_TTL` ended.
     Aborted,
 }
 
@@ -93,7 +93,8 @@ pub struct TradeRow<'a> {
     pub error_state: Option<&'a str>,
     pub state_seq: u64,
     pub status: RowStatus,
-    /// The encoded `TradeRecord`; empty for a setup row.
+    /// The encoded `TradeRecord`; empty for a new setup row, whose `SetupRecord` is written by
+    /// [`TradeStore::write_setup_record`].
     pub record: &'a [u8],
 }
 
@@ -206,10 +207,14 @@ impl TradeStore {
                 let mut values = values.to_vec();
                 let expected = sql_seq(expected)?;
                 values.push(&expected);
+                let aborted = RowStatus::Aborted.name();
+                values.push(&aborted);
+                // An aborted setup never goes on: a step that took the trade before its abort
+                // finds the row stale (ADR-0004 D5).
                 tx.execute(
                     "UPDATE trades SET role = ?2, network = ?3, state = ?4, error_state = ?5, \
                      state_seq = ?6, status = ?7, record = ?8 WHERE trade_id = ?1 AND \
-                     state_seq = ?9",
+                     state_seq = ?9 AND status <> ?10",
                     values.as_slice(),
                 )?
             }
@@ -221,9 +226,34 @@ impl TradeStore {
         Ok(())
     }
 
-    /// Marks the row of a setup that a restart ended as aborted (D5). A row that is no longer a
-    /// setup is left alone, as a second writer on the file may have taken the trade on; returns
-    /// whether the row was aborted.
+    /// Writes the encoded `SetupRecord` of a setup row in place of its record (D5); its status
+    /// and `state_seq` stay. Returns false, writing nothing, for a row that is not a setup.
+    pub fn write_setup_record(&self, trade_id: &str, record: &[u8]) -> Result<bool> {
+        let changed = blocking(|| {
+            self.conn().execute(
+                "UPDATE trades SET record = ?2 WHERE trade_id = ?1 AND status = ?3",
+                params![trade_id, record, RowStatus::Setup.name()],
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Empties the record of an aborted setup row once the coins it lists are released (D5).
+    /// Returns false, writing nothing, for a row that is not aborted.
+    pub fn clear_aborted_record(&self, trade_id: &str) -> Result<bool> {
+        let changed = blocking(|| {
+            self.conn().execute(
+                "UPDATE trades SET record = ?2 WHERE trade_id = ?1 AND status = ?3",
+                params![trade_id, [0u8; 0], RowStatus::Aborted.name()],
+            )
+        })?;
+        Ok(changed == 1)
+    }
+
+    /// Marks the row of a setup as aborted (D5), by a restart, the client or `SETUP_TTL`; its
+    /// record, which lists the coins to release, stays. A row that is no longer a setup is left
+    /// alone, as a second writer on the file may have taken the trade on; returns whether the
+    /// row was aborted.
     pub fn abort_setup(&self, trade_id: &str) -> Result<bool> {
         let changed = blocking(|| {
             self.conn().execute(
@@ -581,6 +611,16 @@ impl Outbox for StoreOutbox {
 }
 
 #[cfg(test)]
+impl TradeStore {
+    /// Renames a table, so that a test can make a later read of it fail.
+    pub(crate) fn rename_table_for_test(&self, from: &str, to: &str) -> Result<()> {
+        self.conn()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
@@ -685,6 +725,49 @@ mod tests {
         );
         assert!(store.trade("t3")?.is_none());
         assert_eq!(store.trades()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_setup_row_lists_its_coins_until_its_abort_released_them_and_never_goes_live() -> Result<()>
+    {
+        // ADR-0004 D5: the coins stay listed through the abort, are emptied only on request, and
+        // an aborted row takes no commit of the trade going on, as one from a step that held the
+        // trade from before the abort would be.
+        let dir = tempfile::tempdir()?;
+        let store = TradeStore::open(dir.path(), &KEY)?;
+        let setup = TradeRow {
+            status: RowStatus::Setup,
+            state: "Init",
+            ..row("t1", 0, b"")
+        };
+        store.commit(&setup, None)?;
+        store.commit(&row("live", 1, b"one"), None)?;
+        assert!(store.write_setup_record("t1", b"coins")?);
+        assert!(!store.write_setup_record("live", b"coins")?, "not a setup");
+        assert!(!store.clear_aborted_record("t1")?, "not aborted yet");
+        assert!(store.abort_setup("t1")?);
+        assert!(!store.write_setup_record("t1", b"other")?, "aborted");
+        let aborted = store.trade("t1")?.expect("a row");
+        assert_eq!(
+            (aborted.status, aborted.state_seq, &**aborted.record),
+            (RowStatus::Aborted, 0, &b"coins"[..])
+        );
+        assert!(matches!(
+            store.commit(&row("t1", 1, b"signed"), Some(0)),
+            Err(StoreError::Stale)
+        ));
+        assert!(store.clear_aborted_record("t1")?);
+        let aborted = store.trade("t1")?.expect("a row");
+        assert_eq!(
+            (aborted.status, &**aborted.record),
+            (RowStatus::Aborted, &b""[..])
+        );
+        let live = store.trade("live")?.expect("a row");
+        assert_eq!(
+            (live.status, &**live.record),
+            (RowStatus::Live, &b"one"[..])
+        );
         Ok(())
     }
 
