@@ -385,6 +385,11 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         W::NotTaprootAddress => Reason::InvalidRequest,
         W::MalformedPsbt | W::Signer(SignerError::MissingWitnessUtxo) => Reason::PeerPsbtInvalid,
         W::Persistence(_) => Reason::StoreFailure,
+        // A password change that did not take, and one whose outcome is unknown: either way the
+        // client keeps both passwords until the next unlock shows which one is in force.
+        W::PasswordNotChanged | W::PasswordChangeUnresolved => Reason::StoreFailure,
+        // An earlier change left its staged salt or closed the wallet; this one changed nothing.
+        W::PasswordChangeUnfinished => Reason::IllegalState,
         W::Miniscript(_)
         | W::KeyDerivation(_)
         | W::DuplicateKey
@@ -951,6 +956,9 @@ mod tests {
             (P::Wallet(W::ReservationUnsupported), Reason::InternalError),
             (P::Wallet(W::MalformedPsbt), Reason::PeerPsbtInvalid),
             (P::Wallet(W::Persistence(io().into())), Reason::StoreFailure),
+            (P::Wallet(W::PasswordNotChanged), Reason::StoreFailure),
+            (P::Wallet(W::PasswordChangeUnresolved), Reason::StoreFailure),
+            (P::Wallet(W::PasswordChangeUnfinished), Reason::IllegalState),
             (P::Wallet(W::DuplicateKey), Reason::InternalError),
             (P::Wallet(W::MismatchedDescriptor), Reason::InternalError),
             (P::Wallet(W::NoWallet), Reason::InternalError),

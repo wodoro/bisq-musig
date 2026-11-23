@@ -22,7 +22,10 @@ pub type TradeWalletGuard<'a> = MappedMutexGuard<'a, dyn ProtocolWalletApi + Sen
 #[tonic::async_trait]
 pub trait TradeWallet: Send + Sync {
     /// Waits for exclusive access to the open wallet. Fails with
-    /// [`WalletNotOpen`](crate::bmp_wallet_service::WalletNotOpen) until the wallet is opened.
+    /// [`WalletNotOpen`](crate::bmp_wallet_service::WalletNotOpen) while the wallet is not open:
+    /// before it is opened, and after a password change of unknown outcome closed it, until it
+    /// is opened again. The chain driver's reactions then retry at a later tick, as for a busy
+    /// wallet, and a trade call fails, not applied and retryable.
     ///
     /// The wait has no bound: a sync holds the same lock, and the wallet's database writes
     /// block the worker thread they run on (Q-18). A broadcast does not hold it (RW-13).

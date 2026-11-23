@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bdk_wallet::bitcoin::Network;
 use tokio::net::TcpListener;
@@ -116,6 +117,22 @@ pub struct Services {
     pub legacy_wallet: Option<WalletImpl>,
 }
 
+/// How long a connection may stay silent before the server sends it an HTTP/2 PING, and how long
+/// it then waits for the answer before it closes the connection. A client gone with no FIN and
+/// no reset, as behind a tunnel whose far end died, is so closed about 20 s after its last frame,
+/// which drops the calls waiting on it, a payment waiting for a lock among them. No builder-wide
+/// request timeout: it would cut a handler at any await, also after a payment was recorded.
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub(crate) const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The server of [`serve`], with HTTP/2 keepalive pings every `interval` that close a connection
+/// whose answer does not come within `timeout`.
+pub(crate) fn server_builder(interval: Duration, timeout: Duration) -> Server {
+    Server::builder()
+        .http2_keepalive_interval(Some(interval))
+        .http2_keepalive_timeout(Some(timeout))
+}
+
 /// Serves `services` on `listener` until `shutdown` resolves. Every call of every service passes
 /// the token check first.
 ///
@@ -127,7 +144,7 @@ pub async fn serve(
     services: Services,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), tonic::transport::Error> {
-    Server::builder()
+    server_builder(KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT)
         .layer(InterceptorLayer::new(AuthInterceptor::new(token)))
         .add_service(MusigServer::new(services.musig))
         .add_service(DaemonServer::new(services.daemon))
@@ -290,7 +307,7 @@ mod tests {
         }
         let method = tonic::codegen::http::uri::PathAndQuery::try_from(path).unwrap();
         let call = grpc.unary::<(), (), _>(request, method, tonic_prost::ProstCodec::default());
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), call)
+        let answer = tokio::time::timeout(Duration::from_secs(10), call)
             .await
             .unwrap_or_else(|_| panic!("{path} did not answer"));
         match answer {

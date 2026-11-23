@@ -59,6 +59,28 @@ pub enum PersistenceError {
     },
 }
 
+impl PersistenceError {
+    /// The error for a log line, with a database error as [`without_sql`] puts it.
+    pub(crate) fn without_sql(&self) -> String {
+        match self {
+            Self::Database(e) => without_sql(e),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// `e` for a log line, its SQLite result code only: rusqlite quotes the statement in some errors,
+/// and SQLite a token of it in its message, and the statements that key the wallet database
+/// carry the key.
+pub(crate) fn without_sql(e: &rusqlite::Error) -> String {
+    match e {
+        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. } => {
+            error.to_string()
+        }
+        _ => "an error of the SQLite library".to_owned(),
+    }
+}
+
 impl DBStorage {
     /// Build the storage for sub-wallets
     #[must_use]
@@ -146,11 +168,12 @@ impl DBStorage {
         let mut salt = [0u8; 16];
         rand::rng().fill_bytes(&mut salt);
         match self {
-            Self::File(_) => {
+            Self::File(dir) => {
                 let full_p = self
                     .committed_salt_path(db_name)
                     .expect("file-backed storage should have a committed salt path");
                 write_owner_only(&full_p, general_purpose::STANDARD.encode(salt).as_bytes())?;
+                sync_dir(dir)?;
             }
             #[cfg(any(test, feature = "test-utils"))]
             Self::Memory(name) => {
@@ -219,14 +242,17 @@ impl DBStorage {
         self.base_path().map(|p| p.join(format!("{db_name}.salt")))
     }
 
-    /// Write a staged salt
+    /// Writes a staged salt, its directory entry synced too: after the re-key it is the only salt
+    /// that opens the database.
     pub fn write_staged_salt(&self, db_name: &str, salt: &[u8]) -> Result<()> {
         match self {
-            Self::File(_) => {
+            Self::File(dir) => {
                 let staged = self
                     .staged_salt_path(db_name)
                     .expect("file-backed storage should have a staged salt path");
-                write_owner_only(&staged, general_purpose::STANDARD.encode(salt).as_bytes())
+                write_owner_only(&staged, general_purpose::STANDARD.encode(salt).as_bytes())?;
+                sync_dir(dir)?;
+                Ok(())
             }
             #[cfg(any(test, feature = "test-utils"))]
             Self::Memory(name) => {
@@ -254,6 +280,60 @@ impl DBStorage {
         }
     }
 
+    /// Whether a staged salt of `db_name` is on disk. One whose presence cannot be checked counts
+    /// as there.
+    pub(crate) fn has_staged_salt(&self, db_name: &str) -> bool {
+        match self {
+            Self::File(_) => self
+                .staged_salt_path(db_name)
+                .expect("file-backed storage should have a staged salt path")
+                .try_exists()
+                .unwrap_or(true),
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::Memory(name) => MEMORY_SALT_STORE
+                .lock()
+                .unwrap()
+                .contains_key(&format!("{name}.salt.new")),
+        }
+    }
+
+    /// A connection to `db_name` keyed by `passphrase`, the hex form of a key derived from the
+    /// password, as the wallet database is keyed, checked to decrypt the first page.
+    pub(crate) fn open_with_passphrase(
+        &self,
+        db_name: &str,
+        passphrase: &str,
+    ) -> Result<Connection> {
+        Ok(keyed(self.open(db_name)?, passphrase)?)
+    }
+
+    /// A connection of its own on which every page of `db_name` that holds data proved to be on
+    /// the key of `passphrase`, or `None`. `PRAGMA quick_check` reads through the pager: it takes
+    /// the shared lock, plays back a hot journal and decrypts page 1, every b-tree and overflow
+    /// page and the freelist trunk pages. It does not read the freelist leaf pages, which hold no
+    /// data; that they are on the same key rests on the re-key, which rewrites every page in one
+    /// write transaction, so a file is on one key or the other. Any failure proves nothing,
+    /// a lock that another connection holds included. (`PRAGMA cipher_integrity_check` reads the
+    /// file without a lock and ignores a hot journal, so it could prove a key the file is not
+    /// settled on.) The check ends its read, so the connection holds no lock.
+    pub(crate) fn proven_connection(&self, db_name: &str, passphrase: &str) -> Option<Connection> {
+        let conn = self.open_with_passphrase(db_name, passphrase).ok()?;
+        let check: String = conn
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))
+            .ok()?;
+        (check == "ok").then_some(conn)
+    }
+
+    /// Syncs the entries of the directory of the files, so that a file created, renamed or
+    /// removed there is so on disk too.
+    pub(crate) fn sync_entries(&self) -> Result<()> {
+        match self {
+            Self::File(dir) => Ok(sync_dir(dir)?),
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::Memory(_) => Ok(()),
+        }
+    }
+
     pub fn remove_staged_salt(&self, db_name: &str) {
         match self {
             Self::File(_) => {
@@ -270,17 +350,44 @@ impl DBStorage {
         }
     }
 
-    /// Commit a staged salt rename `<db>.salt.new` to `<db>.salt`
+    /// Removes the staged salt once the directory is synced, after the file proved to be on the
+    /// committed salt's key. A re-key that put it there, such as the undo of a failed rename,
+    /// removed its journal without a directory sync. Were a power cut to keep the removal of the
+    /// staged salt and lose that of the journal, the journal would roll the file back to the key
+    /// of the salt just removed. So on a failed sync the staged salt stays for the next load,
+    /// which tries both salts.
+    pub(crate) fn remove_staged_salt_after_sync(&self, db_name: &str) -> Result<()> {
+        self.sync_entries()?;
+        self.remove_staged_salt(db_name);
+        Ok(())
+    }
+
+    /// Commit a staged salt rename `<db>.salt.new` to `<db>.salt`, syncing the directory before
+    /// and after.
+    ///
+    /// The re-key that put the file on the staged salt's key removed its journal without a
+    /// directory sync. Were a power cut to keep the rename and lose that removal, the journal
+    /// would roll the file back to the old key under the new salt, so a failed sync before the
+    /// rename is an error, as is a failed rename; both normally leave the staged salt. A rename
+    /// can also report an error after it took effect (a network filesystem), so the caller reads
+    /// the committed salt back before it undoes anything. A failed sync after the rename is not
+    /// an error: the committed salt is then the new one, and an error would make the caller undo
+    /// the re-key; a rename that a power cut loses leaves the staged salt, whose entry was synced
+    /// when it was written, for the next load.
     pub fn commit_staged_salt(&self, db_name: &str) -> Result<()> {
         match self {
-            Self::File(_) => {
+            Self::File(dir) => {
                 let staged = self
                     .staged_salt_path(db_name)
                     .expect("file-backed storage should have a staged salt path");
                 let committed = self
                     .committed_salt_path(db_name)
                     .expect("file-backed storage should have a committed salt path");
+                sync_dir(dir)?;
                 fs::rename(staged, committed)?;
+                if let Err(e) = sync_dir(dir) {
+                    tracing::warn!("Cannot sync the wallet directory after the salt rename: {e}");
+                }
                 Ok(())
             }
             #[cfg(any(test, feature = "test-utils"))]
@@ -399,10 +506,34 @@ fn write_owner_only(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Syncs the entries of `dir`, so that a file created or renamed in it is still there after a
+/// power cut.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if crate::bmp_wallet::rekey_faults::dir_sync_fails() {
+        return Err(std::io::Error::other("the test failed the directory sync"));
+    }
+    fs::File::open(dir)?.sync_all()
+}
+
+/// Does nothing: off Unix `File::open` cannot open a directory. So there a power cut can lose
+/// the entry of a new or renamed salt, and with it, after a password change, the only salt of
+/// the database's key. Windows needs a sync of its own (a directory handle opened with
+/// `FILE_FLAG_BACKUP_SEMANTICS`) before the daemon ships for it.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// A connection to `path` with `raw_key`, checked to decrypt the file.
 fn open_with_raw_key(path: &Path, raw_key: &str) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
-    conn.pragma_update(None, "key", raw_key)?;
+    keyed(Connection::open(path)?, raw_key)
+}
+
+/// `conn` with `key`, the value of `PRAGMA key`, checked to decrypt the first page.
+fn keyed(conn: Connection, key: &str) -> rusqlite::Result<Connection> {
+    conn.pragma_update(None, "key", key)?;
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
         row.get::<_, i64>(0)
     })?;
@@ -445,7 +576,7 @@ fn encrypt_plaintext_db(path: &Path, raw_key: &str) -> Result<()> {
     fs::File::open(&encrypted)?.sync_all()?;
     fs::rename(&encrypted, path)?;
     if let Some(dir) = path.parent() {
-        fs::File::open(dir)?.sync_all()?;
+        sync_dir(dir)?;
     }
     Ok(())
 }
@@ -478,15 +609,52 @@ impl From<&Path> for DBStorage {
 pub struct BMPDatabase<C: BMPWalletPersister> {
     storage: DBStorage,
     conn: C,
+    closed: bool,
 }
 
 impl<C: BMPWalletPersister> BMPDatabase<C> {
     pub const fn new(storage: DBStorage, conn: C) -> Self {
-        Self { storage, conn }
+        Self {
+            storage,
+            conn,
+            closed: false,
+        }
     }
 
     pub const fn storage(&self) -> &DBStorage {
         &self.storage
+    }
+
+    /// Whether [`BMPDatabase::close`] closed the connection and nothing reopened it.
+    pub(crate) const fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
+impl BMPDatabase<Connection> {
+    /// A connection to an empty in-memory database that refuses every write, for
+    /// [`Self::close`]. It is made apart from the close, so that the close cannot fail.
+    pub(crate) fn stand_in() -> Result<Connection> {
+        let conn = Connection::open_in_memory()?;
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(conn)
+    }
+
+    /// Closes the connection to the database, with `stand_in` from [`Self::stand_in`] in its
+    /// place until [`Self::reopen`], so nothing reaches the file. A connection that fails to
+    /// close is kept open by rusqlite with what it holds, but nothing uses it any more, and a
+    /// lock it keeps only makes a later proof of the file's key fail.
+    pub(crate) fn close(&mut self, stand_in: Connection) {
+        let conn = std::mem::replace(&mut self.conn, stand_in);
+        self.closed = true;
+        if let Err((_, e)) = conn.close() {
+            tracing::warn!("Closing the wallet database failed: {e}");
+        }
+    }
+
+    pub(crate) fn reopen(&mut self, conn: Connection) {
+        self.conn = conn;
+        self.closed = false;
     }
 }
 
@@ -810,6 +978,25 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    /// A statement that keys the database carries the key, so a log line of its error leaves
+    /// out the statement and the token that SQLite quotes from it.
+    #[test]
+    fn an_error_for_the_log_quotes_no_sql() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let error = conn
+            .prepare("SELECT x'5ec7e7' FROM no_such_table_5ec7e7")
+            .expect_err("no such table");
+        assert!(error.to_string().contains("5ec7e7"), "{error}");
+        let logged = without_sql(&error);
+        assert!(!logged.contains("5ec7e7"), "{logged}");
+        assert!(
+            !PersistenceError::from(error)
+                .without_sql()
+                .contains("5ec7e7")
+        );
+        Ok(())
+    }
 
     /// SR-65: a filesystem that accepts a mode change and keeps its own mode leaves the file
     /// readable by others, so the wallet does not open. A test cannot mount such a filesystem

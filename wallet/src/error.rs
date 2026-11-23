@@ -58,6 +58,25 @@ pub enum WalletErrorKind {
          pre-fix-seeds.md, since restoring the words gives a different wallet"
     )]
     SeedDescriptorMismatch,
+    /// The re-key of a password change did not take, and the file proved to be on the old key:
+    /// the old password is still the one in force, and the wallet stays open.
+    #[error("the password was not changed, as the wallet database could not be re-keyed")]
+    PasswordNotChanged,
+    /// After a password change neither key could be proven on the wallet file, so the wallet was
+    /// closed with both salt files kept: the next load tries both, and opens with whichever
+    /// password the file is on.
+    #[error(
+        "the wallet was closed, as it is not known whether the password was changed; open it \
+         with the old or the new password"
+    )]
+    PasswordChangeUnresolved,
+    /// A staged salt of an earlier password change is still on disk, where it may be the only
+    /// salt of the database's key, or that change closed the wallet: nothing was changed.
+    #[error(
+        "an earlier password change has not finished; open the wallet again (after a restart \
+         of the daemon if it is still open) before changing the password"
+    )]
+    PasswordChangeUnfinished,
     #[error("UTXO is spent or invalid")]
     InvalidUTXO,
     ExtractTx(#[from] Box<ExtractTxError>),

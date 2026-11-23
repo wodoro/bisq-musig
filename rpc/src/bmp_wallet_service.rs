@@ -75,11 +75,27 @@ const MIN_POLL_PERIOD: Duration = Duration::from_millis(1);
 /// Fee rate used when the client doesn't specify one. 2 sat/vB == 500 sat/kwu.
 const DEFAULT_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(500);
 
+/// How long a `SendToAddress` waits for the operation lock and the wallet lock together. A send
+/// that has not recorded its payment within this time of its arrival never records it: it fails
+/// as not applied ([`SendWaitExpired`]). So a client that gave up on a send can tell, after this
+/// time and a margin for transit, that a payment missing from `ListTransactions` will not come.
+/// The margin assumes the request reached the daemon within it.
+/// Above the longest regular hold: a password change, with its waits on a file another
+/// connection locks, takes about 20 to 30 s, a CBF publish its relay wait plus 5 s.
+const SEND_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
 /// A wallet operation was attempted before `OpenOrCreateWallet` opened the wallet. Reported to
 /// gRPC clients as `FAILED_PRECONDITION`.
 #[derive(Debug, Error)]
 #[error("wallet is not open; call OpenOrCreateWallet first")]
 pub struct WalletNotOpen;
+
+/// A send that did not get the locks it needs within its wait limit ([`SEND_WAIT_LIMIT`]), as
+/// another operation held them. Nothing was built or recorded, so it is reported to gRPC clients
+/// as `DAEMON_NOT_READY`, not applied and retryable.
+#[derive(Debug, Error)]
+#[error("the wallet stayed busy with another operation for {} s; the payment was not made", .0.as_secs())]
+pub struct SendWaitExpired(Duration);
 
 /// The seed words of a restore are not a valid BIP39 mnemonic. The message names the problem
 /// (an unknown word by position, the word count, the checksum), never a word. Reported to gRPC
@@ -152,8 +168,9 @@ impl WalletState {
     }
 }
 
-/// The latest wallet state and its sequence number; `None` until a wallet is open.
-type WalletStateCell = Option<(u64, Arc<WalletState>)>;
+/// The sequence number of the latest wallet state, and that state, `None` while no wallet is
+/// open. The number goes on across a close, so it increases over the whole session.
+type WalletStateCell = (u64, Option<Arc<WalletState>>);
 
 /// The GUI-facing wallet operations.
 ///
@@ -169,7 +186,8 @@ type WalletStateCell = Option<(u64, Arc<WalletState>)>;
 #[tonic::async_trait]
 pub trait BmpWalletService {
     /// Whether the wallet is open and, if a chain data source is configured, has completed at
-    /// least one sync.
+    /// least one sync. A wallet that a password change closed is not ready until it is opened
+    /// again.
     fn is_ready(&self) -> bool;
 
     /// Whether a wallet database exists in the wallet directory, open or not, so a client can
@@ -209,7 +227,8 @@ pub trait BmpWalletService {
     /// balances, transactions, unspent outputs or tip, as seen after opening, each sync, each
     /// payment, publish or abandonment, so a change made through a trade's wallet lock shows
     /// with the next sync. A slow subscriber gets only the latest state. Fails with
-    /// [`WalletNotOpen`] before the wallet is open.
+    /// [`WalletNotOpen`] while the wallet is not open. A password change of unknown outcome,
+    /// which closes the wallet, ends the open streams.
     fn wallet_events(&self) -> anyhow::Result<BoxStream<'static, WalletChange>>;
 
     /// Re-keys the wallet from `old_password` to `new_password`.
@@ -217,6 +236,19 @@ pub trait BmpWalletService {
     /// `old_password` must be the password currently in force ([`InvalidPassword`] otherwise),
     /// and `new_password` must follow the password rules ([`WeakPassword`] otherwise). The
     /// wallet is always password-protected, so a password can only be replaced, never removed.
+    ///
+    /// A re-key that did not take keeps the old password in force and the wallet open
+    /// ([`WalletErrorKind::PasswordNotChanged`]). One after which neither key could be proven on
+    /// the file closes the wallet ([`WalletErrorKind::PasswordChangeUnresolved`]): calls fail
+    /// with [`WalletNotOpen`] until [`Self::open_or_create_wallet`] opens it with the password
+    /// the file is on, the old or the new one. Both are `STORE_FAILURE`, outcome unknown, so the
+    /// client keeps both passwords until the next unlock. While the wallet is closed, trades wait
+    /// for that unlock wherever they need the wallet: the chain driver retries at a later tick,
+    /// and a trade call fails, not applied and retryable.
+    ///
+    /// Waits for a payment or a trade tx being sent, and holds the wallet lock for the whole
+    /// change, which takes seconds and up to tens of seconds while another connection locks the
+    /// wallet file.
     async fn change_password(&self, old_password: &str, new_password: &str) -> anyhow::Result<()>;
 
     /// Hands out an unused receive address.
@@ -239,7 +271,8 @@ pub trait BmpWalletService {
     /// The payment is recorded before it is broadcast. If the node definitely refused it, the
     /// record is taken back and the error is [`BroadcastRejected`]. If the outcome is unknown,
     /// or the take-back could not be saved, the payment stays recorded and the error is
-    /// [`BroadcastFailed`].
+    /// [`BroadcastFailed`]. A send that cannot take the locks it needs within 60 s of its arrival
+    /// fails with [`SendWaitExpired`] and never records.
     async fn send_to_address(
         &self,
         password: &str,
@@ -304,28 +337,39 @@ pub struct BMPWalletServiceImpl<S> {
     /// Serializes the operations that build or send txs (`send_to_address`, a trade tx's
     /// `publish`, `rebroadcast_transaction`, `abandon_transaction`), whose broadcasts run with
     /// the wallet lock released (RW-13): an abandonment cannot release inputs while a
-    /// broadcast is still sending, and a payment is out before the next one is built. A sync
-    /// that runs while the lock is released does not undo a payment: `record_unconfirmed_tx`
-    /// put it into the wallet's tx graph first, and a sync merges into the graph rather than
-    /// replacing it, so its coins count as spent unless a sync reports the tx evicted. Acquire
-    /// before `wallet`.
+    /// broadcast is still sending, and a payment is out before the next one is built. A
+    /// password change takes it too, as it may close the wallet that a broadcast records into.
+    /// A sync that runs while the lock is released does not undo a payment:
+    /// `record_unconfirmed_tx` put it into the wallet's tx graph first, and a sync merges into
+    /// the graph rather than replacing it, so its coins count as spent unless a sync reports the
+    /// tx evicted. Acquire before `wallet`.
     // TODO(RW-13): The sync itself still runs under the wallet lock; a test that a sync during a
     //  broadcast leaves the payment's coins spent is still to be written.
     tx_operation: AsyncMutex<()>,
-    /// Set once `wallet` holds an open wallet (it is never closed again), so that the status
-    /// can be read without waiting on the wallet lock, which a sync may hold for a long time.
+    /// How many `send_to_address` calls started to wait for `tx_operation`, for tests that need
+    /// a handler parked there.
+    #[cfg(test)]
+    operation_waits: AtomicU32,
+    /// Set while `wallet` holds an open wallet, so that the status can be read without waiting
+    /// on the wallet lock, which a sync may hold for a long time. Only a password change of
+    /// unknown outcome closes the wallet again.
     open: AtomicBool,
+    /// Set once the first sync of this session finished (or at opening, with no chain data
+    /// source). A close leaves it set, as the tip is still known; [`BmpWalletService::is_ready`]
+    /// also asks `open`.
     ready: AtomicBool,
     /// The wallet's chain tip height as of its last sync (or of opening it), readable without
     /// the wallet lock.
     tip_height: AtomicU32,
     poll_period: Duration,
+    /// [`SEND_WAIT_LIMIT`], shorter in tests.
+    send_wait_limit: Duration,
     /// Feeds [`BmpWalletService::wallet_events`]. Acquire after `wallet`.
     events: watch::Sender<WalletStateCell>,
 }
 
 /// The open wallet behind `guard`, or [`WalletNotOpen`] if `OpenOrCreateWallet` hasn't
-/// succeeded yet.
+/// succeeded yet, or a password change of unknown outcome closed the wallet since.
 fn require_open(guard: &mut Option<BMPWallet>) -> anyhow::Result<&mut BMPWallet> {
     guard
         .as_mut()
@@ -346,11 +390,14 @@ impl<S> BMPWalletServiceImpl<S> {
             chain_data_source: None,
             broadcaster: None,
             tx_operation: AsyncMutex::new(()),
+            #[cfg(test)]
+            operation_waits: AtomicU32::new(0),
             open: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             tip_height: AtomicU32::new(0),
             poll_period: DEFAULT_POLL_PERIOD,
-            events: watch::Sender::new(None),
+            send_wait_limit: SEND_WAIT_LIMIT,
+            events: watch::Sender::new((0, None)),
         }
     }
 
@@ -377,6 +424,15 @@ impl<S> BMPWalletServiceImpl<S> {
     pub fn with_poll_period(self, poll_period: Duration) -> Self {
         Self {
             poll_period: poll_period.max(MIN_POLL_PERIOD),
+            ..self
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_send_wait_limit(self, send_wait_limit: Duration) -> Self {
+        Self {
+            send_wait_limit,
             ..self
         }
     }
@@ -425,26 +481,33 @@ impl<S> BMPWalletServiceImpl<S> {
             .unwrap_or_else(PoisonError::into_inner)
             .sync(tx_confidence_entries(wallet));
         let state = WalletState::of(wallet);
-        self.events.send_if_modified(|cell| {
-            if cell.as_ref().is_some_and(|(_, last)| **last == state) {
+        self.events.send_if_modified(|(sequence, last)| {
+            if last.as_ref().is_some_and(|last| **last == state) {
                 return false;
             }
-            let sequence = cell.as_ref().map_or(1, |(sequence, _)| sequence + 1);
-            *cell = Some((sequence, Arc::new(state)));
+            *sequence += 1;
+            *last = Some(Arc::new(state));
             true
         });
     }
 
+    /// Ends the open event streams, after the wallet was closed.
+    fn end_events(&self) {
+        self.events.send_modify(|(_, last)| *last = None);
+    }
+
     fn wallet_change_stream(&self) -> anyhow::Result<BoxStream<'static, WalletChange>> {
         let mut receiver = self.events.subscribe();
-        let current = receiver.borrow_and_update().clone();
-        let (sequence, state) = current.ok_or(WalletNotOpen)?;
+        let (sequence, current) = receiver.borrow_and_update().clone();
+        let state = current.ok_or(WalletNotOpen)?;
         let first = state.change(sequence, None);
         let changes = stream::unfold((receiver, state), |(mut receiver, last)| async move {
             loop {
                 receiver.changed().await.ok()?;
-                let current = receiver.borrow_and_update().clone();
-                if let Some((sequence, state)) = current.filter(|(_, state)| **state != *last) {
+                let (sequence, current) = receiver.borrow_and_update().clone();
+                // No state: the wallet was closed, which ends the stream.
+                let state = current?;
+                if *state != *last {
                     let change = state.change(sequence, Some(&last));
                     return Some((change, (receiver, state)));
                 }
@@ -553,7 +616,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
 #[tonic::async_trait]
 impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletServiceImpl<S> {
     fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.is_open() && self.ready.load(Ordering::Acquire)
     }
 
     fn wallet_exists(&self) -> std::io::Result<bool> {
@@ -565,6 +628,10 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
     }
 
     fn wallet_events(&self) -> anyhow::Result<BoxStream<'static, WalletChange>> {
+        // A close clears `open` before the state, so from then on no stream starts.
+        if !self.is_open() {
+            return Err(WalletNotOpen.into());
+        }
         self.wallet_change_stream()
     }
 
@@ -657,6 +724,10 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
     }
 
     async fn change_password(&self, old_password: &str, new_password: &str) -> anyhow::Result<()> {
+        // A change of unknown outcome closes the wallet, so it must not run inside the broadcast
+        // of a send or a trade's publish, which release the wallet lock and expect the wallet
+        // to be there to record the tx afterwards.
+        let _operation = self.tx_operation.lock().await;
         let mut guard = self.wallet.lock().await;
         let wallet = require_open(&mut guard)?;
         // The wallet verifies the old password itself, one Argon2 derivation under the lock, so
@@ -664,13 +735,22 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         let old_password = Password::check(old_password)?;
         let new_password = Password::new(new_password)?;
 
-        wallet
-        
-            .change_password(&old_password, &new_password)
-            .map_err(|err| match err {
-                WalletErrorKind::InvalidPassword => InvalidPassword.into(),
-                other => anyhow::Error::new(other),
-            })
+        // Argon2, the page rewrite, the proofs and their busy waits block the thread, for many
+        // seconds when another connection locks the file.
+        match task::block_in_place(|| wallet.change_password(&old_password, &new_password)) {
+            Ok(()) => Ok(()),
+            Err(WalletErrorKind::InvalidPassword) => Err(InvalidPassword.into()),
+            Err(err @ WalletErrorKind::PasswordChangeUnresolved) => {
+                // The wallet closed its database and wrote nothing more. Dropping it lets the next
+                // `OpenOrCreateWallet` load the file with whichever salt its key is on.
+                *guard = None;
+                self.open.store(false, Ordering::Release);
+                self.end_events();
+                error!("A password change of unknown outcome closed the wallet.");
+                Err(anyhow::Error::new(err))
+            }
+            Err(other) => Err(anyhow::Error::new(other)),
+        }
     }
 
     async fn unused_address(&self) -> anyhow::Result<PubAddressInfo> {
@@ -707,9 +787,17 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
 
         // Held until the payment is out, so a concurrent send cannot build a conflicting
         // transaction from the same UTXO set before this one is out.
-        let _operation = self.tx_operation.lock().await;
+        #[cfg(test)]
+        self.operation_waits.fetch_add(1, Ordering::SeqCst);
+        // Bounded, so that a send not recorded within the limit of its arrival never records.
+        // Once the wallet lock is taken, the record follows with no await in between.
+        let (_operation, mut guard) = time::timeout(self.send_wait_limit, async {
+            let operation = self.tx_operation.lock().await;
+            (operation, self.wallet.lock().await)
+        })
+        .await
+        .map_err(|_| SendWaitExpired(self.send_wait_limit))?;
         let tx: Transaction = {
-            let mut guard = self.wallet.lock().await;
             let wallet = require_open(&mut guard)?;
 
             if !wallet.check_password(&Password::check(password)?)? {
@@ -725,6 +813,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             self.refresh(wallet);
             tx
         };
+        drop(guard);
 
         // With the wallet lock released (RW-13), so syncs and trade calls go on while the node
         // answers. `transaction_broadcast` is a blocking network call, so it must not run
@@ -885,7 +974,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServic
     /// Never known without a chain data source: such a wallet is ready as soon as it is open,
     /// but never syncs, so its stored checkpoint height says nothing about the chain.
     fn tip_height(&self) -> Option<u32> {
-        (self.chain_data_source.is_some() && self.is_ready())
+        (self.chain_data_source.is_some() && self.ready.load(Ordering::Acquire))
             .then(|| self.tip_height.load(Ordering::Acquire))
     }
 
@@ -894,7 +983,8 @@ impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServic
             anyhow::anyhow!("no chain backend configured for broadcasting transactions")
         })?;
         let _operation = self.tx_operation.lock().await;
-        // Checked first, so that nothing goes out of a closed wallet; it is never closed again.
+        // Checked first, so that nothing goes out of a closed wallet. Only a password change
+        // closes it, and that waits for `tx_operation`, so it is still open after the broadcast.
         require_open(&mut *self.wallet.lock().await)?;
 
         // Broadcast before recording, unlike `send_to_address`: the peer supplies half the
@@ -1387,6 +1477,8 @@ fn wallet_failure(error: &anyhow::Error) -> (DaemonError, Option<Txid>) {
     } else if let Some(e) = error.downcast_ref::<WeakPassword>() {
         // The rules in plain English, meant for the user's eyes.
         DaemonError::new(Reason::WeakPassword, e.to_string())
+    } else if let Some(e) = error.downcast_ref::<SendWaitExpired>() {
+        DaemonError::new(Reason::DaemonNotReady, e.to_string())
     } else if let Some(e) = error.downcast_ref::<InvalidSeedWords>() {
         // What is wrong with the words (a position, the count, the checksum), never a word.
         DaemonError::new(Reason::InvalidRequest, format!("{e}: {}", e.0)).with_field("seedWords")
@@ -2288,6 +2380,245 @@ mod tests {
         service.open_or_create_wallet(PASSWORD).await.unwrap();
     }
 
+    /// A connection to the wallet file in `dir` keyed by `password`, as another process would
+    /// hold it, to make a re-key fail.
+    fn wallet_file_connection(dir: &std::path::Path, password: &str) -> Connection {
+        let salt = DBStorage::from(dir).load_salt(BMPWallet::DB_NAME).unwrap();
+        let key = derive_key_from_password(&password.parse().unwrap(), &salt).unwrap();
+        let conn = Connection::open(dir.join(BMPWallet::DB_NAME)).unwrap();
+        conn.pragma_update(None, "key", key.as_str()).unwrap();
+        conn
+    }
+
+    fn reason_and_outcome(failure: &anyhow::Error) -> (Reason, error::Outcome) {
+        let detail = error::detail(&status_from(failure)).expect("a detail");
+        (detail.reason(), detail.outcome())
+    }
+
+    /// Another connection holds an exclusive lock through the change, so neither key can be
+    /// proven on the file: the wallet closes and is not ready, calls, the event stream and the
+    /// trade side get `WALLET_NOT_OPEN`, and opening it again with the password the file is on
+    /// brings it all back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_of_unknown_outcome_closes_the_wallet_until_it_is_opened() {
+        let (dir, service) = open_service().await;
+        let blocker = wallet_file_connection(dir.path(), PASSWORD);
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let err = service
+            .change_password(PASSWORD, NEW_PASSWORD)
+            .await
+            .unwrap_err();
+        drop(blocker);
+
+        assert!(!service.is_open());
+        assert!(!service.is_ready(), "a closed wallet is not ready");
+        let not_open = |refused: anyhow::Error| {
+            assert!(
+                refused.downcast_ref::<WalletNotOpen>().is_some(),
+                "{refused}"
+            );
+        };
+        not_open(service.unused_address().await.unwrap_err());
+        not_open(service.wallet_events().err().expect("no event stream"));
+        not_open(
+            TradeWallet::lock(&service)
+                .await
+                .err()
+                .expect("no trade wallet"),
+        );
+        not_open(TradeWallet::trade_store_key(&service).await.unwrap_err());
+        assert_eq!(
+            reason_and_outcome(&err),
+            (Reason::StoreFailure, error::Outcome::MaybeApplied),
+            "{err}"
+        );
+        let wrong = service
+            .open_or_create_wallet(NEW_PASSWORD)
+            .await
+            .unwrap_err();
+        assert!(is_invalid_password(&wrong), "{wrong}");
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert!(service.is_open());
+        assert!(service.is_ready());
+        assert_eq!(service.seed_words(PASSWORD).await.unwrap().len(), 24);
+        drop(service.wallet_events().unwrap());
+        drop(TradeWallet::lock(&service).await.unwrap());
+        TradeWallet::trade_store_key(&service).await.unwrap();
+        let staged = DBStorage::from(dir.path())
+            .staged_salt_path(BMPWallet::DB_NAME)
+            .unwrap();
+        assert!(!staged.exists(), "the reopen removed the staged salt");
+        service
+            .change_password(PASSWORD, NEW_PASSWORD)
+            .await
+            .unwrap();
+        service.open_or_create_wallet(NEW_PASSWORD).await.unwrap();
+    }
+
+    /// A change of unknown outcome ends an open event stream, so its subscriber learns of the
+    /// close at once rather than at its next poll. After the reopen a new stream starts with a
+    /// higher sequence than the closed one ended with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_of_unknown_outcome_ends_an_open_event_stream() {
+        let (dir, service) = open_service().await;
+        let mut events = service.wallet_events().unwrap();
+        let first = next_now(&mut events).expect("the current state comes first");
+        let blocker = wallet_file_connection(dir.path(), PASSWORD);
+        blocker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        service
+            .change_password(PASSWORD, NEW_PASSWORD)
+            .await
+            .unwrap_err();
+        drop(blocker);
+
+        assert!(!service.is_open());
+        let ended = time::timeout(Duration::from_secs(5), events.next()).await;
+        assert_eq!(ended, Ok(None), "the stream ended");
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+        let mut reopened = service.wallet_events().unwrap();
+        let now = next_now(&mut reopened).expect("the current state comes first");
+        assert!(now.sequence > first.sequence, "{now:?} after {first:?}");
+    }
+
+    /// A change of unknown outcome closes the wallet, so it waits for a send or a trade's
+    /// publish, which records its tx after the broadcast, and does not take the wallet lock
+    /// meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_waits_for_a_send_or_publish_in_flight() {
+        let (_dir, service) = open_service().await;
+        let in_flight = service.tx_operation.lock().await;
+
+        let change = service.change_password(PASSWORD, NEW_PASSWORD);
+        tokio::pin!(change);
+        let early = time::timeout(Duration::from_millis(300), &mut change).await;
+        assert!(
+            early.is_err(),
+            "the change ran inside the broadcast: {early:?}"
+        );
+        assert!(
+            service.wallet.try_lock().is_ok(),
+            "the waiting change holds no wallet lock"
+        );
+
+        drop(in_flight);
+        change.await.unwrap();
+        service.open_or_create_wallet(NEW_PASSWORD).await.unwrap();
+    }
+
+    /// Another connection holds the write lock, so the re-key does not take: the old password
+    /// stays in force and the wallet open, and the outcome is reported as unknown all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_that_does_not_take_keeps_the_wallet_open() {
+        let (dir, service) = open_service().await;
+        let blocker = wallet_file_connection(dir.path(), PASSWORD);
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let err = service
+            .change_password(PASSWORD, NEW_PASSWORD)
+            .await
+            .unwrap_err();
+        drop(blocker);
+
+        assert_eq!(
+            reason_and_outcome(&err),
+            (Reason::StoreFailure, error::Outcome::MaybeApplied),
+            "{err}"
+        );
+        assert!(service.is_open());
+        service.unused_address().await.unwrap();
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert!(service.open_or_create_wallet(NEW_PASSWORD).await.is_err());
+    }
+
+    /// A staged salt on disk may be the only salt of the file's key, so a change is refused,
+    /// as one that changed nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_is_refused_while_a_staged_salt_is_on_disk() {
+        let (dir, service) = open_service().await;
+        let staged = DBStorage::from(dir.path())
+            .staged_salt_path(BMPWallet::DB_NAME)
+            .unwrap();
+        fs::write(&staged, "bm90LXRoZS1yZWFsLXNhbHQ=").unwrap();
+
+        let err = service
+            .change_password(PASSWORD, NEW_PASSWORD)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            reason_and_outcome(&err),
+            (Reason::IllegalState, error::Outcome::NotAppliedPermanent),
+            "{err}"
+        );
+        assert!(service.is_open());
+        assert!(staged.exists());
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+    }
+
+    /// The trade store is keyed from the seed words and the coin reservations are rows of the
+    /// wallet file, so a password change and a daemon restart leave both as they were: only the
+    /// new password opens the wallet, the store opens with the key it had and holds the same
+    /// row, and the coin is still reserved. The key itself is pinned by the known-answer test
+    /// `the_trade_store_key_is_a_known_answer_of_the_seed_words` of the wallet crate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_password_change_and_a_restart_keep_the_trade_store_and_the_reservations() {
+        use crate::trade_store::{RowStatus, TradeRow, TradeStore};
+        let (dir, service) = funded_service().await;
+        let utxo = &service.utxos().await.unwrap()[0];
+        let coin = OutPoint::new(utxo.tx_id, utxo.vout);
+        TradeWallet::lock(&service)
+            .await
+            .unwrap()
+            .reserve_utxos("trade-1", &[coin])
+            .unwrap();
+        let key = TradeWallet::trade_store_key(&service).await.unwrap();
+        let store_dir = tempdir().unwrap();
+        let record = [7u8; 64];
+        let row = TradeRow {
+            trade_id: "trade-1",
+            role: "SellerAsMaker",
+            network: "regtest",
+            state: "Deposit",
+            error_state: None,
+            state_seq: 1,
+            status: RowStatus::Live,
+            record: &record,
+        };
+        TradeStore::open(store_dir.path(), &key)
+            .unwrap()
+            .commit(&row, None)
+            .unwrap();
+
+        service
+            .change_password(PASSWORD, NEW_PASSWORD)
+            .await
+            .unwrap();
+        drop(service);
+        let restarted =
+            BMPWalletServiceImpl::<FundingChainDataSource>::new(dir.path(), Network::Regtest);
+
+        let refused = restarted.open_or_create_wallet(PASSWORD).await.unwrap_err();
+        assert!(is_invalid_password(&refused), "{refused}");
+        restarted.open_or_create_wallet(NEW_PASSWORD).await.unwrap();
+        let reopened_key = TradeWallet::trade_store_key(&restarted).await.unwrap();
+        assert_eq!(*reopened_key, *key);
+        let stored = TradeStore::open(store_dir.path(), &reopened_key)
+            .unwrap()
+            .trade("trade-1")
+            .unwrap()
+            .expect("the row is there");
+        assert_eq!(stored.status, RowStatus::Live);
+        assert_eq!(stored.state_seq, 1);
+        assert_eq!(stored.record.as_slice(), record.as_slice());
+        let reserved = TradeWallet::lock(&restarted)
+            .await
+            .unwrap()
+            .reserved_utxos();
+        assert_eq!(reserved, vec![(coin, "trade-1".to_owned())]);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn restore_wallet_recreates_the_wallet_of_the_seed_words() {
         let (_original_dir, original) = open_service().await;
@@ -2803,6 +3134,12 @@ mod tests {
                 WeakPassword.into(),
                 Reason::WeakPassword,
                 O::NotAppliedPermanent,
+                None,
+            ),
+            (
+                SendWaitExpired(SEND_WAIT_LIMIT).into(),
+                Reason::DaemonNotReady,
+                O::NotAppliedRetryable,
                 None,
             ),
             (
@@ -4122,6 +4459,430 @@ mod tests {
             recorded.iter().any(|t| t.tx_id == txid),
             "recorded after the broadcast"
         );
+    }
+
+    #[test]
+    fn a_send_waits_for_its_locks_for_60_s() {
+        let dir = tempdir().unwrap();
+        let service =
+            BMPWalletServiceImpl::<FundingChainDataSource>::new(dir.path(), Network::Regtest);
+        assert_eq!(service.send_wait_limit, Duration::from_secs(60));
+    }
+
+    /// A send parked behind a lock that another operation holds for longer than the send's wait
+    /// limit fails as not applied, behind the operation lock and behind the wallet lock, and
+    /// records nothing, also once the lock is free. A later send pays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_parked_behind_a_lock_past_its_wait_limit_fails_as_not_applied() {
+        const LIMIT: Duration = Duration::from_millis(300);
+        for behind_the_wallet_lock in [false, true] {
+            let (_dir, service) = funded_service().await;
+            let service = service
+                .with_broadcaster(ScriptedBroadcaster::new([Outcome::Accept, Outcome::Accept]))
+                .with_send_wait_limit(LIMIT);
+            let before = service.transactions().await.unwrap().len();
+            let send = || {
+                service.send_to_address(
+                    PASSWORD,
+                    REGTEST_ADDRESS.parse().unwrap(),
+                    Amount::from_sat(10_000),
+                    None,
+                )
+            };
+
+            let started = Instant::now();
+            let (failed, held_for) = if behind_the_wallet_lock {
+                let held = service.wallet.lock().await;
+                let failed = time::timeout(Duration::from_secs(10), send()).await;
+                let held_for = started.elapsed();
+                drop(held);
+                (failed, held_for)
+            } else {
+                let held = service.tx_operation.lock().await;
+                let failed = time::timeout(Duration::from_secs(10), send()).await;
+                let held_for = started.elapsed();
+                drop(held);
+                (failed, held_for)
+            };
+            let err = failed
+                .expect("the send gives up at its wait limit")
+                .expect_err("no payment while the lock is held");
+
+            assert!(held_for >= LIMIT, "{held_for:?}");
+            let status = status_from(&err);
+            let detail = error::detail(&status).expect("a detail");
+            assert_eq!(
+                (detail.reason(), detail.outcome()),
+                (Reason::DaemonNotReady, error::Outcome::NotAppliedRetryable),
+                "behind the wallet lock: {behind_the_wallet_lock}, {err:#}"
+            );
+            assert!(service.tx_operation.try_lock().is_ok());
+            time::sleep(SETTLE).await;
+            assert_eq!(
+                service.transactions().await.unwrap().len(),
+                before,
+                "nothing was recorded"
+            );
+            send().await.expect("a later send pays");
+            assert_eq!(service.transactions().await.unwrap().len(), before + 1);
+        }
+    }
+
+    /// `service` served as `wallet.Wallet` on a local TCP port, as musigd serves it (with its
+    /// keepalive) but without the token check, and the number of calls that reached the service
+    /// so far.
+    async fn serve(
+        service: Arc<BMPWalletServiceImpl<FundingChainDataSource>>,
+    ) -> (std::net::SocketAddr, Arc<AtomicU32>) {
+        let builder = crate::daemon::server_builder(
+            crate::daemon::KEEPALIVE_INTERVAL,
+            crate::daemon::KEEPALIVE_TIMEOUT,
+        );
+        serve_with(service, builder).await
+    }
+
+    /// `service` served on a local TCP port by `builder`.
+    async fn serve_with(
+        service: Arc<BMPWalletServiceImpl<FundingChainDataSource>>,
+        mut builder: tonic::transport::Server,
+    ) -> (std::net::SocketAddr, Arc<AtomicU32>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let arrived = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&arrived);
+        let wallet = BmpWalletServer::with_interceptor(
+            BmpWalletImpl {
+                wallet_service: service,
+            },
+            move |request: Request<()>| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(request)
+            },
+        );
+        tokio::spawn(
+            builder
+                .add_service(wallet)
+                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+        );
+        (addr, arrived)
+    }
+
+    async fn wallet_client(
+        addr: std::net::SocketAddr,
+    ) -> bmp_wallet::wallet_client::WalletClient<tonic::transport::Channel> {
+        let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        bmp_wallet::wallet_client::WalletClient::new(channel)
+    }
+
+    /// Forwards one connection from a local port to `server` until the returned task is
+    /// aborted, which closes both sides at the TCP level, with no reset of any stream.
+    async fn tcp_proxy(server: std::net::SocketAddr) -> (std::net::SocketAddr, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut inbound, _) = listener.accept().await.unwrap();
+            let mut outbound = tokio::net::TcpStream::connect(server).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+        });
+        (addr, task)
+    }
+
+    /// Forwards one connection from a local port to `server` until the returned sender fires;
+    /// from then on it forwards nothing and keeps both sockets open, as a tunnel whose far end
+    /// died leaves the server's socket: no FIN, no reset.
+    async fn freezing_tcp_proxy(
+        server: std::net::SocketAddr,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (freeze, frozen) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let (mut inbound, _) = listener.accept().await.unwrap();
+            let mut outbound = tokio::net::TcpStream::connect(server).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                _ = frozen => future::pending::<()>().await,
+            }
+        });
+        (addr, freeze, task)
+    }
+
+    fn payment_request() -> SendToAddressRequest {
+        SendToAddressRequest {
+            passphrase: PASSWORD.to_owned(),
+            address: Some(bmp_wallet::PubAddressInfo {
+                address: REGTEST_ADDRESS.to_owned(),
+            }),
+            amount: 10_000,
+            fee_rate_per_kwu: None,
+        }
+    }
+
+    /// A funded service whose node takes every payment, served on a local port.
+    async fn served_funded_service() -> (
+        tempfile::TempDir,
+        Arc<BMPWalletServiceImpl<FundingChainDataSource>>,
+        std::net::SocketAddr,
+        Arc<AtomicU32>,
+    ) {
+        let (dir, service) = funded_service().await;
+        let service =
+            Arc::new(service.with_broadcaster(ScriptedBroadcaster::new([Outcome::Accept])));
+        let (addr, arrived) = serve(Arc::clone(&service)).await;
+        (dir, service, addr, arrived)
+    }
+
+    /// Waits until `n` calls reached the service.
+    async fn reached(arrived: &AtomicU32, n: u32) {
+        time::timeout(Duration::from_secs(10), async {
+            while arrived.load(Ordering::SeqCst) < n {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the call reached the service");
+    }
+
+    /// Waits until a `SendToAddress` handler waits for the operation lock. The count goes up in
+    /// the same poll of the handler that then parks it on the lock, so once the test sees it,
+    /// nothing can drop the handler before it waits there.
+    async fn operation_lock_awaited(service: &BMPWalletServiceImpl<FundingChainDataSource>) {
+        time::timeout(Duration::from_secs(10), async {
+            while service.operation_waits.load(Ordering::SeqCst) == 0 {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the handler waits for the operation lock");
+    }
+
+    /// Waits until a handler holds the operation lock, as one that waits for the wallet lock does.
+    async fn operation_lock_taken(service: &BMPWalletServiceImpl<FundingChainDataSource>) {
+        time::timeout(Duration::from_secs(10), async {
+            while service.tx_operation.try_lock().is_ok() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the handler holds the operation lock while it waits");
+    }
+
+    /// Long enough for the server to act on a reset or a closed connection, and for a payment
+    /// whose handler went on to be recorded.
+    const SETTLE: Duration = Duration::from_secs(1);
+
+    /// The premise of a client that checks the transaction list after a send of unknown outcome:
+    /// a `SendToAddress` handler that waits behind another operation is dropped, with nothing
+    /// recorded, once its client cancels the call (an HTTP/2 stream reset), and the client then
+    /// closes the connection. Shown on a real tonic server: the handler is gone before the lock
+    /// is free, so the release finds no waiter, and no payment follows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_waiting_for_the_operation_lock_is_dropped_when_its_client_cancels() {
+        let (_dir, service, addr, _arrived) = served_funded_service().await;
+        let before = service.transactions().await.unwrap().len();
+        let mut client = wallet_client(addr).await;
+        let held = service.tx_operation.lock().await;
+        let call = tokio::spawn({
+            let mut client = client.clone();
+            async move { client.send_to_address(payment_request()).await }
+        });
+        operation_lock_awaited(&service).await;
+
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        // On the same connection, so the server has read the reset before this answer.
+        client
+            .is_wallet_ready(IsWalletReadyRequest {})
+            .await
+            .unwrap();
+        time::sleep(SETTLE).await;
+        drop(held);
+        let free = service.tx_operation.try_lock().is_ok();
+        drop(client);
+        time::sleep(SETTLE).await;
+
+        assert!(free, "the cancelled handler no longer waits for the lock");
+        assert_eq!(
+            service.transactions().await.unwrap().len(),
+            before,
+            "nothing was recorded"
+        );
+    }
+
+    /// As above, with the connection closed under the call (both sides of a TCP proxy shut,
+    /// no stream reset sent).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_waiting_for_the_operation_lock_is_dropped_when_its_connection_closes() {
+        let (_dir, service, addr, _arrived) = served_funded_service().await;
+        let before = service.transactions().await.unwrap().len();
+        let (proxied, proxy) = tcp_proxy(addr).await;
+        let mut client = wallet_client(proxied).await;
+        let held = service.tx_operation.lock().await;
+        let call = tokio::spawn(async move { client.send_to_address(payment_request()).await });
+        operation_lock_awaited(&service).await;
+
+        proxy.abort();
+        let failed = time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the client sees the closed connection")
+            .unwrap();
+        assert!(failed.is_err(), "{failed:?}");
+        time::sleep(SETTLE).await;
+        drop(held);
+        let free = service.tx_operation.try_lock().is_ok();
+        time::sleep(SETTLE).await;
+
+        assert!(
+            free,
+            "the handler of the closed connection no longer waits for the lock"
+        );
+        assert_eq!(
+            service.transactions().await.unwrap().len(),
+            before,
+            "nothing was recorded"
+        );
+    }
+
+    /// A connection that goes silent, with no FIN and no reset, is closed by the server's HTTP/2
+    /// keepalive (here with short times, through the builder musigd uses), which drops a send
+    /// waiting there for the operation lock: once the lock is free, nothing is recorded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_behind_a_silent_connection_is_dropped_by_the_keepalive() {
+        const KEEPALIVE: Duration = Duration::from_millis(200);
+        let (_dir, service) = funded_service().await;
+        let service =
+            Arc::new(service.with_broadcaster(ScriptedBroadcaster::new([Outcome::Accept])));
+        let builder = crate::daemon::server_builder(KEEPALIVE, KEEPALIVE);
+        let (addr, _arrived) = serve_with(Arc::clone(&service), builder).await;
+        let before = service.transactions().await.unwrap().len();
+        let (proxied, freeze, proxy) = freezing_tcp_proxy(addr).await;
+        let mut client = wallet_client(proxied).await;
+        let held = service.tx_operation.lock().await;
+        let call = tokio::spawn(async move { client.send_to_address(payment_request()).await });
+        operation_lock_awaited(&service).await;
+
+        freeze.send(()).unwrap();
+        // Well past the ping interval plus its timeout.
+        time::sleep(KEEPALIVE * 10).await;
+        drop(held);
+        let free = service.tx_operation.try_lock().is_ok();
+        time::sleep(SETTLE).await;
+        call.abort();
+        proxy.abort();
+
+        assert!(
+            free,
+            "the handler of the silent connection no longer waits for the lock"
+        );
+        assert_eq!(
+            service.transactions().await.unwrap().len(),
+            before,
+            "nothing was recorded"
+        );
+    }
+
+    /// A handler past the operation lock waits for the wallet lock with the operation lock held;
+    /// a cancel drops it there too, which frees the operation lock while the wallet lock is
+    /// still taken.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_waiting_for_the_wallet_lock_is_dropped_when_its_client_cancels() {
+        let (_dir, service, addr, arrived) = served_funded_service().await;
+        let before = service.transactions().await.unwrap().len();
+        let mut client = wallet_client(addr).await;
+        let wallet = service.wallet.lock().await;
+        let call = tokio::spawn({
+            let mut client = client.clone();
+            async move { client.send_to_address(payment_request()).await }
+        });
+        reached(&arrived, 1).await;
+        operation_lock_taken(&service).await;
+
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        client
+            .is_wallet_ready(IsWalletReadyRequest {})
+            .await
+            .unwrap();
+        time::sleep(SETTLE).await;
+        let free = service.tx_operation.try_lock().is_ok();
+        drop(wallet);
+        drop(client);
+        time::sleep(SETTLE).await;
+
+        assert!(free, "the cancelled handler let the operation lock go");
+        assert_eq!(
+            service.transactions().await.unwrap().len(),
+            before,
+            "nothing was recorded"
+        );
+    }
+
+    /// As above, with the connection closed under the call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_waiting_for_the_wallet_lock_is_dropped_when_its_connection_closes() {
+        let (_dir, service, addr, arrived) = served_funded_service().await;
+        let before = service.transactions().await.unwrap().len();
+        let (proxied, proxy) = tcp_proxy(addr).await;
+        let mut client = wallet_client(proxied).await;
+        let wallet = service.wallet.lock().await;
+        let call = tokio::spawn(async move { client.send_to_address(payment_request()).await });
+        reached(&arrived, 1).await;
+        operation_lock_taken(&service).await;
+
+        proxy.abort();
+        let failed = time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the client sees the closed connection")
+            .unwrap();
+        assert!(failed.is_err(), "{failed:?}");
+        time::sleep(SETTLE).await;
+        let free = service.tx_operation.try_lock().is_ok();
+        drop(wallet);
+        time::sleep(SETTLE).await;
+
+        assert!(
+            free,
+            "the handler of the closed connection let the operation lock go"
+        );
+        assert_eq!(
+            service.transactions().await.unwrap().len(),
+            before,
+            "nothing was recorded"
+        );
+    }
+
+    /// The control of the tests above: a handler whose client stays waits behind the lock and
+    /// pays once it is free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_waiting_for_the_operation_lock_pays_once_the_lock_is_free() {
+        let (_dir, service, addr, _arrived) = served_funded_service().await;
+        let before = service.transactions().await.unwrap().len();
+        let mut client = wallet_client(addr).await;
+        let held = service.tx_operation.lock().await;
+        let call = tokio::spawn(async move { client.send_to_address(payment_request()).await });
+        operation_lock_awaited(&service).await;
+        time::sleep(SETTLE).await;
+        assert!(!call.is_finished(), "the send waits for the lock");
+
+        drop(held);
+        let sent = time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the send finishes")
+            .unwrap()
+            .unwrap()
+            .into_inner();
+
+        let recorded = service.transactions().await.unwrap();
+        assert_eq!(recorded.len(), before + 1);
+        assert!(recorded.iter().any(|tx| tx.tx_id.to_string() == sent.tx_id));
     }
 
     #[tokio::test(flavor = "multi_thread")]

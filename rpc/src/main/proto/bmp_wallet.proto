@@ -68,6 +68,12 @@ service Wallet {
     // BROADCAST_FAILED; use RebroadcastTransaction or AbandonTransaction). The txid is in the
     // `x-broadcast-failed-txid` response metadata of both errors: the reason, not the metadata,
     // tells whether the payment is recorded.
+    // A send waits at most 60 s from its arrival for other wallet operations to finish. One that
+    // has not recorded its payment by then never records it: it fails with UNAVAILABLE, reason
+    // DAEMON_NOT_READY, outcome NOT_APPLIED_RETRYABLE, with nothing built or broadcast. A client
+    // that lost the answer of a send can take a payment missing from ListTransactions as not made
+    // only once more than 60 s have passed since the send reached the daemon; from the client's
+    // side, 60 s after it sent the request plus a margin for transit.
     rpc SendToAddress (SendToAddressRequest) returns (SendToAddressResponse);
     rpc RebroadcastTransaction (RebroadcastTransactionRequest) returns (RebroadcastTransactionResponse);
     // Local only: does not cancel the transaction, which may still confirm.
@@ -103,8 +109,11 @@ service Wallet {
     // Events are coalesced: a slow client gets the latest state, and `sequence` shows the gap.
     // Fails with FAILED_PRECONDITION (reason WALLET_NOT_OPEN, planned as above) before the
     // wallet is open, so a client subscribing at startup retries once `OpenOrCreateWallet` or
-    // `RestoreWallet` succeeded; the stream ends when the server stops. Compact block filters do not show unconfirmed incoming
-    // payments, so those appear when they confirm.
+    // `RestoreWallet` succeeded. The stream ends, with OK, when the server stops, and when a
+    // password change of unknown outcome closes the wallet: the wallet is then not open until
+    // `OpenOrCreateWallet` succeeds with either password, and a new stream starts after it.
+    // `sequence` keeps increasing across such a close. Compact block filters do not show
+    // unconfirmed incoming payments, so those appear when they confirm.
     rpc SubscribeWalletEvents (SubscribeWalletEventsRequest) returns (stream WalletEvent);
 }
 

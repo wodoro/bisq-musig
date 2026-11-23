@@ -1162,57 +1162,191 @@ impl BMPWallet {
 
     /// Re-keys the database to `new_password`, rotating the Argon2 salt at the same time.
     ///
-    /// The rotation is staged so that the database is at no point keyed by a salt that exists
-    /// nowhere on disk (a crash then would make the wallet permanently unopenable): the new salt
-    /// is written to `<db_path>.salt.new` *before* the re-key, and renamed over `<db_path>.salt`
-    /// after it. A crash in between is healed on the next [`WalletApi::load_wallet`], which
-    /// falls back to the staged salt and completes the rename.
+    /// The new salt is staged in `<db_path>.salt.new` *before* the re-key and renamed over
+    /// `<db_path>.salt` after it, so the database is at no point keyed by a salt that exists
+    /// nowhere on disk. A crash in between is healed on the next [`WalletApi::load_wallet`],
+    /// which falls back to the staged salt and completes the rename.
     ///
-    /// This is the raw primitive and authenticates nobody: `old_password` is only used to undo
-    /// the re-key when committing the new salt fails. Every caller must verify it first — see
-    /// [`Self::change_password`].
-    fn rekey(&mut self, old_password: &Password, new_password: &Password) -> Result<()> {
+    /// The result of `PRAGMA rekey` decides nothing: `SQLCipher` 4.5.3 returns success when its
+    /// rewrite or commit failed (`sqlite3_rekey_v2` ends in `return SQLITE_OK`), and can leave the
+    /// connection with the new write key or a lock. So the connection is closed after it, which
+    /// rolls back what it left, and fresh connections prove which key every page that holds data
+    /// is on (see [`DBStorage::proven_connection`]); the connection of the proof that holds
+    /// becomes the wallet's:
+    /// - the new key: the salt is committed and the wallet reopened with the new key. A failed
+    ///   directory sync before the rename, or a failed rename, is decided by the committed salt
+    ///   read back: still the old one, the change is undone by a re-key back to `old_key`, proven
+    ///   as below; the new one, with no staged salt left, the rename took effect and the change
+    ///   stands; unreadable or neither, nothing is undone and the wallet stays closed with its salt
+    ///   files ([`WalletErrorKind::PasswordChangeUnresolved`]);
+    /// - else the old key: the staged salt is removed after a directory sync, the wallet reopened
+    ///   with `old_key`, and the change fails with [`WalletErrorKind::PasswordNotChanged`];
+    /// - neither, as when another connection locks the file: both salt files stay for the next
+    ///   load, which tries both, and the wallet stays closed, writing nothing more
+    ///   ([`WalletErrorKind::PasswordChangeUnresolved`]).
+    ///
+    /// Refuses with [`WalletErrorKind::PasswordChangeUnfinished`] while a staged salt is on disk,
+    /// as it may be the only salt of the database's key, or while the wallet is closed.
+    ///
+    /// This is the raw primitive and authenticates nobody: `old_key` must be the verified key in
+    /// force, see [`Self::change_password`].
+    fn rekey(&mut self, old_key: &str, new_password: &Password) -> Result<()> {
+        let storage = self.db.storage().clone();
+        if self.db.is_closed() || storage.has_staged_salt(Self::DB_NAME) {
+            return Err(WalletErrorKind::PasswordChangeUnfinished);
+        }
+        // Made before anything is written, so that the close after the re-key cannot fail.
+        let stand_in = BMPDatabase::stand_in()?;
         let mut salt = [0u8; 16];
         rand::rng().fill_bytes(&mut salt);
         let new_key = derive_key_from_password(new_password, &salt)?;
 
-        self.db.storage().write_staged_salt(Self::DB_NAME, &salt)?;
-
-        if let Err(e) = self.db.pragma_update(None, "rekey", new_key.as_str()) {
-            self.db.storage().remove_staged_salt(Self::DB_NAME);
-            return Err(PersistenceError::Database(e).into());
-        }
-
-        // Commit the rotated salt. If that fails, undo the re-key with a key re-derived from
-        // the (just verified) old password, rather than leave database and salt out of step.
-        if let Err(e) = self.db.storage().commit_staged_salt(Self::DB_NAME) {
-            let old_key = derive_key_from_password(old_password, &self.salt)?;
-            self.db.pragma_update(None, "rekey", old_key.as_str())?;
-            self.db.storage().remove_staged_salt(Self::DB_NAME);
+        if let Err(e) = storage.write_staged_salt(Self::DB_NAME, &salt) {
+            // No key of the database is derived from it yet.
+            storage.remove_staged_salt(Self::DB_NAME);
             return Err(e.into());
         }
+        #[cfg(test)]
+        rekey_faults::stop_after(rekey_faults::Step::StagedSalt)?;
 
+        #[cfg(test)]
+        if let Some(hook) = rekey_faults::get().before_rekey {
+            hook(&self.db);
+        }
+        if let Err(e) = self.db.pragma_update(None, "rekey", new_key.as_str()) {
+            let e = crate::persisted::without_sql(&e);
+            tracing::warn!("The re-key of the wallet database failed: {e}");
+        }
+        #[cfg(test)]
+        rekey_faults::stop_after(rekey_faults::Step::Rekey)?;
+        self.db.close(stand_in);
+
+        let Some(proven) = storage.proven_connection(Self::DB_NAME, &new_key) else {
+            return self.reopen_with_old_key(old_key, WalletErrorKind::PasswordNotChanged);
+        };
+        if let Err(e) = Self::commit_rotated_salt(&storage) {
+            // A rename can report an error after it took effect, as on a network filesystem, so
+            // what is on disk decides, not the error.
+            match Self::committed_salt_after_failed_rename(&storage) {
+                Some(committed) if committed == salt && !storage.has_staged_salt(Self::DB_NAME) => {
+                    tracing::warn!("The rename of the staged salt took effect despite: {e}");
+                    if let Err(e) = storage.sync_entries() {
+                        tracing::warn!(
+                            "Cannot sync the wallet directory after the salt rename: {e}"
+                        );
+                    }
+                }
+                Some(committed) if committed == self.salt => {
+                    // Its key is the new one, which the undo takes off the file.
+                    drop(proven);
+                    Self::undo_rekey(&storage, &new_key, old_key);
+                    return self.reopen_with_old_key(old_key, e.into());
+                }
+                _ => {
+                    // An undo could take the file off the only salt left of its key.
+                    tracing::error!(
+                        "Cannot tell whether the salt rename took effect after: {e}; the wallet \
+                         is closed with its salt files kept."
+                    );
+                    return Err(WalletErrorKind::PasswordChangeUnresolved);
+                }
+            }
+        }
+        #[cfg(test)]
+        rekey_faults::stop_after(rekey_faults::Step::Rename)?;
+        self.db.reopen(proven);
         self.salt = salt.to_vec();
         self.key_verifier = key_verifier(&new_key);
         Ok(())
     }
 
+    fn commit_rotated_salt(storage: &DBStorage) -> Result<(), PersistenceError> {
+        #[cfg(test)]
+        match rekey_faults::get().rename {
+            Some(rekey_faults::RenameFault::Fails) => {
+                return Err(std::io::Error::other("the test failed the rename").into());
+            }
+            Some(rekey_faults::RenameFault::FailsAfterIt) => {
+                storage.commit_staged_salt(Self::DB_NAME)?;
+                return Err(std::io::Error::other("the test failed the rename after it").into());
+            }
+            None => {}
+        }
+        storage.commit_staged_salt(Self::DB_NAME)
+    }
+
+    /// The committed salt as read back after its rename reported an error, or `None` if it
+    /// cannot be read.
+    fn committed_salt_after_failed_rename(storage: &DBStorage) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        if rekey_faults::get().fail_salt_read {
+            return None;
+        }
+        storage.load_salt(Self::DB_NAME).ok()
+    }
+
+    /// Re-keys the file back to `old_key` on a fresh connection, after the rename that would
+    /// have committed `new_key`'s salt failed. Whether it took is for the caller to prove.
+    fn undo_rekey(storage: &DBStorage, new_key: &str, old_key: &str) {
+        #[cfg(test)]
+        if rekey_faults::get().skip_undo {
+            return;
+        }
+        let undone = storage
+            .open_with_passphrase(Self::DB_NAME, new_key)
+            .and_then(|conn| Ok(conn.pragma_update(None, "rekey", old_key)?));
+        if let Err(e) = undone {
+            let e = e.without_sql();
+            tracing::warn!("Cannot undo the re-key of the wallet database: {e}");
+        }
+    }
+
+    /// Ends a change that did not take. If the file proves to be on `old_key`, the staged salt is
+    /// removed once the directory is synced, the wallet reopened with `old_key`, and the
+    /// change fails with `error`. A failed sync leaves the staged salt, so a further change is
+    /// refused until a reload removes it. Otherwise the wallet stays closed with both salt files
+    /// on disk.
+    fn reopen_with_old_key(&mut self, old_key: &str, error: WalletErrorKind) -> Result<()> {
+        tracing::warn!("The wallet password was not changed: {error}");
+        let storage = self.db.storage().clone();
+        let Some(proven) = storage.proven_connection(Self::DB_NAME, old_key) else {
+            tracing::error!(
+                "Neither the old nor the new key proves to open the wallet database after a \
+                 password change; the wallet is closed with both salts kept."
+            );
+            return Err(WalletErrorKind::PasswordChangeUnresolved);
+        };
+        if let Err(e) = storage.remove_staged_salt_after_sync(Self::DB_NAME) {
+            tracing::warn!(
+                "Cannot sync the wallet directory; the staged salt stays until the next load: {e}"
+            );
+        }
+        self.db.reopen(proven);
+        Err(error)
+    }
+
     /// Changes the wallet password from `old_password` to `new_password`, re-keying the
-    /// database and rotating the Argon2 salt.
+    /// database and rotating the Argon2 salt (see [`Self::rekey`] for the outcomes of a failure).
     ///
     /// `old_password` must be the password currently in force, so nobody who cannot present it
     /// can rotate the key and lock the owner out. The wallet is always password-protected: a
     /// password can only be replaced, never removed, and `new_password` follows the password rules
     /// by construction (see [`Password`]).
+    ///
+    /// Blocks for two Argon2 derivations, the rewrite of every page and up to two reads of the
+    /// file. While another connection locks the file, the re-key and each proof also wait
+    /// out rusqlite's busy timeout of 5 s.
     pub fn change_password(
         &mut self,
         old_password: &Password,
         new_password: &Password,
     ) -> Result<()> {
-        if !self.check_password(old_password)? {
+        // One derivation checks the old password and keys the way back to it.
+        let old_key = derive_key_from_password(old_password, &self.salt)?;
+        if key_verifier(&old_key) != self.key_verifier {
             return Err(WalletErrorKind::InvalidPassword);
         }
-        self.rekey(old_password, new_password)
+        self.rekey(&old_key, new_password)
     }
 
     /// Builds, signs and persists a payment to `address`. The caller is responsible for
@@ -2075,7 +2209,17 @@ impl WalletApi for BMPWallet {
         let salt = storage.load_salt(Self::DB_NAME)?;
         match Self::load_with_salt(storage.clone(), salt, network, password) {
             Ok(wallet) => {
-                storage.remove_staged_salt(Self::DB_NAME);
+                let removed = if storage.has_staged_salt(Self::DB_NAME) {
+                    storage.remove_staged_salt_after_sync(Self::DB_NAME)
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = removed {
+                    tracing::warn!(
+                        "Cannot sync the wallet directory; the staged salt of an unfinished \
+                         password change stays until the next load: {e}"
+                    );
+                }
                 Ok(wallet)
             }
             Err(primary_error) => {
@@ -2178,3 +2322,82 @@ impl DerefMut for BMPWallet {
         &mut self.wallet
     }
 }
+
+/// Faults that tests put into [`BMPWallet::rekey`], per thread. They exist in test builds only.
+#[cfg(test)]
+pub(crate) mod rekey_faults {
+    use std::cell::Cell;
+
+    use bdk_wallet::rusqlite::Connection;
+
+    use crate::error::{Result, WalletErrorKind};
+
+    /// A step of a password change after which a test stops it, as a crash there would.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Step {
+        StagedSalt,
+        Rekey,
+        Rename,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RenameFault {
+        /// The rename fails, and does not happen.
+        Fails,
+        /// The rename happens, and then reports an error, as a network filesystem can after a
+        /// lost reply.
+        FailsAfterIt,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Faults {
+        pub(crate) stop_after: Option<Step>,
+        /// How the rename of the staged salt fails, if it does.
+        pub(crate) rename: Option<RenameFault>,
+        /// The committed salt cannot be read back after a rename that reported an error.
+        pub(crate) fail_salt_read: bool,
+        /// The re-key back after a failed rename does not happen, as a failed one would leave
+        /// the file.
+        pub(crate) skip_undo: bool,
+        /// Runs on the wallet's own connection just before the re-key.
+        pub(crate) before_rekey: Option<fn(&Connection)>,
+        /// The syncs of the wallet directory that fail, one bit each in the order they run
+        /// after [`set`]: bit 0 fails the first. [`ALL_DIR_SYNCS`] fails every one.
+        pub(crate) failing_dir_syncs: u32,
+    }
+
+    pub(crate) const ALL_DIR_SYNCS: u32 = u32::MAX;
+
+    thread_local! {
+        static FAULTS: Cell<Faults> = Cell::new(Faults::default());
+        static DIR_SYNCS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn set(faults: Faults) {
+        FAULTS.set(faults);
+        DIR_SYNCS.set(0);
+    }
+
+    /// Counts a sync of the wallet directory and tells whether it fails.
+    pub(crate) fn dir_sync_fails() -> bool {
+        let n = DIR_SYNCS.get();
+        DIR_SYNCS.set(n.saturating_add(1));
+        let failing = get().failing_dir_syncs;
+        failing == ALL_DIR_SYNCS || failing.checked_shr(n).is_some_and(|bits| bits & 1 == 1)
+    }
+
+    pub(crate) fn get() -> Faults {
+        FAULTS.get()
+    }
+
+    pub(crate) fn stop_after(step: Step) -> Result<()> {
+        if get().stop_after == Some(step) {
+            let stopped = std::io::Error::other(format!("the test stopped after {step:?}"));
+            return Err(WalletErrorKind::generic(stopped));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rekey_tests;
