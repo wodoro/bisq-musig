@@ -34,8 +34,11 @@ A clean exit removes the cookie, and a cookie left by a killed run is removed as
 Every error carries a `google.rpc.Status` in the `grpc-status-details-bin` trailer with one
 `musigd.ErrorDetail` (`daemon.proto`): a `reason`, and an `outcome` that says whether the call had no effect and may
 be retried (`NOT_APPLIED_RETRYABLE`), had no effect and must not be retried as is (`NOT_APPLIED_PERMANENT`), or may
-have taken effect (`MAYBE_APPLIED`). A trade step that completed is not run again: the identical request returns the
-stored response, and a request that differs in a used field fails with `CONFLICTING_REPLAY`.
+have taken effect (`MAYBE_APPLIED`). A trade step that completed is not run again within a daemon run: the identical
+request returns the stored response, and a request that differs in a used field fails with `CONFLICTING_REPLAY`. A
+restart forgets the stored responses, as they are not yet kept with the trade (ADR-0004 D3): a repeated call then runs
+again on the stored trade, which can refuse it or give another answer than the first one (see
+[TradeMessages.md](../concept/TradeMessages.md#setup-calls-repeated-after-a-restart)).
 
 #### Trade protocol (`Musig` service)
 

@@ -2177,6 +2177,83 @@ async fn a_swap_tx_mined_while_the_buyers_daemon_is_down_closes_its_trade_on_fil
     trade_across_kills(Ending::SwapOnChain, EngineOn::CompactFiltersBesideCore).await
 }
 
+/// `GetPartialSignatures` in setup mode and `SignDepositTx`, repeated on daemons that were killed
+/// with the Deposit Tx in the mempool and again with it confirmed: a restart forgets the stored
+/// answers, so each call runs again on the restored trade. `SignDepositTx` answers the maker its
+/// first PSBT. The taker's is its first one with the maker's signatures added, which its daemon
+/// stored before `PublishDepositTx` answered. [`assert_signatures_kept_since_setup`] has the
+/// differences in `GetPartialSignatures`. The trade commits nothing, and the node takes no tx but
+/// the Deposit Tx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setup_calls_repeated_after_a_kill_past_the_publish_sign_the_same_and_send_no_new_tx()
+-> anyhow::Result<()> {
+    let _watchdog = watchdog();
+    repeat_setup_calls_past_the_publish(Side::Seller).await
+}
+
+/// The same with the buyer as the maker and the seller as the taker, which publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setup_calls_of_a_seller_taker_repeated_after_a_kill_past_the_publish_sign_the_same()
+-> anyhow::Result<()> {
+    let _watchdog = watchdog();
+    repeat_setup_calls_past_the_publish(Side::Buyer).await
+}
+
+async fn repeat_setup_calls_past_the_publish(maker: Side) -> anyhow::Result<()> {
+    use Side::{Buyer, Seller};
+    let mut env = TestEnv::node_only()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let signed = trade_to_published_deposit(&mut env, &mut t, maker).await?;
+    let deposit_txid: Txid = signed.txids.deposit_tx_id.parse()?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let sellers_first = &signed.setup_calls[Seller as usize].partial_sigs;
+    let makers_psbt = Psbt::deserialize(&signed.makers_deposit_psbt().deposit_psbt)?;
+    for deposit in ["published", "confirmed"] {
+        let mempool = if deposit == "confirmed" {
+            env.mine_block()?;
+            vec![]
+        } else {
+            vec![deposit_txid]
+        };
+        t.kill_and_restart_both(&env, TRADE_ID).await?;
+        for side in [Buyer, Seller] {
+            let what = format!("{side:?}, {maker:?} as maker, the deposit {deposit}");
+            let calls = &signed.setup_calls[side as usize];
+            let daemon = t.daemon(side)?;
+            let before = settled_status(daemon, &env, TRADE_ID).await?;
+            assert_eq!(before.state, "Deposit", "{what}");
+            assert_signatures_kept_since_setup(
+                daemon,
+                side,
+                calls.partial_sigs_request.clone(),
+                &calls.partial_sigs,
+                sellers_first,
+                &what,
+            )
+            .await?;
+            let mut expected = calls.deposit_psbt.clone();
+            if side != maker {
+                let mut psbt = Psbt::deserialize(&expected.deposit_psbt)?;
+                psbt.combine(makers_psbt.clone())?;
+                expected.deposit_psbt = psbt.serialize();
+            }
+            let again = sign_deposit(daemon, calls.sign_request.clone()).await?;
+            assert_eq!(again, expected, "{what}: a repeated SignDepositTx");
+            // Read once the daemon acted on the tip. An equal status means no new commit of the
+            // trade, and the mempool shows what the node took. A tx that is only queued goes out
+            // at the next block or start, so the second round shows one of the first round.
+            let after = settled_status(daemon, &env, TRADE_ID).await?;
+            assert_eq!(after, before, "{what}");
+            assert_eq!(rpc.get_raw_mempool()?, mempool, "{what}: the mempool");
+        }
+    }
+    // Each wallet still holds the trade's Redirect reserve, once, after the repeats.
+    for side in [Buyer, Seller] {
+        kill_holding(&mut t, side, Some(deposit_txid))?;
+    }
+    Ok(())
+}
+
 /// The two traders' daemons, each with a temporary directory holding its data and wallet
 /// directories and its logs.
 struct Traders {
@@ -2245,6 +2322,15 @@ impl Traders {
 enum Side {
     Seller,
     Buyer,
+}
+
+impl Side {
+    const fn peer(self) -> Self {
+        match self {
+            Self::Seller => Self::Buyer,
+            Self::Buyer => Self::Seller,
+        }
+    }
 }
 
 impl Traders {
@@ -2549,17 +2635,23 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
     assert_eq!(seller_status.state, "Deposit");
     assert!(seller_status.state_seq >= 1);
     t.kill_and_restart_both(&env, TRADE_ID).await?;
-    // The funding coins are still reserved, and a retried SignDepositTx answers the same.
-    for (side, inputs, peers_sigs, psbt) in [
+    // The funding coins are still reserved, and both retried calls answer the same signatures.
+    // SignDepositTx is the first one, as GetPartialSignatures builds and stores again what a
+    // restore may have lost.
+    for (side, inputs, peers_nonces, first_sigs, peers_sigs, psbt) in [
         (
             Seller,
             half_psbt_inputs(&seller_nonces)?,
+            &buyer_nonces,
+            &seller_sigs,
             &buyer_sigs,
             &seller_deposit_psbt,
         ),
         (
             Buyer,
             half_psbt_inputs(&buyer_nonces)?,
+            &seller_nonces,
+            &buyer_sigs,
             &seller_sigs,
             &buyer_deposit_psbt,
         ),
@@ -2579,6 +2671,15 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
             &again, psbt,
             "{side:?}: a retried SignDepositTx after a kill"
         );
+        assert_signatures_kept_since_setup(
+            daemon,
+            side,
+            partial_sigs_request(peers_nonces),
+            first_sigs,
+            &seller_sigs,
+            &format!("{side:?} after a kill in Deposit"),
+        )
+        .await?;
     }
 
     // --- PublishDepositTx on the restarted taker; the deposit is mined while both are down ---
@@ -2678,6 +2779,18 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
     assert_eq!(
         again, buyer_release,
         "a retried release of message E after a kill"
+    );
+    // A setup-mode call answers the released signature too: the trade's state decides and not the
+    // request.
+    let setup_mode = t
+        .daemon(Buyer)?
+        .musig
+        .get_partial_signatures(partial_sigs_request(&seller_nonces))
+        .await?
+        .into_inner();
+    assert_eq!(
+        setup_mode, buyer_release,
+        "a repeated setup-mode GetPartialSignatures after the release"
     );
     let close_request = |peers_prv_key_share: Option<Vec<u8>>| CloseTradeRequest {
         trade_id: TRADE_ID.to_owned(),
@@ -2986,16 +3099,7 @@ async fn trade_to_confirmed_deposit(
     env: &mut TestEnv,
     t: &mut Traders,
 ) -> anyhow::Result<ConfirmedDeposit> {
-    let signed = trade_to_signed_deposit(env, t).await?;
-    t.daemon(Side::Buyer)?
-        .musig
-        .publish_deposit_tx(PublishDepositTxRequest {
-            trade_id: TRADE_ID.to_owned(),
-            peers_deposit_psbt: Some(signed.seller_deposit_psbt),
-        })
-        .await?;
-    let deposit_txid: Txid = signed.txids.deposit_tx_id.parse()?;
-    wait_for_mempool(env, deposit_txid, "the Deposit Tx").await?;
+    let signed = trade_to_published_deposit(env, t, Side::Seller).await?;
     env.mine_block()?;
     Ok(ConfirmedDeposit {
         txids: signed.txids,
@@ -3003,23 +3107,131 @@ async fn trade_to_confirmed_deposit(
     })
 }
 
+/// Starts both daemons, funds them and runs a trade of `maker` up to its Deposit Tx in the
+/// mempool.
+async fn trade_to_published_deposit(
+    env: &mut TestEnv,
+    t: &mut Traders,
+    maker: Side,
+) -> anyhow::Result<SignedDeposit> {
+    let signed = trade_to_signed_deposit_of(env, t, maker).await?;
+    t.daemon(maker.peer())?
+        .musig
+        .publish_deposit_tx(PublishDepositTxRequest {
+            trade_id: TRADE_ID.to_owned(),
+            peers_deposit_psbt: Some(signed.makers_deposit_psbt().clone()),
+        })
+        .await?;
+    let deposit_txid: Txid = signed.txids.deposit_tx_id.parse()?;
+    wait_for_mempool(env, deposit_txid, "the Deposit Tx").await?;
+    Ok(signed)
+}
+
+/// `GetPartialSignatures` in setup mode and `SignDepositTx` as one trader made them, each with its
+/// first answer.
+struct SetupCalls {
+    partial_sigs_request: PartialSignaturesRequest,
+    partial_sigs: PartialSignaturesMessage,
+    sign_request: DepositTxSignatureRequest,
+    deposit_psbt: DepositPsbt,
+}
+
+/// `GetPartialSignatures` in setup mode, repeated on a restarted daemon in `Deposit`, answers as
+/// it first did in `Init`, with two differences. Stored answers live for one daemon run, so the
+/// call runs again on the trade as it is now: the contractual txids come in `Init` only, and the
+/// buyer, which has signed the Swap Tx since, answers with its sighash too. The buyer's partial
+/// signature on the Swap Tx, with which the seller could close, is in neither answer.
+async fn assert_signatures_kept_since_setup(
+    daemon: &mut Daemon,
+    side: Side,
+    request: PartialSignaturesRequest,
+    first: &PartialSignaturesMessage,
+    sellers_first: &PartialSignaturesMessage,
+    what: &str,
+) -> anyhow::Result<()> {
+    assert!(first.contractual_tx_ids.is_some(), "{what}: txids in Init");
+    let sellers_sighash = &sellers_first.swap_tx_input_sighash;
+    assert!(sellers_sighash.is_some(), "{what}: the seller's sighash");
+    let again = daemon.musig.get_partial_signatures(request).await?;
+    let again = again.into_inner();
+    for answer in [first, &again] {
+        assert_eq!(
+            answer.swap_tx_input_partial_signature.is_some(),
+            side == Side::Seller,
+            "{what}: only the seller's Swap Tx partial signature goes out in the setup"
+        );
+    }
+    assert_eq!(
+        again,
+        PartialSignaturesMessage {
+            contractual_tx_ids: None,
+            swap_tx_input_sighash: sellers_sighash.clone(),
+            ..first.clone()
+        },
+        "{what}: a repeated GetPartialSignatures"
+    );
+    Ok(())
+}
+
 /// What [`trade_to_signed_deposit`] leaves behind.
 struct SignedDeposit {
     txids: rpc::pb::musigrpc::ContractualTxIds,
     redirection_receivers: Vec<ReceiverAddressAndAmount>,
-    /// The maker's (the seller's) signed PSBT, with which the taker publishes the Deposit Tx.
-    seller_deposit_psbt: DepositPsbt,
-    /// The maker's deposit inputs.
+    maker: Side,
+    /// The setup calls and their first answers, indexed by [`Side`].
+    setup_calls: [SetupCalls; 2],
+    /// The seller's deposit inputs.
     seller_inputs: Vec<(OutPoint, Amount)>,
     /// The tip at which both signed it, the start of the deposit timeout.
     signed_at: u32,
 }
 
-/// Starts both daemons, funds them and runs a trade up to both signatures on its Deposit Tx,
-/// which nobody publishes.
+impl SignedDeposit {
+    /// The maker's signed PSBT, with which the taker publishes the Deposit Tx.
+    const fn makers_deposit_psbt(&self) -> &DepositPsbt {
+        &self.setup_calls[self.maker as usize].deposit_psbt
+    }
+}
+
+/// `InitTrade` of both traders with negotiated rates: the seller's answer and the buyer's.
+async fn init_both(t: &mut Traders, maker: Side) -> anyhow::Result<[PubKeySharesResponse; 2]> {
+    let (maker_role, taker_role) = match maker {
+        Side::Seller => (Role::SellerAsMaker, Role::BuyerAsTaker),
+        Side::Buyer => (Role::BuyerAsMaker, Role::SellerAsTaker),
+    };
+    let taker_init = PubKeySharesRequest {
+        my_role: taker_role.into(),
+        ..taker_init(TRADE_ID)
+    };
+    let taker_keys = t.daemon(maker.peer())?.musig.init_trade(taker_init);
+    let taker_keys = taker_keys.await?.into_inner();
+    let maker_init = PubKeySharesRequest {
+        my_role: maker_role.into(),
+        ..maker_init(TRADE_ID, &taker_keys)
+    };
+    let maker_keys = t.daemon(maker)?.musig.init_trade(maker_init);
+    let maker_keys = maker_keys.await?.into_inner();
+    assert_agreed_rates(&maker_keys);
+    Ok(match maker {
+        Side::Seller => [maker_keys, taker_keys],
+        Side::Buyer => [taker_keys, maker_keys],
+    })
+}
+
+/// [`trade_to_signed_deposit_of`] the seller as the maker.
 async fn trade_to_signed_deposit(
     env: &mut TestEnv,
     t: &mut Traders,
+) -> anyhow::Result<SignedDeposit> {
+    trade_to_signed_deposit_of(env, t, Side::Seller).await
+}
+
+/// Starts both daemons, funds them and runs a trade of `maker` up to both signatures on its
+/// Deposit Tx, which nobody publishes.
+async fn trade_to_signed_deposit_of(
+    env: &mut TestEnv,
+    t: &mut Traders,
+    maker: Side,
 ) -> anyhow::Result<SignedDeposit> {
     use Side::{Buyer, Seller};
     for side in [Seller, Buyer] {
@@ -3038,14 +3250,7 @@ async fn trade_to_signed_deposit(
     for side in [Seller, Buyer] {
         push_estimate(t.daemon(side)?).await?;
     }
-    let buyer_keys = t.daemon(Buyer)?.musig.init_trade(taker_init(TRADE_ID));
-    let buyer_keys = buyer_keys.await?.into_inner();
-    let seller_keys = t
-        .daemon(Seller)?
-        .musig
-        .init_trade(maker_init(TRADE_ID, &buyer_keys));
-    let seller_keys = seller_keys.await?.into_inner();
-    assert_agreed_rates(&seller_keys);
+    let [seller_keys, buyer_keys] = init_both(t, maker).await?;
     let seller_nonces = t
         .daemon(Seller)?
         .musig
@@ -3095,14 +3300,28 @@ async fn trade_to_signed_deposit(
     };
     let signed_at = u32::try_from(env.block_count()?)?;
     let seller_deposit_psbt = sign_deposit(t.daemon(Seller)?, sign_request(&buyer_sigs)).await?;
-    sign_deposit(t.daemon(Buyer)?, sign_request(&seller_sigs)).await?;
-    let txids = seller_sigs
-        .contractual_tx_ids
-        .context("missing contractual txids")?;
+    let buyer_deposit_psbt = sign_deposit(t.daemon(Buyer)?, sign_request(&seller_sigs)).await?;
+    let txids = seller_sigs.contractual_tx_ids.clone();
+    let txids = txids.context("missing contractual txids")?;
+    let setup_calls = [
+        SetupCalls {
+            partial_sigs_request: partial_sigs_request(&buyer_nonces),
+            sign_request: sign_request(&buyer_sigs),
+            partial_sigs: seller_sigs.clone(),
+            deposit_psbt: seller_deposit_psbt,
+        },
+        SetupCalls {
+            partial_sigs_request: partial_sigs_request(&seller_nonces),
+            sign_request: sign_request(&seller_sigs),
+            partial_sigs: buyer_sigs,
+            deposit_psbt: buyer_deposit_psbt,
+        },
+    ];
     Ok(SignedDeposit {
         txids,
         redirection_receivers,
-        seller_deposit_psbt,
+        maker,
+        setup_calls,
         seller_inputs: half_psbt_inputs(&seller_nonces)?,
         signed_at,
     })
@@ -5104,7 +5323,7 @@ async fn a_deposit_the_taker_withholds_is_reclaimed_by_the_maker_after_the_timeo
         .musig
         .publish_deposit_tx(PublishDepositTxRequest {
             trade_id: TRADE_ID.to_owned(),
-            peers_deposit_psbt: Some(signed.seller_deposit_psbt.clone()),
+            peers_deposit_psbt: Some(signed.makers_deposit_psbt().clone()),
         })
         .await
         .expect_err("the deposit timed out");
@@ -5125,7 +5344,7 @@ async fn a_deposit_the_taker_withholds_is_reclaimed_by_the_maker_after_the_timeo
     // sat/vB on the reclaim's size, as a rate rounded up to whole sat/kwu. One P2TR key-path
     // input and one P2TR output weigh 444 wu, 111 vB, as signed.
     assert_eq!(reclaim.weight(), Weight::from_wu(444));
-    let deposit_fee = Psbt::deserialize(&signed.seller_deposit_psbt.deposit_psbt)?.fee()?;
+    let deposit_fee = Psbt::deserialize(&signed.makers_deposit_psbt().deposit_psbt)?.fee()?;
     let vsize = 111;
     let needed = deposit_fee.to_sat() + vsize;
     let rate = FeeRate::from_sat_per_kwu((needed * 1000).div_ceil(vsize * 4));
@@ -5196,12 +5415,12 @@ async fn a_deposit_tx_in_the_mempool_past_the_deadline_is_replaced_by_the_makers
             signed.seller_inputs
         );
     };
-    let deposit_fee = Psbt::deserialize(&signed.seller_deposit_psbt.deposit_psbt)?.fee()?;
+    let deposit_fee = Psbt::deserialize(&signed.makers_deposit_psbt().deposit_psbt)?.fee()?;
     t.daemon(Buyer)?
         .musig
         .publish_deposit_tx(PublishDepositTxRequest {
             trade_id: TRADE_ID.to_owned(),
-            peers_deposit_psbt: Some(signed.seller_deposit_psbt),
+            peers_deposit_psbt: Some(signed.makers_deposit_psbt().clone()),
         })
         .await?;
     let deposit_txid: Txid = signed.txids.deposit_tx_id.parse()?;
@@ -5376,7 +5595,7 @@ async fn a_deposit_tx_mined_after_its_deadline_withdraws_the_reclaim_and_allows_
         .musig
         .publish_deposit_tx(PublishDepositTxRequest {
             trade_id: TRADE_ID.to_owned(),
-            peers_deposit_psbt: Some(signed.seller_deposit_psbt),
+            peers_deposit_psbt: Some(signed.makers_deposit_psbt().clone()),
         })
         .await?;
     let deposit_txid: Txid = signed.txids.deposit_tx_id.parse()?;

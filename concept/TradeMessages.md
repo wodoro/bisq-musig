@@ -142,6 +142,20 @@ The taker calls `SignDepositTx` with the maker's `partialSignatures` from D, the
 
 Both traders then follow the deposit with `SubscribeTradeChainStatus` (`TradeChainStatus.depositConfirmations`) until it confirms, and only then may the buyer start the payment. `SubscribeTxConfirmationStatus` gives the same `TxConfirmationStatus` stream as `PublishDepositTx`; bisq2 does not use it.
 
+### Setup calls repeated after a restart
+
+Within one daemon run an identical request gets the stored response. A restart forgets the stored responses, as they are not yet kept with the trade (ADR-0004 D3), so a repeated setup-mode `GetPartialSignatures` or `SignDepositTx` runs again on the trade as it is then. While the trade is in `Deposit` it signs nothing new, commits nothing and sends no tx, but the answer differs from the first one in these fields:
+
+| Repeated call in `Deposit` | Differs from its first answer in |
+|---|---|
+| `GetPartialSignatures` with `buyerReadyToRelease` false | no `contractualTxIds` (they come in `Init` only); the buyer's answer has the seller's `swapTxInputSighash`, which the buyer holds since its `SignDepositTx` and which a seller's `SignDepositTx` does not read but which counts for its replay. A D that a buyer maker makes from it has one field more than its first D, and a seller taker that completed `SignDepositTx` for the first D answers `CONFLICTING_REPLAY` to a D with the extra field in the same daemon run |
+| `SignDepositTx` of the trader that did not publish | nothing: the PSBT is byte-equal |
+| `SignDepositTx` of the trader that published | once its `PublishDepositTx` answered, the PSBT is combined with the peer's whole PSBT, not only with its signatures of the Deposit Tx |
+
+In `BuyerReadyToRelease` the buyer's answer to a repeated setup-mode `GetPartialSignatures` also has its `swapTxInputPartialSignature`, since the trade's state decides and not the request. The `partialSignatures` of a buyer's C or D leave it out, so a buyer's client removes it from any answer that it makes them from.
+
+A client that stored its first answers uses those, above all the `contractualTxIds`, and sends a message again from them. One that lost a first answer gets the same signatures again while the trade is in `Deposit`, and the deposit txid from `TradeChainStatus.depositTxId`. The Warning and Redirect txids come with `contractualTxIds` only; after a restart no repeated setup call returns them, and a client that lost them learns one only once the tx is sent (`PublishWarningTxResponse.warningTx`, for its own Warning Tx) or is seen on chain (`TradeChainStatus.spends`).
+
 ## Payment and release: E, F and G
 
 | Message | Field | Produced by | Consumed by |
