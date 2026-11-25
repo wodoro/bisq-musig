@@ -164,7 +164,8 @@ service Musig {
   // Idempotent: a repeat after a successful abort, also after a restart or after the SETUP_TTL
   // sweep aborted the setup, answers alreadyAborted and releases what is still pending.
   // TRADE_NOT_FOUND for an id the daemon never had (nothing is reserved for it), TRADE_QUARANTINED
-  // for a stored trade whose record does not load (it is not a setup), STORE_FAILURE (maybe
+  // for a stored trade whose row or record does not load (it is not a setup, as far as is known)
+  // and for an unknown id while the trade id of a row cannot be read, STORE_FAILURE (maybe
   // applied) when the abort could not be stored: from then on no step of the trade runs anew
   // (SETUP_ABORTED; a replay of a step answered before and GetTradeStatus may still answer), and a
   // repeat completes the abort, whether or not the failed write was applied, and answers as a first
@@ -343,7 +344,8 @@ message TradeStatus {
   // load and is not sent, or with locks that miss this binary's margins (see the daemon log): it
   // is answered with its stored txs, and every step that signs or releases a key share is
   // TRADE_DEGRADED; "aborted" for a setup that a restart ended, or
-  // "unloadable" for a stored trade whose record does not load.
+  // "unloadable" for a stored trade whose row or record does not load, and for every id that the
+  // daemon does not know while the trade id of a row cannot be read.
   // An aborted or unloadable trade has no state, and every other call on it is
   // FAILED_PRECONDITION. New values may be added.
   // "unsettled" says that, in the states in which a custom payout can be signed, the stored row of
@@ -360,10 +362,9 @@ message TradeStatus {
   // daemon log then says that a trade tx is not queued): the peer's Claim Tx can then take the
   // escrow once its lock ends.
   // With a store that is damaged or was replaced a restart can do harm instead: what the daemon
-  // still knows of a trade whose row is missing, replaced or damaged is gone after it, and a row
-  // that cannot be read can keep the store from opening for every trade. This status is the same
-  // for all of them: the daemon log names what it found and says whether to restart, and it has
-  // to be read first.
+  // still knows of a trade whose row is missing, replaced or damaged is gone after it, and a trade
+  // whose row cannot be read is "unloadable" then. This status is the same for all of them: the
+  // daemon log names what it found and says whether to restart, and it has to be read first.
   string status = 2;
   // The trade state's stable name, as the store keeps it: Init, Deposit, BuyerReadyToRelease,
   // SellerReadyToRelease, CustomPayoutSigned, BuyersWarning, SellersWarning,
@@ -584,8 +585,8 @@ message AbortTradeSetupResponse {
   // The coins this call unlocked, as "txid:vout".
   repeated string releasedCoins = 2;
   // The coins that stay locked for now, as "txid:vout": the wallet refused the unlock, which the
-  // daemon retries at every SETUP_TTL sweep and at its next start, or a stored record does not
-  // load, which holds them back until a start at which every record loads. A later call reports
-  // them.
+  // daemon retries at every SETUP_TTL sweep and at its next start, or a stored row or outbox entry
+  // does not load, which holds them back until a start at which all of them load. A later call
+  // reports them.
   repeated string pendingCoins = 3;
 }

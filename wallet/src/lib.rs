@@ -1750,6 +1750,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hold_whose_row_cannot_be_read_fails_the_load_and_is_not_dropped()
+    -> anyhow::Result<()> {
+        // A wallet that loaded without the hold would give its coin to another trade.
+        let mem_storage = MemDbHandle::new()?;
+        let storage = mem_storage.store.clone();
+        let mut wallet = BMPWallet::new(storage.clone(), &test_password(), Network::Regtest)?;
+        wallet.sync_all(&MockedBDKElectrum {}).await?;
+        let coin = wallet
+            .list_unspent()
+            .next()
+            .expect("sync should provide a UTXO")
+            .outpoint;
+        wallet.reserve_utxos("trade-a", &[coin])?;
+        drop(wallet);
+        let salt = storage.load_salt(BMPWallet::DB_NAME)?;
+        let db = storage.open(BMPWallet::DB_NAME)?;
+        let key = derive_key_from_password(&test_password(), &salt)?;
+        db.pragma_update(None, "key", key.as_str())?;
+        let table = BMPWallet::COIN_RESERVATIONS_TABLE;
+        for malformed in [
+            "outpoint = 'no outpoint'",
+            "outpoint = CAST(x'ff' AS TEXT)",
+            "owner = CAST(x'ff' AS TEXT)",
+        ] {
+            db.execute_batch(&format!("UPDATE {table} SET {malformed}"))?;
+            let loaded =
+                BMPWallet::load_wallet(storage.clone(), Network::Regtest, &test_password());
+            assert!(loaded.is_err(), "{malformed}");
+            db.execute_batch(&format!(
+                "UPDATE {table} SET outpoint = '{coin}', owner = 'trade-a'"
+            ))?;
+            // The load fails for the value only, and not for the second connection.
+            let wallet =
+                BMPWallet::load_wallet(storage.clone(), Network::Regtest, &test_password())?;
+            assert_eq!(wallet.reserved_utxos(), vec![(coin, "trade-a".to_owned())]);
+            assert!(wallet.is_utxo_locked(coin));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn an_unlock_of_a_held_coin_changes_nothing() -> anyhow::Result<()> {
         // Only the release of its owner unlocks a held coin, whatever other path asks.
         let mem_storage = MemDbHandle::new()?;

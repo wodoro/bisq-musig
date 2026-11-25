@@ -22,6 +22,7 @@ use bdk_wallet::bitcoin::{
     Address, Amount, FeeRate, Network, OutPoint, Psbt, Script, Transaction, Txid, Weight, Witness,
     consensus,
 };
+use bdk_wallet::rusqlite::Connection;
 use chain::CBFScanner;
 use protocol::receiver::Receiver;
 use rpc::auth::{AuthToken, BearerAuth, COOKIE_FILE, Cookie, InstanceId};
@@ -48,7 +49,7 @@ use rpc::pb::musigrpc::{
     TradeOutputSpend, TradeStatus, TxConfirmationStatus,
 };
 use rpc::server::MusigImpl;
-use rpc::trade_store::{RowStatus, TradeRow, TradeStore};
+use rpc::trade_store::{RowStatus, STORE_FILE, TradeRow, TradeStore};
 use rpc::trade_wallet::TradeWallet as _;
 use testenv::{TestEnv, procs};
 use tokio::net::TcpListener;
@@ -3648,6 +3649,52 @@ fn move_stored_row(dir: &Path, key: &[u8; 32], role: &str) -> anyhow::Result<u64
     Ok(moved.state_seq)
 }
 
+/// Stores `set` in the one trade row of the musigd in `dir`, which the store's own writer cannot.
+fn damage_stored_row(dir: &Path, key: &[u8; 32], set: &str) -> anyhow::Result<()> {
+    let conn = Connection::open(dir.join("data").join(STORE_FILE))?;
+    conn.pragma_update(None, "key", format!("x'{}'", key.to_lower_hex_string()))?;
+    let damaged = conn.execute(&format!("UPDATE trades SET {set}"), [])?;
+    ensure!(damaged == 1, "{damaged} rows");
+    Ok(())
+}
+
+/// The key of the trade store of the musigd in `dir`. It comes from the wallet, which is read
+/// while no daemon has it open.
+fn trade_store_key(dir: &Path) -> anyhow::Result<[u8; 32]> {
+    let wallet = BMPWallet::load_wallet(
+        DBStorage::File(dir.join("wallet")),
+        Network::Regtest,
+        &Password::check(PASSWORD)?,
+    )?;
+    Ok(*wallet.trade_store_key()?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_trade_whose_row_cannot_be_read_keeps_its_coin_lock_and_its_hold_across_restarts()
+-> anyhow::Result<()> {
+    // INV-0004-16 over the real wallet: what ends a lock or a hold that no loaded trade has at the
+    // open of the store waits while a row does not load. A row with no readable trade id is any
+    // trade's that the daemon does not know.
+    use Side::Seller;
+    let _watchdog = watchdog();
+    let mut env = TestEnv::node_only()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let signed = trade_to_signed_deposit(&mut env, &mut t).await?;
+    let deposit: Txid = signed.txids.deposit_tx_id.parse()?;
+    let dir = t.dirs[Seller as usize].path().to_owned();
+    kill_holding(&mut t, Seller, Some(deposit))?;
+    let key = trade_store_key(&dir)?;
+    for damage in ["status = 'x'", "trade_id = x'ff'"] {
+        damage_stored_row(&dir, &key, damage)?;
+        let seller = t.start(&env, Seller).await?;
+        let status = trade_status(seller, TRADE_ID).await?;
+        assert_eq!(status.status, "unloadable", "{damage}");
+        assert_eq!(seller.balance().await?.locked, FUNDING.to_sat(), "{damage}");
+        kill_holding(&mut t, Seller, Some(deposit))?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_warning_is_answered_over_a_row_the_daemon_does_not_know_and_closes_after_a_restart()
 -> anyhow::Result<()> {
@@ -3661,15 +3708,9 @@ async fn a_peer_warning_is_answered_over_a_row_the_daemon_does_not_know_and_clos
     let mut t = Traders::new(EngineOn::CoreRpc)?;
     let deposit = trade_to_confirmed_deposit(&mut env, &mut t).await?;
     let redirect_txid: Txid = deposit.txids.buyers_redirect_tx_id.parse()?;
-    // The key comes from the wallet, which is read while no daemon has it open.
     t.kill(Buyer);
     let dir = t.dirs[Buyer as usize].path().to_owned();
-    let key = BMPWallet::load_wallet(
-        DBStorage::File(dir.join("wallet")),
-        Network::Regtest,
-        &Password::check(PASSWORD)?,
-    )?
-    .trade_store_key()?;
+    let key = trade_store_key(&dir)?;
     let buyer = t.start(&env, Buyer).await?;
     let live = settled_status(buyer, &env, TRADE_ID).await?;
     assert_eq!((&*live.status, &*live.state), ("live", "Deposit"));

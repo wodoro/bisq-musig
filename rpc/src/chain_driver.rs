@@ -250,10 +250,15 @@ impl ChainDriver {
                 warn!(trade_id, error = %e, "The custom payout's send outcome is not stored; retrying.");
             }
             let queued = self.engine.queued_for(trade_id);
-            if let Err(e) = self.settle_reserve(&mut model, status, &queued) {
-                warn!(trade_id, error = %e, "The Redirect reserve's release is not stored; retrying.");
+            // A queued tx that may spend the reserve keeps it held, so one that cannot be read
+            // does too.
+            let may_release = !self.durable.may_miss_queued_tx(trade_id);
+            if may_release {
+                if let Err(e) = self.settle_reserve(&mut model, status) {
+                    warn!(trade_id, error = %e, "The Redirect reserve's release is not stored; retrying.");
+                }
             }
-            let reserve_released = model.redirect_reserve_released();
+            let reserve_released = may_release && self.reserve_hold_ends(&model);
             let facts = Facts {
                 status,
                 start_tip,
@@ -455,13 +460,13 @@ impl ChainDriver {
     }
 
     /// Marks the trade's Redirect reserve released once INV-0003-11 lets it go, and never while a
-    /// queued tx spends it. The mark is committed before the wallet's hold ends, so a crash in
-    /// between leaves a released record, whose hold the next store open ends.
+    /// queued tx spends it, whichever trade its entry names. The mark is committed before the
+    /// wallet's hold ends, so a crash in between leaves a released record, whose hold the next
+    /// store open ends.
     fn settle_reserve(
         &self,
         model: &mut TradeModel,
         status: &TradeChainStatus,
-        queued: &[OutboxEntry],
     ) -> Result<(), Status> {
         if !model.redirect_reserve_held()
             || !reserve_release_due(model.holds_peers_escrow_key(), model.party(), status)
@@ -477,15 +482,7 @@ impl ChainDriver {
                 return Ok(());
             }
         };
-        let spent_by_queued = queued
-            .iter()
-            .flat_map(|entry| entry.submission.txs())
-            .any(|tx| {
-                tx.input
-                    .iter()
-                    .any(|i| i.previous_output == reserve.outpoint)
-            });
-        if spent_by_queued {
+        if self.queue_spends_reserve(model) {
             return Ok(());
         }
         model.release_redirect_reserve();
@@ -497,6 +494,26 @@ impl ChainDriver {
         }
         info!(trade_id = model.trade_id(), coin = %reserve.outpoint, "The Redirect reserve is no longer needed.");
         Ok(())
+    }
+
+    /// Whether the wallet's hold of the trade's Redirect reserve is to end. It does not while a
+    /// queued tx spends it, also if its release was stored before that tx was seen as the trade's.
+    fn reserve_hold_ends(&self, model: &TradeModel) -> bool {
+        model.redirect_reserve_released() && !self.queue_spends_reserve(model)
+    }
+
+    /// Whether a queued tx spends the trade's Redirect reserve, whichever trade its entry names,
+    /// or may, as the reserve cannot be read.
+    fn queue_spends_reserve(&self, model: &TradeModel) -> bool {
+        let Ok(reserve) = model.redirect_reserve() else {
+            return true;
+        };
+        let queued = self.engine.queued_entries();
+        let mut spent = queued
+            .iter()
+            .flat_map(|entry| entry.submission.txs())
+            .flat_map(|tx| tx.input.iter().map(|input| input.previous_output));
+        reserve.is_some_and(|reserve| spent.any(|coin| coin == reserve.outpoint))
     }
 
     /// Ends the wallet's hold of a released Redirect reserve, once per run; a busy wallet or a
@@ -732,7 +749,7 @@ impl ChainDriver {
         let queued = queued_spend_of(facts.queued, escrow.outpoint);
         match timelocks::choose_response(&model.timelocks(), &model.timing(), &input) {
             Response::Redirect => self.redirect(model, facts, queued, warning_height),
-            Response::Penalty if facts.degraded => stored_answer(model, &input, queued),
+            Response::Penalty if facts.degraded => self.stored_answer(model, facts, &input, queued),
             Response::Penalty => {
                 // A Redirect Tx queued before the key arrived is replaced at once, a queued
                 // Penalty Tx by a bumped one. Picked by txid, as a crash between the enqueue of
@@ -815,6 +832,32 @@ impl ChainDriver {
                 next.keep_replaced_until_taken = queued_penalty.is_none();
                 Ok(Some(next))
             }
+            _ => Ok(None),
+        }
+    }
+
+    /// The answer of a degraded trade, which makes no new signature (ADR-0004 D3): the stored
+    /// Penalty Tx, or the presigned Redirect Tx when it is due and none is stored (the close paths
+    /// compute it, so a key that came in a close that failed after its commit leaves none), as an
+    /// unanswered Warning Tx loses the escrow.
+    fn stored_answer(
+        &self,
+        model: &TradeModel,
+        facts: &Facts<'_>,
+        input: &ResponseInput,
+        queued: Option<&OutboxEntry>,
+    ) -> ModelResult<Option<NextTx>> {
+        if let Ok(tx) = model.signed_penalty_tx() {
+            return Ok(queued
+                .is_none_or(|q| q.txid() != tx.compute_txid())
+                .then(|| NextTx::single(tx.clone(), "stored Penalty Tx")));
+        }
+        let without_key = ResponseInput {
+            key_held: false,
+            ..*input
+        };
+        match timelocks::choose_response(&model.timelocks(), &model.timing(), &without_key) {
+            Response::Redirect => self.redirect(model, facts, queued, input.warning_height),
             _ => Ok(None),
         }
     }
@@ -1255,38 +1298,6 @@ impl ChainDriver {
 }
 
 type ModelResult<T> = Result<T, ProtocolErrorKind>;
-
-/// The answer of a degraded trade, which makes no new signature (ADR-0004 D3): the stored Penalty
-/// Tx, or the presigned Redirect Tx when it is due and none is stored (the close paths compute
-/// it, so a key that came in a close that failed after its commit leaves none), as an unanswered
-/// Warning Tx loses the escrow.
-fn stored_answer(
-    model: &TradeModel,
-    input: &ResponseInput,
-    queued: Option<&OutboxEntry>,
-) -> ModelResult<Option<NextTx>> {
-    let without_key = ResponseInput {
-        key_held: false,
-        ..*input
-    };
-    let (tx, what) = match model.signed_penalty_tx() {
-        Ok(tx) => (tx.clone(), "stored Penalty Tx"),
-        Err(_)
-            if queued.is_none()
-                && timelocks::choose_response(
-                    &model.timelocks(),
-                    &model.timing(),
-                    &without_key,
-                ) == Response::Redirect =>
-        {
-            (model.my_redirect_tx()?, "Redirect Tx, no stored Penalty Tx")
-        }
-        Err(_) => return Ok(None),
-    };
-    Ok(queued
-        .is_none_or(|q| q.txid() != tx.compute_txid())
-        .then(|| NextTx::single(tx, what)))
-}
 
 /// The fee inputs of a sync, the same for every trade.
 #[derive(Clone, Copy, Default)]

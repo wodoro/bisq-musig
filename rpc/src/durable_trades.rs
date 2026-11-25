@@ -21,11 +21,12 @@
 //! row is emptied only then. A coin that a loaded trade's deposit or a queued tx spends is never
 //! unlocked. At open the coins of a row that was still a setup are released (they stayed locked
 //! since the setup took them, so no other trade can hold them), and those an aborted row still
-//! lists only when every record and outbox entry loaded, as a coin released before may since be
+//! lists only when every row and outbox entry loaded, as a coin released before may since be
 //! another trade's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use bdk_wallet::bitcoin::{OutPoint, consensus};
@@ -44,7 +45,7 @@ use crate::error::{self, DaemonError, Reason};
 use crate::pb::trade_store as pb;
 use crate::protocol::{TradeModel, TradeModelMemoryStore, TradeModelStore as _};
 use crate::trade_store::{
-    RowStatus, StoreError, StoreOutbox, StoredTrade, TradeRow, TradeStore, blocking,
+    RowStatus, StoreError, StoreOutbox, StoredTrade, TradeRow, TradeStore, UnreadableRow, blocking,
 };
 use crate::trade_wallet::TradeWallet;
 
@@ -70,21 +71,22 @@ impl Unavailable {
     }
 
     /// `SETUP_ABORTED` for an aborted setup (ADR-0009 D4); `TRADE_QUARANTINED`, cause "record
-    /// undecodable", for a record that does not load (ADR-0009 D3, ADR-0004 D3).
+    /// undecodable", for a row or record that does not load (ADR-0009 D3, ADR-0004 D3).
     fn status(self) -> Status {
         match self {
             Self::Aborted => error::status(
                 Reason::SetupAborted,
                 "the trade setup was aborted; start a new trade",
             ),
-            Self::Unloadable => DaemonError::new(
-                Reason::TradeQuarantined,
-                "the trade's stored record cannot be loaded",
-            )
-            .with_cause("record undecodable")
-            .into(),
+            Self::Unloadable => quarantined("the trade's stored record cannot be loaded"),
         }
     }
+}
+
+fn quarantined(message: &'static str) -> Status {
+    DaemonError::new(Reason::TradeQuarantined, message)
+        .with_cause("record undecodable")
+        .into()
 }
 
 /// The last committed record of one trade.
@@ -109,7 +111,7 @@ pub(crate) struct Released {
 /// What a reload found besides the served trades.
 #[derive(Default)]
 struct Reloaded {
-    /// Whether every live record loaded.
+    /// Whether every row loaded.
     all_loaded: bool,
     /// The coins still listed by rows that an earlier run aborted.
     leftovers: Vec<(String, Vec<OutPoint>)>,
@@ -129,11 +131,18 @@ pub(crate) struct DurableTrades {
     // TODO(RP-03): never pruned, like the aborted rows (ADR-0004 D10): one entry per setup that a
     // taker starts, so a cheap cycle of aborted setups grows it for the life of the process.
     unavailable: Mutex<BTreeMap<String, Unavailable>>,
+    /// Whether the trade id of a stored row cannot be read: it may be any that this run does not
+    /// know, so every such id is [`Unavailable::Unloadable`]. A new trade under it would take the
+    /// place of the stored one.
+    unnamed_row: AtomicBool,
     /// The last reason the store did not open, logged once rather than at every try.
     open_failure: Mutex<Option<String>>,
     /// Served trades that a reload left without a part of their defence: one whose chain watch
     /// could not be set up, or whose stored outbox entry does not load and is not sent.
     degraded: Mutex<BTreeSet<String>>,
+    /// The trades of the stored outbox entries that do not load, `None` for one whose trade cannot
+    /// be told. Such an entry may spend the Redirect reserve of its trade.
+    unloaded_entries: Mutex<BTreeSet<Option<String>>>,
     /// Trades whose stored row was not the known one at the last read of their status, each logged
     /// once rather than at every read.
     in_doubt: Mutex<BTreeSet<String>>,
@@ -141,7 +150,7 @@ pub(crate) struct DurableTrades {
     /// is one whose row could not be emptied yet (D5).
     releases: Mutex<BTreeMap<String, Vec<OutPoint>>>,
     /// Coins that aborted rows of an earlier run still list, held back by the release rule as a
-    /// record or outbox entry did not load: reported as pending, released by no call of this run.
+    /// row or outbox entry did not load: reported as pending, released by no call of this run.
     held_back: Mutex<BTreeMap<String, Vec<OutPoint>>>,
 }
 
@@ -209,14 +218,18 @@ impl DurableTrades {
             }
             info!(
                 entries = restored.entries.len(),
-                damaged = restored.damaged.len(),
+                damaged_of_trades = restored.damaged.len(),
+                set_aside_of_trades = restored.set_aside.len(),
                 "Outbox entries restored."
             );
-            all_entries_loaded = restored.damaged.is_empty();
-            lock(&self.degraded).extend(restored.damaged);
+            all_entries_loaded = restored.all_loaded();
+            let unloaded = restored.damaged.union(&restored.set_aside);
+            lock(&self.unloaded_entries).extend(unloaded.cloned());
+            lock(&self.degraded).extend(restored.damaged.into_iter().flatten());
             queued = restored.entries;
         }
         lock_queued_child_coins(&queued, wallet).await;
+        restore_reserve_holds(models, wallet).await;
         let all_loaded = reloaded.all_loaded && all_entries_loaded;
         let leftovers = if all_loaded {
             reloaded.leftovers
@@ -226,7 +239,7 @@ impl DurableTrades {
                 warn!(
                     coins,
                     "Coins that aborted setups still list stay locked until a restart at which \
-                     every record and outbox entry loads: one may since be another trade's."
+                     every row and outbox entry loads: one may since be another trade's."
                 );
             }
             lock(&self.held_back).extend(reloaded.leftovers);
@@ -257,9 +270,10 @@ impl DurableTrades {
     }
 
     /// Loads every row: a setup becomes aborted, a live trade is served again and watched from
-    /// its start height. Returns whether every live record loaded, and the coins that setup rows
-    /// list. A trade that an earlier, failed open already loaded is skipped, so a retry loads and
-    /// watches each trade once.
+    /// its start height, and a row that cannot be read is left as it is, with its trade not
+    /// served. Returns whether every row loaded, and the coins that setup rows list. A trade that
+    /// an earlier, failed open already loaded is skipped, so a retry loads and watches each trade
+    /// once.
     fn reload(
         &self,
         store: &TradeStore,
@@ -270,7 +284,20 @@ impl DurableTrades {
             all_loaded: true,
             ..Reloaded::default()
         };
-        for row in store.trades()? {
+        let mut unnamed_row = false;
+        let mut misplaced = vec![];
+        let rows = store.trades()?;
+        // Those that an earlier, failed open refused; no call was served since.
+        lock(&self.unavailable).clear();
+        for row in rows {
+            let row = match row {
+                Ok(row) => row,
+                Err(row) => {
+                    unnamed_row |= row.trade_id.is_none();
+                    reloaded.all_loaded &= self.refuse_row(row, models);
+                    continue;
+                }
+            };
             let trade_id = row.trade_id.clone();
             if models.get_trade_model(&trade_id).is_some() {
                 continue;
@@ -303,48 +330,107 @@ impl DurableTrades {
                         models.add_trade_model(model);
                     }
                     loaded => {
-                        let reason = loaded.err().map_or_else(
-                            || "another trade id or network".to_owned(),
-                            |e| e.to_string(),
-                        );
-                        error!(trade_id, reason, "A stored trade cannot be loaded.");
-                        lock(&self.unavailable).insert(trade_id, Unavailable::Unloadable);
+                        let reason = match loaded {
+                            Ok(model) => {
+                                misplaced.push(model.trade_id().to_owned());
+                                "another trade id or network".to_owned()
+                            }
+                            Err(e) => e.to_string(),
+                        };
+                        self.refuse(trade_id, "record", &reason);
                         reloaded.all_loaded = false;
                     }
                 },
                 RowStatus::Setup | RowStatus::Aborted => {
-                    let coins = setup_coins(&trade_id, &row.record);
-                    if row.status == RowStatus::Setup {
-                        // Kept at once, so that an open that fails after this abort, or on a
-                        // write that was applied all the same, leaves the coins to the next
-                        // one, which reads the row as aborted. No release runs before an open
-                        // succeeds, and the next one aborts a row that is still a setup.
-                        let aborted = store.abort_setup(&trade_id);
-                        if !matches!(aborted, Ok(false)) && !coins.is_empty() {
-                            lock(&self.releases).insert(trade_id.clone(), coins);
+                    match setup_coins(&row.record) {
+                        Some(coins) if row.state_seq == 0 => {
+                            self.reload_setup(store, row, coins, &mut reloaded)?;
                         }
-                        if aborted? {
-                            info!(trade_id, "Trade setup aborted by the restart.");
-                        } else {
-                            error!(
-                                trade_id,
-                                "A trade setup went on while it was being aborted: another daemon \
-                                 may use this directory."
-                            );
+                        coins => {
+                            // Not aborted, as it may be a live trade's row whose status was
+                            // damaged: only a commit past `Init` raises the number.
+                            let column = coins.map_or("record", |_| "state_seq");
+                            self.refuse(trade_id, column, "not a setup's");
+                            reloaded.all_loaded = false;
                         }
-                    } else if !coins.is_empty() && !lock(&self.releases).contains_key(&trade_id) {
-                        reloaded.leftovers.push((trade_id.clone(), coins));
                     }
-                    lock(&self.unavailable).insert(trade_id, Unavailable::Aborted);
                 }
+            }
+        }
+        self.unnamed_row.store(unnamed_row, Ordering::SeqCst);
+        // The trade of a record in another trade's row is not answered as unknown either, unless
+        // it has a row of its own.
+        for trade_id in misplaced {
+            let known = models.get_trade_model(&trade_id).is_some()
+                || lock(&self.unavailable).contains_key(&trade_id);
+            if !known {
+                self.refuse(trade_id, "trade_id", "its record is in another trade's row");
             }
         }
         Ok(reloaded)
     }
 
+    /// Aborts a row that is still a setup and keeps its `coins` for their release.
+    fn reload_setup(
+        &self,
+        store: &TradeStore,
+        row: StoredTrade,
+        coins: Vec<OutPoint>,
+        reloaded: &mut Reloaded,
+    ) -> Result<(), StoreError> {
+        let trade_id = row.trade_id;
+        if row.status == RowStatus::Setup {
+            // Kept at once, so that an open that fails after this abort, or on a write that was
+            // applied all the same, leaves the coins to the next one, which reads the row as
+            // aborted. No release runs before an open succeeds, and the next one aborts a row
+            // that is still a setup.
+            let aborted = store.abort_setup(&trade_id);
+            if !matches!(aborted, Ok(false)) && !coins.is_empty() {
+                lock(&self.releases).insert(trade_id.clone(), coins);
+            }
+            if aborted? {
+                info!(trade_id, "Trade setup aborted by the restart.");
+            } else {
+                error!(
+                    trade_id,
+                    "A trade setup went on while it was being aborted: another daemon may use \
+                     this directory."
+                );
+            }
+        } else if !coins.is_empty() && !lock(&self.releases).contains_key(&trade_id) {
+            reloaded.leftovers.push((trade_id.clone(), coins));
+        }
+        lock(&self.unavailable).insert(trade_id, Unavailable::Aborted);
+        Ok(())
+    }
+
+    /// Serves the trade of a row that cannot be read to no call, and leaves the row as it is.
+    /// Returns whether an earlier, failed open loaded the trade, which then goes on.
+    fn refuse_row(&self, row: UnreadableRow, models: &TradeModelMemoryStore) -> bool {
+        let Some(trade_id) = row.trade_id else {
+            error!(
+                rowid = row.rowid,
+                column = row.column,
+                "The trade id of a stored trade cannot be read: the trade is not loaded, and no \
+                 new trade is set up, as it may have the same id."
+            );
+            return false;
+        };
+        let loaded = models.get_trade_model(&trade_id).is_some();
+        if !loaded {
+            self.refuse(trade_id, row.column, "malformed");
+        }
+        loaded
+    }
+
+    fn refuse(&self, trade_id: String, column: &str, reason: &str) {
+        error!(trade_id, column, reason, "A stored trade cannot be loaded.");
+        lock(&self.unavailable).insert(trade_id, Unavailable::Unloadable);
+    }
+
     /// Releases at open the coins that aborted setup rows list (see the release rule): those of
     /// the setups that this or an earlier, failed open aborted always, and `leftovers` only when
-    /// the caller found every record and entry loaded. A wallet that is busy or fails leaves
+    /// the caller found every row and entry loaded. A wallet that is busy or fails leaves
     /// them to [`Self::retry_releases`].
     async fn release_at_open(
         &self,
@@ -403,13 +489,37 @@ impl DurableTrades {
         lock(&self.degraded).contains(trade_id)
     }
 
+    /// Whether the outbox may lack a stored entry of the trade: one that does not load, or any
+    /// before the store is open.
+    pub(crate) fn may_miss_queued_tx(&self, trade_id: &str) -> bool {
+        if self.dir.is_some() && self.store().is_none() {
+            return true;
+        }
+        let unloaded = lock(&self.unloaded_entries);
+        unloaded.contains(&None) || unloaded.contains(&Some(trade_id.to_owned()))
+    }
+
     /// `FAILED_PRECONDITION` for a stored trade that is not served, `None` for any other.
     pub(crate) fn unavailable(&self, trade_id: &str) -> Option<Status> {
-        self.unavailable_kind(trade_id).map(Unavailable::status)
+        let kind = lock(&self.unavailable).get(trade_id).copied();
+        kind.map(Unavailable::status).or_else(|| {
+            let message = "the id of a stored trade cannot be read, and it may be this one";
+            self.maybe_unnamed(trade_id).then(|| quarantined(message))
+        })
     }
 
     pub(crate) fn unavailable_kind(&self, trade_id: &str) -> Option<Unavailable> {
-        lock(&self.unavailable).get(trade_id).copied()
+        let kind = lock(&self.unavailable).get(trade_id).copied();
+        let maybe_unnamed = || {
+            self.maybe_unnamed(trade_id)
+                .then_some(Unavailable::Unloadable)
+        };
+        kind.or_else(maybe_unnamed)
+    }
+
+    /// Whether a stored row with no readable trade id may be that of `trade_id`.
+    fn maybe_unnamed(&self, trade_id: &str) -> bool {
+        self.unnamed_row.load(Ordering::SeqCst) && !lock(&self.committed).contains_key(trade_id)
     }
 
     /// Writes the setup row of a new trade: its id, role and network, and no secret. It makes a
@@ -620,7 +730,11 @@ impl DurableTrades {
         }
         match self.coins_of_trades(models) {
             None => done.pending = coins,
-            Some(owned) => {
+            Some(mut owned) => {
+                // The wallet unlocks no held coin: what another trade holds is none of the setup's.
+                let held = wallet.reserved_utxos().into_iter();
+                let others = held.filter(|(_, owner)| owner != trade_id);
+                owned.extend(others.map(|(coin, _)| coin));
                 for coin in coins {
                     if owned.contains(&coin) || !wallet.is_utxo_locked(coin) {
                         continue;
@@ -638,6 +752,10 @@ impl DurableTrades {
                 }
             }
         }
+        // A row that cannot be read stays as it is: the retry of a failed open may find the row of
+        // a setup that the first try aborted damaged since.
+        let refused = lock(&self.unavailable).get(trade_id) == Some(&Unavailable::Unloadable);
+        let store = store.filter(|_| !refused);
         let cleared = done.pending.is_empty()
             && store.is_none_or(|store| match store.clear_aborted_record(trade_id) {
                 Ok(_) => true,
@@ -857,21 +975,17 @@ pub(crate) fn setup_record(coins: &[OutPoint]) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// The coins that the record of a setup or aborted row lists; none, with an error logged, for a
-/// record that does not decode: its coins are then left to the stray sweep.
-fn setup_coins(trade_id: &str, record: &[u8]) -> Vec<OutPoint> {
-    let decoded = pb::SetupRecord::decode(record)
-        .map_err(|e| e.to_string())
-        .and_then(|r| {
-            r.reserved_coins
-                .iter()
-                .map(|coin| consensus::deserialize(coin).map_err(|e| e.to_string()))
-                .collect::<Result<Vec<OutPoint>, _>>()
-        });
-    decoded.unwrap_or_else(|e| {
-        error!(trade_id, error = %e, "The coins of an aborted setup cannot be read.");
-        vec![]
-    })
+/// The coins that the record of a setup or aborted row lists, `None` for a record that a setup
+/// does not write: which coins it locked is then not known. A field that is not a `SetupRecord`'s
+/// counts too, as a record of any other kind may decode as one that lists nothing.
+fn setup_coins(record: &[u8]) -> Option<Vec<OutPoint>> {
+    let coins: Vec<OutPoint> = pb::SetupRecord::decode(record)
+        .ok()?
+        .reserved_coins
+        .iter()
+        .map(|coin| consensus::deserialize(coin).ok())
+        .collect::<Option<_>>()?;
+    (setup_record(&coins) == record).then_some(coins)
 }
 
 fn row<'a>(
@@ -897,10 +1011,11 @@ fn row<'a>(
 type ReadRow = Result<Option<StoredTrade>, StoreError>;
 
 const RESTART: &str = "If a repeat of the failed step does not settle the trade, copy the data \
-                       directory, then restart the daemon, which loads this row.";
+                       directory, then restart the daemon, which loads this row. It loads no \
+                       queued tx whose row cannot be read.";
 const KEEP_RUNNING: &str = "Do not stop the daemon before its data directory is copied and \
                             checked: a restart may lose what only the daemon still knows of the \
-                            trade, and over a row that cannot be read the store opens for no trade.";
+                            trade, and does not load it from a row that cannot be read.";
 
 /// What the log says of a row that is not the one which the daemon committed last, with the number
 /// `committed_seq`: what was found, and what to do. A restart helps only if it loads a newer row.
@@ -999,13 +1114,46 @@ async fn lock_queued_child_coins(queued: &[OutboxEntry], wallet: &dyn TradeWalle
     }
 }
 
+/// Takes again each hold of a live trade's Redirect reserve (ADR-0003 D4 (e)) that the wallet
+/// lost. It only locks, so it waits for no other row or entry.
+async fn restore_reserve_holds(models: &TradeModelMemoryStore, wallet: &dyn TradeWallet) {
+    let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
+    let mut holds = vec![];
+    for model in &models {
+        let Ok(model) = model.lock() else {
+            continue;
+        };
+        if !model.redirect_reserve_held() {
+            continue;
+        }
+        match model.redirect_reserve() {
+            Ok(Some(reserve)) => holds.push((model.trade_id().to_owned(), reserve.outpoint)),
+            Ok(None) => {}
+            Err(e) => {
+                error!(trade_id = model.trade_id(), error = %e, "The Redirect reserve is unreadable.");
+            }
+        }
+    }
+    if holds.is_empty() {
+        return;
+    }
+    let Ok(mut wallet) = wallet.lock().await else {
+        return;
+    };
+    for (trade_id, coin) in holds {
+        if let Err(e) = wallet.reserve_utxos(&trade_id, &[coin]) {
+            warn!(trade_id, %coin, error = %e, "The Redirect reserve of a trade is not held.");
+        }
+    }
+}
+
 /// Releases every wallet coin lock that neither a reloaded trade's deposit nor a queued outbox
 /// entry spends. A trade's half deposit locks coins (`psbt::reserve_inputs`), and so does the
 /// CPFP child of a Warning Tx, which stays queued until it is final; a lock without either is
 /// left by a setup that a restart aborted (INV-0004-04), or by a child that left the outbox. The
-/// wallet's holds of Redirect reserves (ADR-0003 D4 (e)) are reconciled here too: a hold of a
-/// trade that is gone or released ends, a lost hold of a held reserve is taken again, and a held
-/// coin keeps its lock. A lock of any other kind must not be added without changing this sweep.
+/// wallet's hold of a Redirect reserve (ADR-0003 D4 (e)) ends here too if its trade is gone or
+/// released, and a held coin keeps its lock. A lock of any other kind must not be added without
+/// changing this sweep.
 /// It fails closed: if the inputs of one trade cannot be read, or an outbox entry did not load,
 /// its coins cannot be told from stray ones, so nothing is released. A wallet that is busy or
 /// fails is left as it is.
@@ -1015,9 +1163,8 @@ async fn release_stray_coin_locks(
     wallet: &dyn TradeWallet,
 ) {
     let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
-    // The trades whose Redirect reserve is held (ADR-0003 D4 (e)), and the holds to restore.
+    // The trades whose Redirect reserve is held (ADR-0003 D4 (e)).
     let mut holders = BTreeSet::new();
-    let mut holds = vec![];
     let mut owned: BTreeSet<OutPoint> = queued
         .iter()
         .flat_map(|entry| entry.submission.txs())
@@ -1028,15 +1175,6 @@ async fn release_stray_coin_locks(
             Ok(model) => {
                 if model.redirect_reserve_held() {
                     holders.insert(model.trade_id().to_owned());
-                    match model.redirect_reserve() {
-                        Ok(Some(reserve)) => {
-                            holds.push((model.trade_id().to_owned(), reserve.outpoint));
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            error!(trade_id = model.trade_id(), error = %e, "The Redirect reserve is unreadable.");
-                        }
-                    }
                 }
                 model
                     .deposit_inputs()
@@ -1058,8 +1196,7 @@ async fn release_stray_coin_locks(
     let Ok(mut wallet) = wallet.lock().await else {
         return;
     };
-    // A hold whose trade is gone (a setup the restart aborted) or released ends; a live trade's
-    // hold that the wallet lost is taken again.
+    // A hold whose trade is gone (a setup the restart aborted) or released ends.
     let owners: BTreeSet<String> = wallet
         .reserved_utxos()
         .into_iter()
@@ -1073,11 +1210,6 @@ async fn release_stray_coin_locks(
                 }
             }
             Err(e) => warn!(trade_id = owner, error = %e, "A Redirect reserve stays held."),
-        }
-    }
-    for (trade_id, coin) in &holds {
-        if let Err(e) = wallet.reserve_utxos(trade_id, &[*coin]) {
-            warn!(trade_id, %coin, error = %e, "The Redirect reserve of a trade is not held.");
         }
     }
     owned.extend(wallet.reserved_utxos().into_iter().map(|(coin, _)| coin));
@@ -1096,6 +1228,7 @@ async fn release_stray_coin_locks(
 pub(crate) mod tests {
     use std::path::Path;
 
+    use bdk_wallet::bitcoin::hex::DisplayHex as _;
     use bdk_wallet::bitcoin::{Amount, Network, Transaction, Txid};
     use futures_util::StreamExt as _;
     use futures_util::stream::BoxStream;
@@ -1115,10 +1248,13 @@ pub(crate) mod tests {
     /// A trade wallet that gives the trade store key once `open` is set.
     pub(crate) struct StoreWallet {
         wallet: tokio::sync::Mutex<TestWallet>,
-        pub(crate) open: std::sync::atomic::AtomicBool,
+        pub(crate) open: AtomicBool,
         pub(crate) tip_height: Option<u32>,
         pub(crate) network: Network,
-        /// The calls of [`TradeWallet::lock`] so far, each counted before it waits.
+        /// The calls of [`TradeWallet::lock`] so far, each counted once it has the lock or is in
+        /// the queue for it, so a call made after the count is seen comes after it. A task that
+        /// has used up its budget with the runtime is counted before it is in the queue: a test
+        /// that counts must not do so much in one poll.
         pub(crate) lock_calls: std::sync::atomic::AtomicUsize,
     }
 
@@ -1142,12 +1278,19 @@ pub(crate) mod tests {
     #[tonic::async_trait]
     impl TradeWallet for StoreWallet {
         async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>> {
-            self.lock_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(tokio::sync::MutexGuard::map(
-                self.wallet.lock().await,
-                |wallet| wallet as &mut (dyn ProtocolWalletApi + Send),
-            ))
+            let mut waiting = std::pin::pin!(self.wallet.lock());
+            let first = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx))
+            })
+            .await;
+            self.lock_calls.fetch_add(1, Ordering::SeqCst);
+            let locked = match first {
+                std::task::Poll::Ready(locked) => locked,
+                std::task::Poll::Pending => waiting.await,
+            };
+            Ok(tokio::sync::MutexGuard::map(locked, |wallet| {
+                wallet as &mut (dyn ProtocolWalletApi + Send)
+            }))
         }
 
         fn network(&self) -> Network {
@@ -1167,7 +1310,7 @@ pub(crate) mod tests {
         }
 
         async fn trade_store_key(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-            if !self.open.load(std::sync::atomic::Ordering::SeqCst) {
+            if !self.open.load(Ordering::SeqCst) {
                 return Err(WalletNotOpen.into());
             }
             Ok(Zeroizing::new([7; 32]))
@@ -1234,9 +1377,7 @@ pub(crate) mod tests {
         let chain = Arc::new(chain::mock::MockChain::new());
         let trade = Trade::set_up(true)?;
         let wallet = StoreWallet::new(TestWallet::funded(0));
-        wallet
-            .open
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        wallet.open.store(false, Ordering::SeqCst);
         let run = Run::new(dir.path(), &chain);
 
         let locked = run.durable.open(&run.models, &wallet).await;
@@ -1248,7 +1389,7 @@ pub(crate) mod tests {
         assert_eq!(reason(&setup), Some(Reason::StoreLocked));
         assert!(!dir.path().join(crate::trade_store::STORE_FILE).exists());
 
-        wallet.open.store(true, std::sync::atomic::Ordering::SeqCst);
+        wallet.open.store(true, Ordering::SeqCst);
         run.durable.open(&run.models, &wallet).await?;
         run.durable.commit(&trade.seller.model)?;
         assert_eq!(run.durable.state_seq(trade.seller.model.trade_id()), 1);
@@ -1415,6 +1556,67 @@ pub(crate) mod tests {
         store.execute_for_test("UPDATE trades SET record = x'00'")?;
         assert!(!run.durable.is_settled(&id));
         assert_logged(status, COMMITS + 1, &stored, KEEP_RUNNING);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_row_in_doubt_takes_no_page_from_the_running_daemon() -> Result<()> {
+        // The pages that the daemon has in memory may be the last good copy of one that is damaged
+        // in the file: with it the answer of any trade is queued and a trade is committed, until
+        // something drops it.
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up(true)?;
+        let (mut seller, mut buyer) = (trade.seller.model, trade.buyer.model);
+        let id = buyer.trade_id().to_owned();
+        let deposit = buyer.signed_deposit_tx_with(seller.deposit_psbt()?.clone())?;
+        let entry = |lock_time| OutboxEntry {
+            trade_id: id.clone(),
+            submission: Submission::Single(Transaction {
+                lock_time: bdk_wallet::bitcoin::absolute::LockTime::from_consensus(lock_time),
+                ..deposit.clone()
+            }),
+            parent_fee_rate: None,
+            package_fee: None,
+        };
+        let height = seller.start_height();
+        let (mut page, mut pages, mut failed) = (1, 2, vec![]);
+        while page < pages {
+            let dir = tempfile::tempdir()?;
+            let run = Run::new(dir.path(), &chain);
+            let wallet = StoreWallet::new(TestWallet::funded(0));
+            run.durable.open(&run.models, &wallet).await?;
+            run.durable.commit(&buyer)?;
+            run.durable.commit(&seller)?;
+            run.engine.enqueue(&entry(1))?;
+            let store = run.durable.store().expect("open");
+            let record = seller.encode_record();
+            store.commit(&row(&seller, 2, None, RowStatus::Live, &record), Some(1))?;
+
+            let path = dir.path().join(crate::trade_store::STORE_FILE);
+            let mut file = std::fs::read(&path)?;
+            let page_size = 4096;
+            pages = file.len() / page_size;
+            file[page * page_size + page_size / 2] ^= 1;
+            // In place, so that the open connection reads it.
+            let mut open = std::fs::OpenOptions::new().write(true).open(&path)?;
+            std::io::Write::write_all(&mut open, &file)?;
+
+            assert!(!run.durable.is_settled(seller.trade_id()), "page {page}");
+            seller.set_start_height(height + 1);
+            let refused = run.durable.commit(&seller);
+            assert_eq!(reason(&refused), Some(Reason::StoreFailure), "page {page}");
+            let queued = run.engine.enqueue(&entry(2)).is_ok();
+            buyer.set_start_height(height + 1);
+            let committed = run.durable.commit(&buyer).is_ok();
+            seller.set_start_height(height);
+            buyer.set_start_height(height);
+            if !(queued && committed) {
+                failed.push((page, queued, committed));
+            }
+            page += 1;
+        }
+        assert!(pages > 6, "{pages} pages");
+        assert!(failed.is_empty(), "page, queued, committed: {failed:?}");
         Ok(())
     }
 
@@ -1663,6 +1865,675 @@ pub(crate) mod tests {
             Some(Unavailable::Aborted)
         );
         assert_eq!(wallet.lock().await?.list_locked_utxos(), locked);
+        Ok(())
+    }
+
+    /// The rows of the store with every value that a load or an abort could change, by type.
+    fn dump(dir: &Path) -> Result<String> {
+        let store = TradeStore::open(dir, &[7; 32])?;
+        Ok(store.text_for_test(
+            "SELECT coalesce(group_concat(rowid || typeof(trade_id) || hex(trade_id) || '/' || \
+             typeof(status) || hex(status) || '/' || typeof(state_seq) || hex(state_seq) || '/' \
+             || typeof(record) || hex(record)), '') FROM trades",
+        )? + &store.text_for_test(
+            "SELECT coalesce(group_concat(rowid || typeof(txid) || hex(txid) || '/' || \
+             typeof(trade_id) || hex(trade_id) || '/' || typeof(entry) || hex(entry)), '') \
+             FROM outbox",
+        )?)
+    }
+
+    #[tokio::test]
+    async fn a_setup_row_that_cannot_be_read_is_not_aborted_and_keeps_every_coin_lock() -> Result<()>
+    {
+        // It may be any trade's row, also a live one's whose status was damaged, so it is neither
+        // answered as aborted nor taken as one that reserves no coin.
+        let listed = setup_record(&[OutPoint::null()]).to_lower_hex_string();
+        let one_byte_more = listed.replacen("0a24", "0a25", 1) + "00";
+        let one_byte_more = format!("record = x'{one_byte_more}'");
+        let unknown_field = format!("record = x'{listed}1001'");
+        let unknown_field_aborted = format!("status = 'aborted', {unknown_field}");
+        let mut failures = vec![];
+        for damage in [
+            "status = 'set up'",
+            "status = CAST(status AS BLOB)",
+            "state_seq = -1",
+            "state_seq = 'zero'",
+            "record = 'a text'",
+            "record = x'ff'",
+            // No outpoint, one with a byte too many, and a field that no SetupRecord has.
+            "record = x'0a01ff'",
+            &one_byte_more,
+            &unknown_field,
+            "status = 'aborted', record = x'ff'",
+            &unknown_field_aborted,
+            "status = 'aborted', record = 7",
+            // A number that only a committed trade's row has.
+            "state_seq = 1",
+            "status = 'aborted', state_seq = 1, record = x''",
+            // A live trade's row with another status word.
+            "status = 'aborted', record = (SELECT record FROM trades WHERE status = 'live')",
+            "status = 'setup', record = (SELECT record FROM trades WHERE status = 'live')",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let (wallet, setup_id, locked) = Box::pin(store_with_a_setup(dir.path())).await?;
+            let store = TradeStore::open(dir.path(), &[7; 32])?;
+            assert!(store.write_setup_record(&setup_id, &setup_record(&locked))?);
+            let live = Trade::set_up_with_coins(false, 2)?.seller.model;
+            store.commit(
+                &row(&live, 1, None, RowStatus::Live, &live.encode_record()),
+                None,
+            )?;
+            store.execute_for_test(&format!(
+                "UPDATE trades SET {damage} WHERE trade_id = '{setup_id}'"
+            ))?;
+            drop(store);
+            let before = dump(dir.path())?;
+
+            // Again at the next start, over the same row.
+            for start in 1..=2 {
+                let run = Run::new(dir.path(), &chain);
+                let opened = run.durable.open(&run.models, &wallet).await;
+                let found = run.durable.unavailable_kind(&setup_id);
+                let kept = wallet.lock().await?.list_locked_utxos() == locked;
+                let as_it_was = dump(dir.path())? == before;
+                let live = run.models.get_trade_model(live.trade_id()).is_some();
+                let released = run.durable.has_pending_releases();
+                if opened.is_err()
+                    || found != Some(Unavailable::Unloadable)
+                    || !(kept && as_it_was && live)
+                    || released
+                {
+                    failures.push(format!(
+                        "{damage}, start {start}: {:?}, {found:?}, coins kept {kept}, row as it \
+                         was {as_it_was}, live trade loaded {live}, releases {released}",
+                        opened.err()
+                    ));
+                    break;
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_row_damaged_after_a_failed_open_loaded_its_trade_takes_nothing_from_it() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up(true)?;
+        let seller_id = trade.seller.model.trade_id();
+        let mut test_wallet = trade.seller.wallet;
+        // Of no loaded trade, so any sweep releases it.
+        let unowned = test_wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+        test_wallet.lock_utxo(unowned)?;
+        let locked = test_wallet.list_locked_utxos();
+        assert_eq!(locked.len(), 2);
+        let wallet = StoreWallet::new(test_wallet);
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+            .await?;
+        // A row that no open can read, before the one that only the retry cannot read.
+        let store = run.durable.store().expect("open");
+        let other = trade.buyer.model;
+        store.commit(&row(&other, 1, None, RowStatus::Live, b"no record"), None)?;
+        run.durable.commit(&trade.seller.model)?;
+        drop(run);
+        store.execute_for_test("ALTER TABLE outbox RENAME TO outbox_moved")?;
+
+        let run = Run::new(dir.path(), &chain);
+        assert!(run.durable.open(&run.models, &wallet).await.is_err());
+        store.execute_for_test(
+            "ALTER TABLE outbox_moved RENAME TO outbox; UPDATE trades SET status = 'x'",
+        )?;
+        run.durable.open(&run.models, &wallet).await?;
+        assert_eq!(run.durable.unavailable_kind(seller_id), None);
+        assert!(run.models.get_trade_model(seller_id).is_some());
+        let other = run.durable.unavailable_kind(other.trade_id());
+        assert_eq!(other, Some(Unavailable::Unloadable));
+        assert!(!run.durable.is_settled(seller_id), "the row is in doubt");
+        assert_eq!(wallet.lock().await?.list_locked_utxos(), locked);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_failed_open_judges_each_row_anew() -> Result<()> {
+        // A trade whose row is repaired in between is served again, with every call.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up(true)?;
+        let seller_id = trade.seller.model.trade_id();
+        let wallet = StoreWallet::new(trade.seller.wallet);
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+            .await?;
+        run.durable.commit(&trade.seller.model)?;
+        let store = run.durable.store().expect("open");
+        drop(run);
+        store.execute_for_test(&format!(
+            "ALTER TABLE outbox RENAME TO outbox_moved; UPDATE trades SET trade_id = 'renamed' \
+             WHERE trade_id = '{seller_id}'"
+        ))?;
+
+        let run = Run::new(dir.path(), &chain);
+        assert!(run.durable.open(&run.models, &wallet).await.is_err());
+        for id in [seller_id, "renamed"] {
+            let found = run.durable.unavailable_kind(id);
+            assert_eq!(found, Some(Unavailable::Unloadable), "{id}");
+        }
+        store.execute_for_test(&format!(
+            "ALTER TABLE outbox_moved RENAME TO outbox; UPDATE trades SET trade_id = '{seller_id}'"
+        ))?;
+        run.durable.open(&run.models, &wallet).await?;
+        assert!(run.models.get_trade_model(seller_id).is_some());
+        for id in [seller_id, "renamed"] {
+            assert_eq!(run.durable.unavailable_kind(id), None, "{id}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_failed_open_writes_no_row_that_it_cannot_read() -> Result<()> {
+        // The coins of the setup that the failed open aborted are known from its good row and are
+        // released. The row that is damaged since stays as it is.
+        for damage in ["record = x'ff'", "record = 'a text'", "state_seq = -1"] {
+            let dir = tempfile::tempdir()?;
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let (wallet, setup_id, locked) = Box::pin(store_with_a_setup(dir.path())).await?;
+            let store = TradeStore::open(dir.path(), &[7; 32])?;
+            assert!(store.write_setup_record(&setup_id, &setup_record(&locked))?);
+            store.execute_for_test("ALTER TABLE outbox RENAME TO outbox_moved")?;
+
+            let run = Run::new(dir.path(), &chain);
+            assert!(run.durable.open(&run.models, &wallet).await.is_err());
+            assert_eq!(wallet.lock().await?.list_locked_utxos(), locked, "{damage}");
+            store.execute_for_test(&format!(
+                "ALTER TABLE outbox_moved RENAME TO outbox; UPDATE trades SET {damage}"
+            ))?;
+            let before = dump(dir.path())?;
+            run.durable.open(&run.models, &wallet).await?;
+            assert_eq!(wallet.lock().await?.list_locked_utxos(), [], "{damage}");
+            assert!(!run.durable.has_pending_releases(), "{damage}");
+            assert_eq!(dump(dir.path())?, before, "{damage}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_log_names_the_trade_and_the_column_and_nothing_of_the_row() -> Result<()> {
+        use crate::protocol::trade_tests::{CapturedLog, secret_forms};
+
+        // The log is that of the whole process, so the rows have ids that no other test has.
+        let log = CapturedLog::global();
+        let trade = Trade::set_up(true)?;
+        let seller_id = trade.seller.model.trade_id();
+        let secret = [0x5e, 0xc7, 0xe7, 0x5e, 0xc7, 0xe7];
+        let hex = secret.to_lower_hex_string();
+        let of_row = "A stored trade cannot be loaded.";
+        let of_entry = "An outbox entry does not load: it is not sent.";
+        let unnamed = "The trade id of a stored trade cannot be read: the trade is not loaded, and \
+                       no new trade is set up, as it may have the same id.";
+        let cases = [
+            (format!("status = '{hex}'"), "status", "malformed"),
+            (format!("state_seq = '{hex}'"), "state_seq", "malformed"),
+            (format!("record = '{hex}'"), "record", "malformed"),
+            (
+                format!("record = x'{hex}'"),
+                "record",
+                "record is not a valid trade store message",
+            ),
+            (
+                format!("record = x'{hex}', status = 'setup'"),
+                "record",
+                "not a setup's",
+            ),
+            (format!("trade_id = x'{hex}'"), "trade_id", ""),
+        ];
+        for (case, (damage, column, reason)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir()?;
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let wallet = StoreWallet::new(TestWallet::funded(0));
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+            run.durable.commit(&trade.seller.model)?;
+            let store = run.durable.store().expect("open");
+            drop(run);
+            let (id, rowid, sender) = (
+                format!("logged row {case}"),
+                81_273_000 + case,
+                format!("logged sender {case}"),
+            );
+            store.execute_for_test(&format!(
+                "UPDATE trades SET trade_id = '{id}', rowid = {rowid} WHERE trade_id = \
+                 '{seller_id}'; UPDATE trades SET {damage}; INSERT INTO outbox (rowid, txid, \
+                 trade_id, entry) VALUES ({rowid}, x'{hex}', '{sender}', x'{hex}')"
+            ))?;
+            let before = log.contents().len();
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+
+            // The fields of an event are logged together, the message first.
+            let row = if column == "trade_id" {
+                format!("message={unnamed}\nrowid={rowid}\ncolumn={column:?}\n")
+            } else {
+                let found = format!("trade_id={id:?}\ncolumn={column:?}\nreason={reason:?}\n");
+                format!("message={of_row}\n{found}")
+            };
+            let trade_ids = format!("trade_ids={{Some({sender:?})}}\n");
+            let found = format!("{trade_ids}rowid={rowid}\ncolumn=\"entry\"\nqueued_anew=false\n");
+            let entry = format!("message={of_entry}\n{found}");
+            let log = log.contents();
+            let logged = &log[before..];
+            for event in [row, entry] {
+                assert!(logged.contains(&(event + "level=ERROR\n")), "{logged}");
+            }
+            for form in secret_forms(&secret)? {
+                let form = form.trim_matches(['[', ']']);
+                assert!(!logged.contains(form), "{damage}: {form}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_log_names_the_txid_of_a_queue_entry_that_its_row_does_not_fit() -> Result<()> {
+        use crate::protocol::trade_tests::CapturedLog;
+
+        // It is the txid of the tx in the entry, which is public; what the row holds in its place
+        // is not logged.
+        let log = CapturedLog::global();
+        let trade = Trade::set_up(true)?;
+        let redirect = trade.buyer.model.my_redirect_tx()?;
+        let txid = redirect.compute_txid();
+        let id = trade.buyer.model.trade_id();
+        for (rowid, damage, event) in [
+            (
+                81_274_000,
+                "txid = x'5ec7'",
+                format!(
+                    "message=An outbox entry does not load: it is not sent.\n\
+                     trade_ids={{Some({id:?})}}\ntxid={txid}\nrowid=81274000\ncolumn=\"txid\"\n"
+                ),
+            ),
+            (
+                81_274_001,
+                "trade_id = 'another'",
+                format!(
+                    "message=An outbox row and its entry name two trades: the tx is sent.\n\
+                     trade_id={id:?}\ntxid={txid}\nrowid=81274001\n"
+                ),
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let wallet = StoreWallet::new(TestWallet::funded(0));
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+            run.durable.commit(&trade.buyer.model)?;
+            run.engine.enqueue(&OutboxEntry {
+                trade_id: id.to_owned(),
+                submission: Submission::Single(redirect.clone()),
+                parent_fee_rate: None,
+                package_fee: None,
+            })?;
+            let store = run.durable.store().expect("open");
+            drop(run);
+            store.execute_for_test(&format!("UPDATE outbox SET rowid = {rowid}, {damage}"))?;
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+            assert!(log.contents().contains(&event), "{event}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_column_that_no_load_reads_stops_no_trade() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up(true)?;
+        let seller_id = trade.seller.model.trade_id();
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(&trade.seller.model)?;
+        drop(run);
+        for column in [
+            "role",
+            "protocol_version",
+            "network",
+            "state",
+            "error_state",
+        ] {
+            let store = TradeStore::open(dir.path(), &[7; 32])?;
+            store.execute_for_test(&format!("UPDATE trades SET {column} = x'ff'"))?;
+            drop(store);
+            let before = dump(dir.path())?;
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+            assert!(
+                run.durable.unavailable_kind(seller_id).is_none(),
+                "{column}"
+            );
+            assert!(!run.durable.is_degraded(seller_id), "{column}");
+            assert_eq!(
+                stored_record(&run, seller_id),
+                Some(trade.seller.model.encode_record()),
+                "{column}"
+            );
+            drop(run);
+            assert_eq!(dump(dir.path())?, before, "{column}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_live_row_with_the_number_zero_is_watched_and_committed() -> Result<()> {
+        // No commit writes it. The trade is defended all the same, as its record is sound.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let mut seller = Trade::set_up(true)?.seller.model;
+        let id = seller.trade_id().to_owned();
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(&seller)?;
+        let store = run.durable.store().expect("open");
+        drop(run);
+        store.execute_for_test("UPDATE trades SET state_seq = 0")?;
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        assert!(run.models.get_trade_model(&id).is_some());
+        assert!(run.engine.is_tracking(&id));
+        assert!(!run.durable.is_degraded(&id));
+        assert!(run.durable.is_settled(&id));
+        seller.set_start_height(seller.start_height() + 1);
+        run.durable.commit(&seller)?;
+        let row = store.trade(&id)?.expect("a row");
+        assert!(is_live_row(&row, 1, &seller.encode_record()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_record_under_another_trade_id_quarantines_both_ids() -> Result<()> {
+        // The trade of the record is not answered as unknown, so no new one takes its id.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up(true)?;
+        let buyer_id = trade.buyer.model.trade_id();
+        let seller_id = trade.seller.model.trade_id();
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(&trade.buyer.model)?;
+        run.durable.commit(&trade.seller.model)?;
+        let store = run.durable.store().expect("open");
+        drop(run);
+        store.execute_for_test(&format!(
+            "UPDATE trades SET trade_id = 'renamed' WHERE trade_id = '{seller_id}'"
+        ))?;
+        let before = dump(dir.path())?;
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        for id in ["renamed", seller_id] {
+            assert_eq!(
+                run.durable.unavailable_kind(id),
+                Some(Unavailable::Unloadable),
+                "{id}"
+            );
+            assert!(run.models.get_trade_model(id).is_none(), "{id}");
+        }
+        assert!(run.models.get_trade_model(buyer_id).is_some());
+        assert_eq!(run.durable.unavailable_kind("unknown"), None);
+        drop(run);
+        assert_eq!(dump(dir.path())?, before);
+
+        // A row with the record of a trade that has a row of its own takes nothing from it,
+        // whichever of the two is read first.
+        for copy in [
+            "",
+            "UPDATE trades SET rowid = -1 WHERE trade_id = 'renamed'",
+        ] {
+            store.execute_for_test(&format!(
+                "UPDATE trades SET record = (SELECT record FROM trades WHERE trade_id = \
+                 '{buyer_id}') WHERE trade_id = 'renamed'; {copy}"
+            ))?;
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+            assert_eq!(run.durable.unavailable_kind(buyer_id), None, "{copy}");
+            assert!(run.models.get_trade_model(buyer_id).is_some(), "{copy}");
+            assert_eq!(
+                run.durable.unavailable_kind("renamed"),
+                Some(Unavailable::Unloadable),
+                "{copy}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fault_of_the_whole_store_still_fails_the_open() -> Result<()> {
+        // No row is taken for a malformed one then, and none is served.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up(true)?;
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(&trade.buyer.model)?;
+        run.durable.commit(&trade.seller.model)?;
+        drop(run);
+        let file = std::fs::read(dir.path().join(crate::trade_store::STORE_FILE))?;
+
+        for fault in [
+            "wrong key",
+            "PRAGMA user_version = 2",
+            "DROP TABLE trades",
+            "ALTER TABLE trades RENAME COLUMN status TO renamed",
+            "DROP TABLE outbox",
+            // An error in the second row of two, once the first was read.
+            "ALTER TABLE trades RENAME TO t; CREATE VIEW trades AS SELECT rowid AS rowid, \
+             trade_id, iif(rowid = 2, abs(rowid - 9223372036854775807 - 3), status) AS status, \
+             state_seq, record FROM t",
+        ] {
+            let dir = tempfile::tempdir()?;
+            if fault == "wrong key" {
+                drop(TradeStore::open(dir.path(), &[8; 32])?);
+            } else {
+                std::fs::write(dir.path().join(crate::trade_store::STORE_FILE), &file)?;
+                TradeStore::open(dir.path(), &[7; 32])?.execute_for_test(fault)?;
+            }
+            let run = Run::new(dir.path(), &chain);
+            let failed = run.durable.open(&run.models, &wallet).await;
+            assert_eq!(reason(&failed), Some(Reason::StoreFailure), "{fault}");
+            assert!(run.durable.store().is_none(), "{fault}");
+            assert!(lock(&run.durable.unavailable).is_empty(), "{fault}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_page_that_sqlite_cannot_read_never_leaves_a_trade_out() -> Result<()> {
+        // It says nothing of the rows in it, so none is taken for a malformed one.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up(true)?;
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        let deposit = trade
+            .buyer
+            .model
+            .signed_deposit_tx_with(trade.seller.model.deposit_psbt()?.clone())?;
+        run.durable.commit(&trade.buyer.model)?;
+        run.durable.commit(&trade.seller.model)?;
+        // An entry that takes more than a page.
+        let mut queued = deposit;
+        queued.input[0].witness.push([1; 10_000]);
+        run.engine.enqueue(&OutboxEntry {
+            trade_id: trade.seller.model.trade_id().to_owned(),
+            submission: Submission::Single(queued.clone()),
+            parent_fee_rate: None,
+            package_fee: None,
+        })?;
+        let store = run.durable.store().expect("open");
+        let page_size: usize = store
+            .text_for_test("SELECT CAST(page_size AS TEXT) FROM pragma_page_size()")?
+            .parse()?;
+        drop((run, store));
+        let file = std::fs::read(dir.path().join(crate::trade_store::STORE_FILE))?;
+
+        let pages = file.len() / page_size;
+        let mut cases = vec![];
+        for page in 1..pages {
+            let mut damaged = file.clone();
+            damaged[page * page_size + page_size / 2] ^= 1;
+            cases.push((format!("page {page}"), damaged));
+            // Cut as an interrupted copy is: before the page and within it.
+            let (start, half) = (page * page_size, page * page_size + page_size / 2);
+            cases.push((format!("cut at page {page}"), file[..start].to_vec()));
+            cases.push((format!("cut in page {page}"), file[..half].to_vec()));
+        }
+        let mut failed = BTreeMap::new();
+        for (case, damaged) in cases {
+            let dir = tempfile::tempdir()?;
+            std::fs::write(dir.path().join(crate::trade_store::STORE_FILE), damaged)?;
+            let run = Run::new(dir.path(), &chain);
+            let opened = run.durable.open(&run.models, &wallet).await;
+            assert!(lock(&run.durable.unavailable).is_empty(), "{case}");
+            if opened.is_ok() {
+                assert_eq!(lock(&run.models).len(), 2, "{case}");
+                let entries = run.durable.outbox.as_ref().expect("a store").entries();
+                assert_eq!(entries.len(), 1, "{case}");
+                assert_eq!(*entries[0].submission.main_tx(), queued, "{case}");
+            } else {
+                assert_eq!(reason(&opened), Some(Reason::StoreFailure), "{case}");
+                assert!(run.durable.store().is_none(), "{case}");
+                let kind = case.split(char::is_numeric).next().unwrap_or("").to_owned();
+                *failed.entry(kind).or_insert(0) += 1;
+            }
+        }
+        // Damaged pages of the two indexes are not read by the load; a cut file lacks a page of
+        // the last row.
+        assert!(
+            failed["page "] > 6,
+            "pages of the rows are read: {failed:?}"
+        );
+        assert_eq!(failed["cut at page "], pages - 1, "{failed:?}");
+        assert_eq!(failed["cut in page "], pages - 1, "{failed:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_malformed_outbox_row_is_sent_only_as_its_txid_and_drops_no_other_trades_tx()
+    -> Result<()> {
+        let mut trade = Trade::set_up(true)?;
+        let mut test_wallet = std::mem::replace(&mut trade.buyer.wallet, TestWallet::funded(9));
+        // Of no trade and no entry that loads, as the coin of a CPFP child in the damaged row is.
+        let unowned = test_wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+        let wallet = StoreWallet::new(test_wallet);
+        let buyer_id = trade.buyer.model.trade_id();
+        let seller_id = trade.seller.model.trade_id();
+        let deposit = trade
+            .buyer
+            .model
+            .signed_deposit_tx_with(trade.seller.model.deposit_psbt()?.clone())?;
+        let redirect = trade.buyer.model.my_redirect_tx()?.clone();
+        let entry = |trade_id: &str, tx: &Transaction| OutboxEntry {
+            trade_id: trade_id.to_owned(),
+            submission: Submission::Single(tx.clone()),
+            parent_fee_rate: None,
+            package_fee: None,
+        };
+        let mut failures = vec![];
+        let both = BTreeSet::from([redirect.compute_txid(), deposit.compute_txid()]);
+        let other = BTreeSet::from([deposit.compute_txid()]);
+        // With what is sent, and which of the buyer, the seller and `another` are degraded: the
+        // trade that the row is of, but not if its tx is sent or if the trade cannot be told.
+        let none = [false; 3];
+        let buyers = [true, false, false];
+        let others = "entry = (SELECT entry FROM outbox WHERE rowid = 2)";
+        for (damage, due, degraded) in [
+            ("txid = 'a text'", &other, buyers),
+            ("txid = CAST(x'ff' AS TEXT)", &other, buyers),
+            ("txid = 7", &other, buyers),
+            ("txid = substr(txid, 2)", &other, buyers),
+            (
+                "txid = CAST(x'000000000000' || substr(txid, 7) AS BLOB)",
+                &other,
+                buyers,
+            ),
+            ("trade_id = x'ff'", &both, none),
+            ("trade_id = CAST(x'ff' AS TEXT)", &both, none),
+            ("trade_id = 'another'", &both, none),
+            ("entry = 'a text'", &other, buyers),
+            ("entry = 7", &other, buyers),
+            ("entry = x'ff'", &other, buyers),
+            (
+                "entry = substr(entry, 1, length(entry) - 5)",
+                &other,
+                buyers,
+            ),
+            ("entry = 7, trade_id = x'ff'", &other, none),
+            // The trade ids of the row and of its entry differ, and either may be the damaged one,
+            // unless the tx of the entry is loaded from its own row.
+            (others, &other, buyers),
+            (
+                &format!("{others} WHERE rowid = 1; DELETE FROM outbox WHERE rowid = 2 --"),
+                &BTreeSet::new(),
+                [true, true, false],
+            ),
+            (
+                "txid = 7, trade_id = 'another'",
+                &other,
+                [true, false, true],
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let run = Run::new(dir.path(), &chain);
+            run.durable
+                .open(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+                .await?;
+            run.durable.commit(&trade.buyer.model)?;
+            run.durable.commit(&trade.seller.model)?;
+            run.engine.enqueue(&entry(buyer_id, &redirect))?;
+            run.engine.enqueue(&entry(seller_id, &deposit))?;
+            let store = run.durable.store().expect("open");
+            drop(run);
+            store.execute_for_test(&format!("UPDATE outbox SET {damage} WHERE rowid = 1"))?;
+            drop(store);
+            let before = dump(dir.path())?;
+            wallet.lock().await?.lock_utxo(unowned)?;
+            let locked = wallet.lock().await?.list_locked_utxos();
+
+            let run = Run::new(dir.path(), &chain);
+            if let Err(e) = run.durable.open(&run.models, &wallet).await {
+                failures.push(format!("{damage}: {}", e.message()));
+                continue;
+            }
+            run.engine.sync(&NoKeys).await?;
+            let sent: BTreeSet<_> = chain
+                .submissions()
+                .iter()
+                .map(|s| s.main_tx().compute_txid())
+                .collect();
+            let found = [buyer_id, seller_id, "another"].map(|id| run.durable.is_degraded(id));
+            let loaded = [buyer_id, seller_id].map(|id| run.models.get_trade_model(id).is_some());
+            let kept = wallet.lock().await?.list_locked_utxos() == locked;
+            let as_it_was = dump(dir.path())? == before;
+            if sent != *due || found != degraded || loaded != [true, true] || !(kept && as_it_was) {
+                failures.push(format!(
+                    "{damage}: sent {sent:?}, degraded {found:?}, loaded {loaded:?}, coins \
+                     kept {kept}, rows as they were {as_it_was}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
         Ok(())
     }
 
@@ -2246,6 +3117,98 @@ pub(crate) mod tests {
         run.durable.open(&run.models, &wallet).await?;
         assert_eq!(wallet.lock().await?.reserved_utxos(), vec![]);
         assert!(!wallet.lock().await?.is_utxo_locked(reserve));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_reserve_hold_is_taken_again_whatever_else_cannot_be_read() -> Result<()> {
+        // A hold is only a lock, so it waits for nothing: the row that cannot be read stays, and a
+        // later deposit or send could take the reserve. What ends a hold or a lock still waits.
+        for damage in [
+            "UPDATE trades SET status = 'x' WHERE trade_id = 'other'",
+            "DELETE FROM trades WHERE trade_id = 'other'; INSERT INTO outbox (txid, trade_id, \
+             entry) VALUES (x'09', 'other', x'ff')",
+            // The trade's own deposit inputs cannot be read.
+            "DELETE FROM trades WHERE trade_id = 'other'",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let trade = Trade::set_up_with_reserves(true, 1)?;
+            let trade_id = trade.seller.model.trade_id().to_owned();
+            let reserve = trade.seller.model.redirect_reserve()?.expect("a reserve");
+            let mut test_wallet = TestWallet::funded(0);
+            let coin = test_wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+            let stray = test_wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+            let wallet = StoreWallet::new(test_wallet);
+            let run = Run::new(dir.path(), &chain);
+            run.durable.open(&run.models, &wallet).await?;
+            run.durable.commit(&trade.seller.model)?;
+            let other = TradeModel::new("other".into(), Role::BuyerAsTaker, Network::Regtest);
+            run.durable.add_setup(&other)?;
+            let store = run.durable.store().expect("open");
+            drop(run);
+            store.execute_for_test(damage)?;
+            {
+                let mut wallet = wallet.lock().await?;
+                wallet.reserve_utxos("other", &[coin])?;
+                wallet.lock_utxo(stray)?;
+            }
+
+            let run = Run::new(dir.path(), &chain);
+            if !damage.contains("outbox") && !damage.contains("status") {
+                assert!(run.models.add_trade_model(TradeModel::new(
+                    "unreadable".to_owned(),
+                    Role::SellerAsMaker,
+                    Network::Regtest,
+                )));
+            }
+            run.durable.open(&run.models, &wallet).await?;
+            let mut held = wallet.lock().await?.reserved_utxos();
+            held.sort_by(|a, b| a.1.cmp(&b.1));
+            let mut both = vec![(reserve.outpoint, trade_id), (coin, "other".to_owned())];
+            both.sort_by(|a, b| a.1.cmp(&b.1));
+            assert_eq!(held, both, "{damage}");
+            let wallet = wallet.lock().await?;
+            assert!(wallet.is_utxo_locked(reserve.outpoint), "{damage}");
+            assert!(wallet.is_utxo_locked(stray), "{damage}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_coin_of_an_aborted_setup_that_another_trade_holds_is_not_released() -> Result<()> {
+        // A setup took the reserve of a live trade while the wallet had lost the hold. The hold is
+        // taken again at the open, and the coin is none of the setup's to wait for.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let trade = Trade::set_up_with_reserves(true, 1)?;
+        let seller = &trade.seller.model;
+        let reserve = seller.redirect_reserve()?.expect("a reserve").outpoint;
+        let mut test_wallet = TestWallet::funded(0);
+        let own = test_wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+        let wallet = StoreWallet::new(test_wallet);
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        run.durable.commit(seller)?;
+        let setup = TradeModel::new("setup".into(), Role::BuyerAsTaker, Network::Regtest);
+        run.durable.add_setup(&setup)?;
+        let store = run.durable.store().expect("open");
+        assert!(store.write_setup_record("setup", &setup_record(&[reserve, own]))?);
+        drop(run);
+        {
+            let mut wallet = wallet.lock().await?;
+            wallet.lock_utxo(reserve)?;
+            wallet.lock_utxo(own)?;
+        }
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        let held = [(reserve, seller.trade_id().to_owned())];
+        let wallet = wallet.lock().await?;
+        assert_eq!(wallet.reserved_utxos(), held);
+        assert!(wallet.is_utxo_locked(reserve));
+        assert!(!wallet.is_utxo_locked(own));
+        assert_eq!(run.durable.release_pending("setup"), None);
         Ok(())
     }
 

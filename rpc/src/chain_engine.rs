@@ -725,6 +725,11 @@ impl ChainEngine {
         self.timed_broadcaster().relay_floor().await
     }
 
+    /// Every queued entry.
+    pub fn queued_entries(&self) -> Vec<OutboxEntry> {
+        self.outbox.entries()
+    }
+
     /// Every queued entry of `trade_id`.
     pub fn queued_for(&self, trade_id: &str) -> Vec<OutboxEntry> {
         self.outbox

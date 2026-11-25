@@ -102,7 +102,7 @@ async fn ticks(d: &Driven, count: u32) {
 
 /// Mines `warning` and then an empty block, with which the grace for pending messages ends, with
 /// a sync of each.
-async fn mine_warning(d: &Driven, warning: &Transaction) {
+pub(crate) async fn mine_warning(d: &Driven, warning: &Transaction) {
     d.chain.mine_with(vec![warning.clone()]);
     d.driver.tick(&mut 0).await;
     d.chain.mine_with(vec![]);
@@ -110,7 +110,7 @@ async fn mine_warning(d: &Driven, warning: &Transaction) {
 }
 
 /// The escrow of `warning`, which a Redirect or Penalty Tx spends.
-fn escrow_of(warning: &Transaction) -> OutPoint {
+pub(crate) fn escrow_of(warning: &Transaction) -> OutPoint {
     OutPoint::new(warning.compute_txid(), 0)
 }
 
@@ -1204,8 +1204,9 @@ async fn a_model_that_cannot_record_a_fact_is_put_back_to_its_committed_record()
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_queued_over_a_foreign_row_is_sent_again_after_a_restart() -> Result<()> {
     // Over a newer row the restart loads the trade, which closes on its queued answer. Over an
-    // aborted row or none the trade is not watched, and its answer goes out all the same.
-    for row in [NEWER, ABORTED, DELETED] {
+    // aborted row, a malformed one or none the trade is not watched, and its answer goes out all
+    // the same.
+    for row in [NEWER, ABORTED, MALFORMED, DELETED] {
         let dir = tempfile::tempdir()?;
         let trade = Trade::set_up(true)?;
         let deposit = deposit_of(&trade)?;

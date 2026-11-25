@@ -296,9 +296,11 @@ mod tests {
     use crate::error::detail;
     use crate::pb::musigrpc::musig_server::Musig as _;
     use crate::pb::musigrpc::{
-        AbortTradeSetupRequest, DepositTxSignatureRequest, GetTradeStatusRequest,
+        AbortTradeSetupRequest, CloseTradeRequest, CustomCloseTradeRequest,
+        CustomPayoutPsbtRequest, DepositTxSignatureRequest, GetTradeStatusRequest,
         NonceSharesMessage, NonceSharesRequest, PartialSignaturesRequest, PubKeySharesRequest,
-        PubKeySharesResponse, ReceiverAddressAndAmount, Role as RoleProto,
+        PubKeySharesResponse, PublishDepositTxRequest, ReceiverAddressAndAmount, Role as RoleProto,
+        SwapTxSignatureRequest,
     };
     use crate::protocol::trade_tests::{FEE_RATE, TestWallet, receivers};
     use crate::server::{MAX_TRADE_ID_LEN, MusigImpl, SETUP_SWEEP_PERIOD};
@@ -927,6 +929,210 @@ mod tests {
             status(&t.maker, "t1").await?,
             ("aborted".into(), String::new())
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sign_deposit_tx_queued_behind_a_stored_abort_is_refused_and_stays_aborted()
+    -> Result<()> {
+        // The wallet lock that this test holds is fair: the abort, which waits for it first, is
+        // first on disk too.
+        let dir = tempfile::tempdir()?;
+        let t = Traders::new(Some(dir.path()));
+        let sign = t.to_signing("t1").await?;
+        let reserved = t.locked().await;
+        assert!(!reserved.is_empty());
+        let calls = t.maker_wallet.lock_calls.load(Ordering::SeqCst);
+        let held = t.maker_wallet.lock().await?;
+        let aborting = tokio::spawn({
+            let maker = Arc::clone(&t.maker);
+            async move { abort(&maker, "t1").await }
+        });
+        lock_calls_reach(&t.maker_wallet, calls + 2).await?;
+        let signing = tokio::spawn({
+            let maker = Arc::clone(&t.maker);
+            async move { maker.sign_deposit_tx(Request::new(sign)).await }
+        });
+        lock_calls_reach(&t.maker_wallet, calls + 3).await?;
+        drop(held);
+
+        let aborted = aborting.await??;
+        assert!(!aborted.already_aborted && aborted.pending_coins.is_empty());
+        assert_eq!(coins(&aborted.released_coins), reserved);
+        let refused = signing.await?.expect_err("aborted first");
+        assert_eq!(reason(&refused), Reason::SetupAborted);
+        assert!(t.locked().await.is_empty());
+        let on_disk = TradeStore::open(dir.path(), &STORE_KEY)?;
+        let row = on_disk.trade("t1")?.expect("a row");
+        assert_eq!((row.status, row.state_seq), (RowStatus::Aborted, 0));
+        assert!(row.record.is_empty(), "no coin is listed any more");
+        drop((on_disk, t.maker));
+
+        let maker = daemon(&t.maker_wallet, Some(dir.path()));
+        assert_eq!(
+            status(&maker, "t1").await?,
+            ("aborted".into(), String::new())
+        );
+        assert!(locked(&t.maker_wallet).await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_trade_is_unknown_or_set_up_anew_while_a_row_has_no_readable_trade_id() -> Result<()>
+    {
+        // The id that cannot be read may be any that the daemon does not know: a second trade
+        // under it would take the holds of the first, and "not found" tells a client that nothing
+        // is reserved.
+        for id in ["CAST(trade_id AS BLOB)", "CAST(x'ff' AS TEXT)"] {
+            let dir = tempfile::tempdir()?;
+            let t = Traders::new(Some(dir.path()));
+            let sign = t.to_signing("t1").await?;
+            t.maker.sign_deposit_tx(Request::new(sign)).await?;
+            let reserved = t.locked().await;
+            assert!(!reserved.is_empty());
+            drop(t.maker);
+            let store = TradeStore::open(dir.path(), &STORE_KEY)?;
+            for trade_id in ["known", "named"] {
+                store.commit(
+                    &TradeRow {
+                        trade_id,
+                        role: "BuyerAsMaker",
+                        network: "regtest",
+                        state: "Init",
+                        error_state: None,
+                        state_seq: 0,
+                        status: RowStatus::Aborted,
+                        record: &[],
+                    },
+                    None,
+                )?;
+            }
+            // Another unreadable row, which has an id, after the one that has none.
+            store.execute_for_test(&format!(
+                "UPDATE trades SET trade_id = {id} WHERE trade_id = 't1';
+                 UPDATE trades SET status = 'x' WHERE trade_id = 'named'"
+            ))?;
+
+            let maker = daemon(&t.maker_wallet, Some(dir.path()));
+            for unknown in ["t1", "t2", "named"] {
+                let refused = init(&maker, unknown, RoleProto::SellerAsMaker).await;
+                let refused = refused.expect_err("no new trade");
+                assert_eq!(
+                    refused.downcast_ref::<Status>().map(reason),
+                    Some(Reason::TradeQuarantined),
+                    "{unknown}"
+                );
+                assert_eq!(
+                    status(&maker, unknown).await?,
+                    ("unloadable".into(), String::new())
+                );
+                let refused = abort(&maker, unknown).await.expect_err("not a setup");
+                assert_eq!(reason(&refused), Reason::TradeQuarantined, "{unknown}");
+                let of_its_row = refused.message() == "the trade's stored record cannot be loaded";
+                assert_eq!(of_its_row, unknown == "named", "{}", refused.message());
+            }
+            assert_eq!(
+                status(&maker, "known").await?,
+                ("aborted".into(), String::new())
+            );
+            assert_eq!(locked(&t.maker_wallet).await, reserved);
+            drop(maker);
+
+            // Once the row can be read, its trade is served again and new ones are set up.
+            store.execute_for_test("UPDATE trades SET trade_id = 't1' WHERE status = 'live'")?;
+            let maker = daemon(&t.maker_wallet, Some(dir.path()));
+            assert_eq!(
+                status(&maker, "t1").await?,
+                ("live".into(), "Deposit".into())
+            );
+            init(&maker, "t2", RoleProto::SellerAsMaker).await?;
+            assert_eq!(locked(&t.maker_wallet).await, reserved);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_calls_on_a_trade_whose_row_cannot_be_read_are_refused_and_its_row_stays()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let t = Traders::new(Some(dir.path()));
+        let sign = t.to_signing("t1").await?;
+        t.maker.sign_deposit_tx(Request::new(sign.clone())).await?;
+        let reserved = t.locked().await;
+        drop(t.maker);
+        let store = TradeStore::open(dir.path(), &STORE_KEY)?;
+        store.execute_for_test("UPDATE trades SET status = 'alive'")?;
+        let row = || {
+            store.text_for_test(
+                "SELECT trade_id || role || network || state || state_seq || status || \
+                 hex(record) FROM trades WHERE trade_id = 't1'",
+            )
+        };
+        let before = row()?;
+
+        let maker = daemon(&t.maker_wallet, Some(dir.path()));
+        let refused = [
+            init(&maker, "t1", RoleProto::SellerAsMaker)
+                .await
+                .expect_err("not set up anew")
+                .downcast::<Status>()?,
+            abort(&maker, "t1").await.expect_err("not a setup"),
+            maker
+                .sign_deposit_tx(Request::new(sign))
+                .await
+                .expect_err("not served"),
+        ];
+        assert_eq!(refused.map(|s| reason(&s)), [Reason::TradeQuarantined; 3]);
+        // Those that release, sign or send something of a committed trade.
+        let trade_id = || "t1".to_owned();
+        let refused = [
+            maker
+                .sign_swap_tx(Request::new(SwapTxSignatureRequest {
+                    trade_id: trade_id(),
+                    ..Default::default()
+                }))
+                .await
+                .map(drop),
+            maker
+                .sign_custom_payout_tx(Request::new(CustomPayoutPsbtRequest {
+                    trade_id: trade_id(),
+                    ..Default::default()
+                }))
+                .await
+                .map(drop),
+            maker
+                .close_trade(Request::new(CloseTradeRequest {
+                    trade_id: trade_id(),
+                    ..Default::default()
+                }))
+                .await
+                .map(drop),
+            maker
+                .custom_close_trade(Request::new(CustomCloseTradeRequest {
+                    trade_id: trade_id(),
+                    ..Default::default()
+                }))
+                .await
+                .map(drop),
+            maker
+                .publish_deposit_tx(Request::new(PublishDepositTxRequest {
+                    trade_id: trade_id(),
+                    ..Default::default()
+                }))
+                .await
+                .map(drop),
+        ];
+        for (call, refused) in refused.into_iter().enumerate() {
+            let refused = refused.expect_err("not served");
+            assert_eq!(reason(&refused), Reason::TradeQuarantined, "call {call}");
+        }
+        assert_eq!(
+            status(&maker, "t1").await?,
+            ("unloadable".into(), String::new())
+        );
+        init(&maker, "t2", RoleProto::SellerAsMaker).await?;
+        assert_eq!(locked(&t.maker_wallet).await, reserved);
+        assert_eq!(row()?, before);
         Ok(())
     }
 

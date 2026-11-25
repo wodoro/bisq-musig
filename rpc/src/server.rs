@@ -1056,7 +1056,8 @@ impl musig_server::Musig for MusigImpl {
             self.trades_ready().await?;
             check_trade_id(&request.trade_id)?;
             // A stored trade that is not served: an aborted setup is SETUP_ABORTED (ADR-0009 D4),
-            // an unloadable record TRADE_QUARANTINED.
+            // an unloadable record TRADE_QUARANTINED, and so is every id that the daemon does not
+            // know while a stored one cannot be read.
             if let Some(refused) = self.durable.unavailable(&request.trade_id) {
                 return Err(refused);
             }

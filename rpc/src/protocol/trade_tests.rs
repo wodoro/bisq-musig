@@ -39,6 +39,7 @@ use crate::pb::musigrpc::{
     PartialSignaturesMessage, SwapTxSignatureResponse,
 };
 
+mod malformed_rows;
 pub(crate) mod stale_rows;
 
 type Result<T, E = anyhow::Error> = std::result::Result<T, E>;
@@ -525,6 +526,18 @@ impl Trade {
             buyer_is_maker,
             protocol::timelocks::profile(Network::Regtest),
         )
+    }
+
+    /// [`Self::set_up`] with the coins of the two keychains from `first_keychain` on, which is 0
+    /// there. The ids of the trade follow from `buyer_is_maker` alone.
+    pub(crate) fn set_up_with_coins(buyer_is_maker: bool, first_keychain: u32) -> Result<Self> {
+        let mut trade = Self::with_wallets(buyer_is_maker, |role| {
+            Ok(TestWallet::funded(first_keychain + Trader::keychain(role)))
+        })?;
+        let nonce_shares = trade.exchange_nonce_shares()?;
+        let partial_signatures = trade.exchange_partial_signatures(nonce_shares)?;
+        trade.sign_deposit_txs(partial_signatures)?;
+        Ok(trade)
     }
 
     /// [`Self::set_up`] with each trader's Redirect reserve sized for `bound` receivers.
@@ -1983,7 +1996,12 @@ impl CapturedLog {
         self.0.lock().expect("not poisoned").clone()
     }
 
-    fn append(&self, record: impl FnOnce(&mut dyn tracing::field::Visit)) {
+    /// The fields of one event or span, together, and an event's level after them.
+    fn append(
+        &self,
+        level: Option<tracing::Level>,
+        record: impl FnOnce(&mut dyn tracing::field::Visit),
+    ) {
         struct Fields<'a>(&'a mut String);
         impl tracing::field::Visit for Fields<'_> {
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -1992,6 +2010,9 @@ impl CapturedLog {
         }
         let mut log = self.0.lock().expect("not poisoned");
         record(&mut Fields(&mut log));
+        if let Some(level) = level {
+            let _ = writeln!(log, "level={level}");
+        }
     }
 }
 
@@ -2001,18 +2022,18 @@ impl tracing::Subscriber for CapturedLog {
     }
 
     fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        self.append(|v| span.record(v));
+        self.append(None, |v| span.record(v));
         tracing::span::Id::from_u64(1)
     }
 
     fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
-        self.append(|v| values.record(v));
+        self.append(None, |v| values.record(v));
     }
 
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
-        self.append(|v| event.record(v));
+        self.append(Some(*event.metadata().level()), |v| event.record(v));
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
@@ -2020,11 +2041,10 @@ impl tracing::Subscriber for CapturedLog {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// The ways a 32-byte secret could show up in a log: hex, as in the hex-serialized proto fields,
+/// The ways a secret could show up in a log: hex, as in the hex-serialized proto fields,
 /// base64, as in the base64-serialized proto fields, and byte lists. (The Debug form of a
 /// `Scalar` is a hash of it.)
-fn secret_forms(secret: &Scalar) -> Result<Vec<String>> {
-    let bytes = secret.serialize();
+pub(crate) fn secret_forms(bytes: &[u8]) -> Result<Vec<String>> {
     let hex = bytes.iter().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
         hex
@@ -2166,7 +2186,7 @@ fn leaf_key_secrets_and_full_escrow_keys_appear_in_no_message_or_log() -> Result
         );
         assert!(sent.contains("<redacted>"));
         for (secret, name) in secrets {
-            for form in secret_forms(&secret)? {
+            for form in secret_forms(&secret.serialize())? {
                 assert!(
                     !sent.contains(&form),
                     "{name} in a message ({buyer_is_maker})"
@@ -2181,7 +2201,7 @@ fn leaf_key_secrets_and_full_escrow_keys_appear_in_no_message_or_log() -> Result
         deposit_psbt: secret.serialize().to_vec(),
     })?;
     assert!(
-        secret_forms(&secret)?
+        secret_forms(&secret.serialize())?
             .iter()
             .any(|form| control.contains(form))
     );

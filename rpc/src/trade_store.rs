@@ -3,7 +3,7 @@
 //! Every write is one transaction that is on disk before it returns, as the pragmas of D2 make
 //! SQLite sync each commit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -106,6 +106,18 @@ pub struct StoredTrade {
     pub record: Zeroizing<Vec<u8>>,
 }
 
+/// A row with a value that this daemon never writes, by its first such column. It is left as it is.
+#[derive(Debug, Eq, PartialEq)]
+pub struct UnreadableRow {
+    pub rowid: i64,
+    /// `None` if the trade's id cannot be read either.
+    pub trade_id: Option<String>,
+    pub column: &'static str,
+}
+
+/// A row as far as it can be read. A fault of the whole store is an error of the read instead.
+pub type RowRead<T> = Result<T, UnreadableRow>;
+
 /// The open store. Its connection is used by one caller at a time.
 pub struct TradeStore {
     conn: Mutex<Connection>,
@@ -152,13 +164,12 @@ impl TradeStore {
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Every trade row.
-    pub fn trades(&self) -> Result<Vec<StoredTrade>> {
-        let conn = self.conn();
-        let mut statement =
-            conn.prepare("SELECT trade_id, status, state_seq, record FROM trades")?;
-        let rows = statement.query_map([], raw_trade)?;
-        rows.map(|row| stored_trade(row?)).collect()
+    /// Every trade row. One that cannot be read takes none of the others with it.
+    pub fn trades(&self) -> Result<Vec<RowRead<StoredTrade>>> {
+        self.read_all(
+            "SELECT rowid, trade_id, status, state_seq, record FROM trades",
+            stored_trade,
+        )
     }
 
     /// The row of one trade, if it has one.
@@ -166,12 +177,33 @@ impl TradeStore {
         let row = self
             .conn()
             .query_row(
-                "SELECT trade_id, status, state_seq, record FROM trades WHERE trade_id = ?1",
+                "SELECT rowid, trade_id, status, state_seq, record FROM trades WHERE trade_id = ?1",
                 params![trade_id],
-                raw_trade,
+                stored_trade,
             )
             .optional()?;
-        row.map(stored_trade).transpose()
+        row.transpose()
+            .map_err(|bad| StoreError::MalformedRow(bad.column))
+    }
+
+    /// Every row that `sql` selects, as `map` reads it. A page that does not authenticate fails
+    /// the read.
+    fn read_all<T>(
+        &self,
+        sql: &str,
+        map: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let rows = tx
+            .prepare(sql)?
+            .query_map([], map)?
+            .collect::<rusqlite::Result<_>>()?;
+        // For its page alone: SQLCipher gives a page that does not authenticate as zeros, with the
+        // error at the next page that the same transaction reads, and the last row reads none.
+        tx.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        tx.commit()?;
+        Ok(rows)
     }
 
     /// Writes `row` in one transaction, in place of the row with `state_seq` `expected`, or as a
@@ -296,6 +328,12 @@ impl TradeStore {
         Ok(())
     }
 
+    /// The one text value that `sql` selects.
+    #[cfg(test)]
+    pub(crate) fn text_for_test(&self, sql: &str) -> Result<String> {
+        Ok(self.conn().query_row(sql, [], |row| row.get(0))?)
+    }
+
     /// Lets trade commits succeed again after [`Self::fail_commits`] or [`Self::fail_commits_to`].
     #[cfg(test)]
     pub(crate) fn heal_commits(&self) -> Result<()> {
@@ -306,62 +344,166 @@ impl TradeStore {
         Ok(())
     }
 
-    /// Every outbox entry that decodes, and the trade ids of the rows that do not. Such a row is
+    /// Every outbox entry that loads, and the trades of the rows that do not. Such a row is
     /// logged and left in the table, rather than failing the store, as that would stop every
     /// trade, including the defensive broadcasts of the others.
     fn outbox_entries(&self) -> Result<Restored> {
-        let conn = self.conn();
-        let mut statement = conn.prepare("SELECT txid, trade_id, entry FROM outbox")?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, Vec<u8>>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
         let mut restored = Restored::default();
-        for row in rows {
-            let (txid, trade_id, bytes) = row?;
-            match outbox_entry_of(&bytes) {
-                Ok(entry) => restored.entries.push(entry),
-                Err(e) => {
-                    tracing::error!(
-                        trade_id,
-                        txid = txid.to_lower_hex_string(),
-                        error = %e,
-                        "An outbox entry does not load: it is not sent."
-                    );
-                    restored.damaged.push(trade_id);
+        let mut unloaded = vec![];
+        for row in self.read_all(
+            "SELECT rowid, txid, trade_id, entry FROM outbox",
+            stored_entry,
+        )? {
+            match row {
+                Ok(StoredEntry {
+                    mut entry,
+                    misfiled,
+                }) => {
+                    if let Some(Misfiled { rowid, trade_id }) = misfiled {
+                        // The driver of a trade reads the entries of its id only. Which of the
+                        // two ids was damaged is told only if one of them is no stored trade's.
+                        if let Some(id) = trade_id {
+                            if self.has_trade(&id)? && !self.has_trade(&entry.trade_id)? {
+                                entry.trade_id = id;
+                            }
+                        }
+                        tracing::error!(
+                            trade_id = entry.trade_id,
+                            txid = %entry.txid(),
+                            rowid,
+                            "An outbox row and its entry name two trades: the tx is sent."
+                        );
+                        restored.misfiled = true;
+                    }
+                    restored.entries.push(entry);
+                }
+                Err(row) => unloaded.push(row),
+            }
+        }
+        let loaded: BTreeSet<_> = restored.entries.iter().map(OutboxEntry::txid).collect();
+        for row in unloaded {
+            let queued_anew = row.set_aside_for.is_some_and(|txid| loaded.contains(&txid));
+            tracing::error!(
+                trade_ids = ?row.trade_ids(),
+                txid = row
+                    .entry
+                    .as_ref()
+                    .map(|(_, txid)| tracing::field::display(txid)),
+                rowid = row.rowid,
+                column = row.column,
+                queued_anew,
+                "An outbox entry does not load: it is not sent."
+            );
+            let mut trades = vec![];
+            // Once the tx that was queued over it has left, a row that holds another one says
+            // only that the other's trade misses that: its own trade misses nothing.
+            if row.set_aside_for.is_none() || queued_anew || row.entry.is_none() {
+                trades.push((row.trade_id, queued_anew));
+            }
+            trades.extend(
+                row.entry
+                    .map(|(id, txid)| (Some(id), loaded.contains(&txid))),
+            );
+            for (trade, is_queued) in trades {
+                if is_queued {
+                    restored.set_aside.insert(trade);
+                } else {
+                    restored.damaged.insert(trade);
                 }
             }
         }
         Ok(restored)
     }
 
+    /// Whether there is a row of this trade id, readable or not.
+    fn has_trade(&self, trade_id: &str) -> Result<bool> {
+        let found = self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM trades WHERE trade_id = ?1)",
+            params![trade_id],
+            |row| row.get(0),
+        )?;
+        Ok(found)
+    }
+
     fn put_outbox(&self, entry: &OutboxEntry) -> Result<()> {
+        blocking(|| self.write_outbox(entry))
+    }
+
+    fn write_outbox(&self, entry: &OutboxEntry) -> Result<()> {
         let record = outbox_record(entry)?.encode_to_vec();
-        blocking(|| {
-            self.conn().execute(
-                "INSERT OR REPLACE INTO outbox (txid, trade_id, entry) VALUES (?1, ?2, ?3)",
-                params![
-                    entry.txid().to_byte_array().as_slice(),
-                    entry.trade_id,
-                    record,
-                ],
-            )
-        })?;
+        let txid = entry.txid().to_byte_array();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        set_aside(&tx, &txid)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO outbox (txid, trade_id, entry) VALUES (?1, ?2, ?3)",
+            params![txid.as_slice(), entry.trade_id, record],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
+    /// Deletes the row of `txid`, with those that were set aside for it and do not decode. One that
+    /// holds another tx is all that says that the trade of that one misses it.
     fn remove_outbox(&self, txid: Txid) -> Result<()> {
-        blocking(|| {
-            self.conn().execute(
-                "DELETE FROM outbox WHERE txid = ?1",
-                params![txid.to_byte_array().as_slice()],
-            )
-        })?;
+        blocking(|| self.delete_outbox(&txid.to_byte_array()))
+    }
+
+    fn delete_outbox(&self, txid: &[u8; 32]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let set_aside = tx
+            .prepare(
+                "SELECT rowid, txid, trade_id, entry FROM outbox WHERE txid > ?1 AND txid < ?2",
+            )?
+            .query_map(params![txid.as_slice(), set_aside_end(txid)], stored_entry)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute(
+            "DELETE FROM outbox WHERE txid = ?1",
+            params![txid.as_slice()],
+        )?;
+        for row in set_aside.into_iter().filter_map(Result::err) {
+            if row.entry.is_none() {
+                tx.execute("DELETE FROM outbox WHERE rowid = ?1", params![row.rowid])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
+}
+
+/// Moves a row under `txid` that does not load to a key that is no txid and begins with this one.
+/// It is all that says, at a later start, that a tx which is not known may spend coins of its
+/// trade: no lock and no hold may end for it.
+fn set_aside(conn: &Connection, txid: &[u8; 32]) -> Result<()> {
+    let row = conn
+        .query_row(
+            "SELECT rowid, txid, trade_id, entry FROM outbox WHERE txid = ?1",
+            params![txid.as_slice()],
+            stored_entry,
+        )
+        .optional()?;
+    let Some(Err(row)) = row else {
+        return Ok(());
+    };
+    let longest: usize = conn.query_row(
+        "SELECT max(length(txid)) FROM outbox WHERE txid >= ?1 AND txid < ?2",
+        params![txid.as_slice(), set_aside_end(txid)],
+        |row| row.get(0),
+    )?;
+    let mut key = txid.to_vec();
+    key.resize(longest + 1, 0);
+    conn.execute(
+        "UPDATE outbox SET txid = ?2 WHERE rowid = ?1",
+        params![row.rowid, key],
+    )?;
+    Ok(())
+}
+
+/// The key after the last that [`set_aside`] gives a row for `txid`. A range takes the pages of
+/// its own keys only, where a term over the column takes those of every key.
+fn set_aside_end(txid: &[u8; 32]) -> Vec<u8> {
+    [&txid[..], &[1]].concat()
 }
 
 /// Runs store work that waits for the disk, so that it holds up no other task of the async
@@ -377,24 +519,106 @@ pub(crate) fn blocking<T>(write: impl FnOnce() -> T) -> T {
     }
 }
 
-type RawTrade = (String, String, i64, Zeroizing<Vec<u8>>);
-
-fn raw_trade(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTrade> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        Zeroizing::new(row.get::<_, Vec<u8>>(3)?),
-    ))
+fn stored_trade(row: &rusqlite::Row<'_>) -> rusqlite::Result<RowRead<StoredTrade>> {
+    let rowid = row.get(0)?;
+    let trade_id = text(row, 1)?;
+    let status = text(row, 2)?.as_deref().and_then(RowStatus::of);
+    let state_seq = row.get_ref(3)?.as_i64().ok();
+    let state_seq = state_seq.and_then(|seq| u64::try_from(seq).ok());
+    let record = row.get_ref(4)?.as_blob().ok();
+    let record = record.map(|bytes| Zeroizing::new(bytes.to_vec()));
+    Ok(match (trade_id, status, state_seq, record) {
+        (Some(trade_id), Some(status), Some(state_seq), Some(record)) => Ok(StoredTrade {
+            trade_id,
+            status,
+            state_seq,
+            record,
+        }),
+        (trade_id, status, state_seq, _) => Err(UnreadableRow {
+            rowid,
+            column: match (&trade_id, status, state_seq) {
+                (None, ..) => "trade_id",
+                (_, None, _) => "status",
+                (.., None) => "state_seq",
+                _ => "record",
+            },
+            trade_id,
+        }),
+    })
 }
 
-fn stored_trade((trade_id, status, state_seq, record): RawTrade) -> Result<StoredTrade> {
-    Ok(StoredTrade {
-        trade_id,
-        status: RowStatus::of(&status).ok_or(StoreError::MalformedRow("status"))?,
-        state_seq: u64::try_from(state_seq).map_err(|_| StoreError::MalformedRow("state_seq"))?,
-        record,
+/// An outbox entry as read.
+struct StoredEntry {
+    entry: OutboxEntry,
+    misfiled: Option<Misfiled>,
+}
+
+/// The row of an entry that names another trade.
+struct Misfiled {
+    rowid: i64,
+    trade_id: Option<String>,
+}
+
+/// An outbox row whose tx is not sent. It is left as it is.
+struct UnloadedEntry {
+    rowid: i64,
+    /// That of the row. It and that of the entry may miss their tx: which of the two was damaged
+    /// is not known.
+    trade_id: Option<String>,
+    /// The trade and the txid of the entry if it decodes; the row's are never taken for them.
+    entry: Option<(String, Txid)>,
+    /// The tx that was queued anew over the row, see [`set_aside`].
+    set_aside_for: Option<Txid>,
+    column: &'static str,
+}
+
+impl UnloadedEntry {
+    /// The trades that the row names, `None` for an id that cannot be read.
+    fn trade_ids(&self) -> BTreeSet<Option<&str>> {
+        let mut ids = BTreeSet::from([self.trade_id.as_deref()]);
+        ids.extend(self.entry.as_ref().map(|(id, _)| Some(id.as_str())));
+        ids
+    }
+}
+
+/// The outbox entry of a row, which is kept under its txid: one under another txid could not be
+/// removed, and would be sent again after each restart. The row's trade id withholds no tx.
+fn stored_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredEntry, UnloadedEntry>> {
+    let rowid = row.get(0)?;
+    let txid = row.get_ref(1)?.as_blob().ok();
+    let set_aside_for = txid.and_then(|key| match key.split_at_checked(Txid::LEN) {
+        Some((txid, [_, ..])) => Txid::from_slice(txid).ok(),
+        _ => None,
+    });
+    let trade_id = text(row, 2)?;
+    let entry = row.get_ref(3)?.as_blob().ok();
+    let Some(entry) = entry.and_then(|bytes| outbox_entry_of(bytes).ok()) else {
+        return Ok(Err(UnloadedEntry {
+            rowid,
+            trade_id,
+            entry: None,
+            set_aside_for,
+            column: "entry",
+        }));
+    };
+    Ok(if txid == Some(entry.txid().as_byte_array()) {
+        let misfiled =
+            (trade_id.as_ref() != Some(&entry.trade_id)).then_some(Misfiled { rowid, trade_id });
+        Ok(StoredEntry { entry, misfiled })
+    } else {
+        Err(UnloadedEntry {
+            rowid,
+            trade_id,
+            entry: Some((entry.trade_id.clone(), entry.txid())),
+            set_aside_for,
+            column: "txid",
+        })
     })
+}
+
+/// The text in column `index`, `None` for a value that is none.
+fn text(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
+    Ok(row.get_ref(index)?.as_str().ok().map(str::to_owned))
 }
 
 fn sql_seq(state_seq: u64) -> Result<i64> {
@@ -543,8 +767,21 @@ fn outbox_entry_of(bytes: &[u8]) -> Result<OutboxEntry> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Restored {
     pub entries: Vec<OutboxEntry>,
-    /// The trades of the entries that do not load, which are not sent.
-    pub damaged: Vec<String>,
+    /// The trades that may miss an entry that does not load, which is not sent; `None` for one
+    /// that cannot be told.
+    pub damaged: BTreeSet<Option<String>>,
+    /// The trades of such entries whose tx is queued from another row: none is missing, but the
+    /// entry that does not load may spend other coins.
+    pub set_aside: BTreeSet<Option<String>>,
+    /// Whether an entry was read from a row that names another trade.
+    pub misfiled: bool,
+}
+
+impl Restored {
+    /// Whether every entry loaded, from a row with its trade id.
+    pub fn all_loaded(&self) -> bool {
+        self.damaged.is_empty() && self.set_aside.is_empty() && !self.misfiled
+    }
 }
 
 /// The engine's [`Outbox`] over the trade store (ADR-0005 D8): a put is durable before it
@@ -778,12 +1015,49 @@ mod tests {
         let store = TradeStore::open(dir.path(), &KEY)?;
         let trades = store.trades()?;
         assert_eq!(trades.len(), 1);
-        assert_eq!(
-            (trades[0].trade_id.as_str(), trades[0].state_seq),
-            ("t1", 1)
-        );
-        assert_eq!(trades[0].status, RowStatus::Live);
-        assert_eq!(&**trades[0].record, b"record one");
+        let trade = trades[0].as_ref().expect("readable");
+        assert_eq!((trade.trade_id.as_str(), trade.state_seq), ("t1", 1));
+        assert_eq!(trade.status, RowStatus::Live);
+        assert_eq!(&**trade.record, b"record one");
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_row_is_named_and_takes_no_other_row_with_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = TradeStore::open(dir.path(), &KEY)?;
+        store.commit(&row("t1", 1, b"one"), None)?;
+        for (trade_id, damage, column) in [
+            (None, "trade_id = x'ff'", "trade_id"),
+            (None, "trade_id = CAST(x'ff' AS TEXT)", "trade_id"),
+            (Some("t2"), "status = 'x'", "status"),
+            (Some("t2"), "state_seq = -1", "state_seq"),
+            (Some("t2"), "record = 'x'", "record"),
+            (Some("t2"), "record = 1, state_seq = 'x'", "state_seq"),
+            (Some("t2"), "state_seq = 'x', status = 1", "status"),
+            (None, "status = 1, trade_id = x''", "trade_id"),
+        ] {
+            store.commit(&row("t2", 1, b"a secret"), None)?;
+            store.execute_for_test(&format!("UPDATE trades SET {damage} WHERE trade_id = 't2'"))?;
+            let mut trades = store.trades()?;
+            assert_eq!(trades.len(), 2, "{damage}");
+            let bad = trades.pop().and_then(Result::err).expect("unreadable");
+            let expected = UnreadableRow {
+                rowid: 2,
+                trade_id: trade_id.map(str::to_owned),
+                column,
+            };
+            assert_eq!(bad, expected, "{damage}");
+            let good = trades.pop().and_then(Result::ok).expect("readable");
+            assert_eq!((&*good.trade_id, &**good.record), ("t1", &b"one"[..]));
+            if trade_id.is_some() {
+                assert!(
+                    matches!(store.trade("t2"), Err(StoreError::MalformedRow(c)) if c == column),
+                    "{damage}"
+                );
+            }
+            store.execute_for_test("DELETE FROM trades WHERE rowid = 2")?;
+        }
         Ok(())
     }
 
@@ -899,7 +1173,8 @@ mod tests {
         }
         let trades = second.trades()?;
         assert_eq!(trades.len(), 1);
-        assert_eq!((trades[0].state_seq, &**trades[0].record), (2, &b"two"[..]));
+        let trade = trades[0].as_ref().expect("readable");
+        assert_eq!((trade.state_seq, &**trade.record), (2, &b"two"[..]));
         Ok(())
     }
 
@@ -981,7 +1256,10 @@ mod tests {
         store.attach_for_test(&entry("SellerAsMaker-trade-id", 7))?;
         let decrypted = store.trades()?;
         assert!(
-            contains(&decrypted[0].record, &needles[2]),
+            contains(
+                &decrypted[0].as_ref().expect("readable").record,
+                &needles[2]
+            ),
             "decrypted, it is there"
         );
         drop(store);
@@ -1062,6 +1340,162 @@ mod tests {
     }
 
     #[test]
+    fn a_put_keeps_the_row_that_it_cannot_read_until_its_tx_leaves() -> Result<()> {
+        // In place of it the row's fault would be forgotten at the next start, and with it that
+        // coins of the row's trade may be spent.
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(TradeStore::open(dir.path(), &KEY)?);
+        let outbox = StoreOutbox::default();
+        outbox.attach(Arc::clone(&store))?;
+        let (first, second) = (entry("t1", 1), entry("t2", 2));
+        outbox.put(first.clone())?;
+        outbox.put(second.clone())?;
+        let damage = "UPDATE outbox SET entry = x'ff' WHERE trade_id = 't1'";
+        let rows = "SELECT group_concat(trade_id || ' ' || (entry = x'ff'), ', ') FROM \
+                    (SELECT * FROM outbox ORDER BY trade_id, entry = x'ff')";
+        let of = |id: &str| BTreeSet::from([Some(id.to_owned())]);
+        let none = BTreeSet::new();
+
+        // Twice, as the new row may be damaged as well.
+        for kept in 1..=2 {
+            store.execute_for_test(damage)?;
+            let outbox = StoreOutbox::default();
+            let restored = outbox.attach(Arc::clone(&store))?;
+            assert_eq!(restored.entries, std::slice::from_ref(&second));
+            assert_eq!(
+                (restored.damaged, restored.set_aside),
+                (of("t1"), none.clone())
+            );
+            for _ in 0..2 {
+                outbox.put(first.clone())?;
+            }
+            let mut left = vec!["t1 0"];
+            left.extend(vec!["t1 1"; kept]);
+            left.push("t2 0");
+            assert_eq!(store.text_for_test(rows)?, left.join(", "));
+
+            let mut restored = StoreOutbox::default().attach(Arc::clone(&store))?;
+            restored.entries.sort_by(|a, b| a.trade_id.cmp(&b.trade_id));
+            assert_eq!(restored.entries, [first.clone(), second.clone()]);
+            assert_eq!(
+                (restored.damaged, restored.set_aside),
+                (none.clone(), of("t1"))
+            );
+        }
+        outbox.remove(first.txid());
+        assert_eq!(store.text_for_test(rows)?, "t2 0");
+
+        // Left without its tx, as by a daemon that deletes the one row of a txid.
+        outbox.put(first.clone())?;
+        store.execute_for_test(damage)?;
+        outbox.put(first)?;
+        store.execute_for_test("DELETE FROM outbox WHERE trade_id = 't1' AND entry <> x'ff'")?;
+        let restored = StoreOutbox::default().attach(store)?;
+        assert_eq!((restored.damaged, restored.set_aside), (of("t1"), none));
+        Ok(())
+    }
+
+    #[test]
+    fn a_row_that_a_put_moved_outlives_its_tx_if_it_holds_another() -> Result<()> {
+        // It is all that says, then, that the trade of that tx misses it.
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(TradeStore::open(dir.path(), &KEY)?);
+        let outbox = StoreOutbox::default();
+        outbox.attach(Arc::clone(&store))?;
+        let (first, second) = (entry("t1", 1), entry("t2", 2));
+        outbox.put(first.clone())?;
+        outbox.put(second)?;
+        store.execute_for_test(
+            "UPDATE outbox SET entry = (SELECT entry FROM outbox WHERE trade_id = 't2') WHERE \
+             trade_id = 't1'; DELETE FROM outbox WHERE trade_id = 't2'",
+        )?;
+        let start = |entries: &[OutboxEntry], damaged: &[&str], set_aside: &[&str]| {
+            let restored = StoreOutbox::default().attach(Arc::clone(&store))?;
+            let of = |ids: &[&str]| ids.iter().map(|id| Some((*id).to_owned())).collect();
+            let expected = Restored {
+                entries: entries.to_vec(),
+                damaged: of(damaged),
+                set_aside: of(set_aside),
+                misfiled: false,
+            };
+            assert_eq!(restored, expected);
+            anyhow::Ok(())
+        };
+        let first = [first];
+        start(&[], &["t1", "t2"], &[])?;
+        for _ in 0..2 {
+            // The coins of the row's own trade may be spent as long as its tx may be out.
+            outbox.put(first[0].clone())?;
+            start(&first, &["t2"], &["t1"])?;
+            outbox.remove(first[0].txid());
+            start(&[], &["t2"], &[])?;
+        }
+        // The one that does not decode leaves from beside it.
+        outbox.put(first[0].clone())?;
+        store.execute_for_test("UPDATE outbox SET entry = x'ff' WHERE length(txid) = 32")?;
+        start(&[], &["t1", "t2"], &[])?;
+        outbox.put(first[0].clone())?;
+        let lengths = "SELECT group_concat(length(txid)) FROM (SELECT * FROM outbox ORDER BY txid)";
+        assert_eq!(store.text_for_test(lengths)?, "32,33,34");
+        start(&first, &["t2"], &["t1"])?;
+        outbox.remove(first[0].txid());
+        assert_eq!(store.text_for_test(lengths)?, "33");
+        start(&[], &["t2"], &[])
+    }
+
+    #[test]
+    fn a_damaged_page_of_other_queue_rows_stops_no_write() -> Result<()> {
+        // A removal and a put read the pages on the way to their own rows only.
+        const ROWS: usize = 1_000;
+        let dir = tempfile::tempdir()?;
+        let store = TradeStore::open(dir.path(), &KEY)?;
+        {
+            // In one transaction, as each waits for the disk. A put moves a row that cannot be
+            // read.
+            let mut conn = store.conn();
+            let tx = conn.transaction()?;
+            for value in 0..ROWS {
+                let txid = entry("t1", u64::try_from(value)?).txid().to_byte_array();
+                tx.execute(
+                    "INSERT INTO outbox (txid, trade_id, entry) VALUES (?1, 't1', x'ff')",
+                    params![txid.as_slice()],
+                )?;
+            }
+            tx.commit()?;
+        }
+        drop(store);
+        let file = fs::read(dir.path().join(STORE_FILE))?;
+        let page_size = 4096;
+        let pages = file.len() / page_size;
+        assert!(pages > 12, "{pages} pages");
+
+        let (mut none_removed, mut none_put) = (vec![], vec![]);
+        for page in 1..pages {
+            let dir = tempfile::tempdir()?;
+            let mut damaged = file.clone();
+            damaged[page * page_size + page_size / 2] ^= 1;
+            fs::write(dir.path().join(STORE_FILE), damaged)?;
+            let store = TradeStore::open(dir.path(), &KEY)?;
+            let all_fail = |write: &dyn Fn(OutboxEntry) -> super::Result<()>, from: u64| {
+                (from..)
+                    .step_by(ROWS / 6)
+                    .take(6)
+                    .all(|value| write(entry("t1", value)).is_err())
+            };
+            if all_fail(&|entry| store.remove_outbox(entry.txid()), 0) {
+                none_removed.push(page);
+            }
+            if all_fail(&|entry| store.put_outbox(&entry), 1) {
+                none_put.push(page);
+            }
+        }
+        // The roots of the table and of its index, and for a put the last page of the table.
+        assert!(none_removed.len() <= 2, "{none_removed:?} of {pages}");
+        assert!(none_put.len() <= 3, "{none_put:?} of {pages}");
+        Ok(())
+    }
+
+    #[test]
     fn a_damaged_outbox_row_is_skipped_and_kept() -> Result<()> {
         // A row that does not decode leaves the store and the other entries usable, is named by
         // its trade, and stays in the table for inspection.
@@ -1077,7 +1511,9 @@ mod tests {
             outbox.attach(Arc::new(store))?,
             Restored {
                 entries: vec![entry("t1", 1)],
-                damaged: vec!["t2".to_owned()],
+                damaged: [Some("t2".to_owned())].into(),
+                set_aside: BTreeSet::new(),
+                misfiled: false,
             }
         );
         drop(outbox);
