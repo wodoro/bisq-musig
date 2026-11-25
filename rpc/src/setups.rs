@@ -9,26 +9,27 @@
 //! the trade's lock (`SETUP_ABORTED`), before it signs or locks anything. The abort marks the
 //! trade before it writes the row, so this holds also when that write fails; the setup then keeps
 //! its model and coins until a repeat writes the abort (or a restart aborts the row).
+//!
+//! An abort waits for the wallet as a step does, until a deadline. One refused there has done
+//! none of this: the setup goes on as if it had not been called.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use bdk_wallet::bitcoin::OutPoint;
 use protocol::state::TradeState;
-use tokio::runtime::Handle;
 use tokio::time::MissedTickBehavior;
 use tonic::Status;
 use tracing::{debug, error, info, warn};
 
-use crate::bmp_wallet_service::status_from;
 use crate::durable_trades::{DurableTrades, Released, Unavailable};
 use crate::error::{self, Reason};
 use crate::pb::musigrpc::AbortTradeSetupResponse;
 use crate::protocol::{TradeModelMemoryStore, TradeModelStore as _};
 use crate::replay::StepStore;
-use crate::server::{lock_trade_model, trade_not_found};
-use crate::trade_wallet::TradeWallet;
+use crate::server::{WaitLimit, lock_trade_model, trade_not_found};
+use crate::trade_wallet::{TradeWallet, WaitDeadline, lock_by};
 
 /// ADR-0002 D2: a setup that its own `SignDepositTx` has not committed this long after its
 /// `InitTrade` is aborted, and its coins released.
@@ -135,14 +136,16 @@ pub(crate) struct SetupAbort {
     pub(crate) steps: Arc<StepStore>,
     pub(crate) starts: Arc<SetupStarts>,
     pub(crate) wallet: Arc<dyn TradeWallet>,
+    pub(crate) wait_limit: WaitLimit,
 }
 
 impl SetupAbort {
     /// Aborts the setup `trade_id` unless its `SignDepositTx` committed (`TRADE_COMMITTED`), and
-    /// releases its coins; for one aborted before, takes up what is still pending. Blocks on the
-    /// wallet lock, so it runs on the blocking pool.
-    pub(crate) fn abort(&self, trade_id: &str) -> Result<Aborted, Status> {
-        let outcome = self.abort_setup(trade_id);
+    /// releases its coins; for one aborted before, takes up what is still pending. Waits for the
+    /// wallet until `deadline`: an abort refused then changed nothing and says nothing of the
+    /// trade. It blocks, so it runs on the blocking pool.
+    pub(crate) fn abort(&self, trade_id: &str, deadline: WaitDeadline) -> Result<Aborted, Status> {
+        let outcome = self.abort_setup(trade_id, deadline);
         // SETUP_TTL no longer applies to a setup that ended, one committed, or one never known.
         let ended = match &outcome {
             Ok(_) => true,
@@ -159,7 +162,7 @@ impl SetupAbort {
         outcome
     }
 
-    fn abort_setup(&self, trade_id: &str) -> Result<Aborted, Status> {
+    fn abort_setup(&self, trade_id: &str, deadline: WaitDeadline) -> Result<Aborted, Status> {
         // Looked up first, so that an unknown trade fails without waiting for the wallet.
         let kind = self.durable.unavailable_kind(trade_id);
         if kind == Some(Unavailable::Unloadable)
@@ -170,9 +173,7 @@ impl SetupAbort {
                 .unavailable(trade_id)
                 .unwrap_or_else(|| trade_not_found(trade_id)));
         }
-        let mut wallet = Handle::current()
-            .block_on(self.wallet.lock())
-            .map_err(|e| status_from(&e))?;
+        let mut wallet = lock_by(&*self.wallet, deadline, Some(trade_id))?;
         // Looked up under the wallet lock, which every abort takes. Only a completed abort drops
         // the model: one still here with the abort mark is a setup whose abort write failed.
         let model = match self.models.get_trade_model(trade_id) {
@@ -232,13 +233,18 @@ impl SetupAbort {
     }
 
     /// Aborts every setup of this run whose `SETUP_TTL` ended at `now`, and retries the releases
-    /// that are not complete. Blocks on the wallet lock, so it runs on the blocking pool.
+    /// that are not complete. It waits for the wallet, with one deadline for all it does, and
+    /// ends at the first wait that reaches it; the next sweep goes on. It blocks, so it runs on
+    /// the blocking pool.
     pub(crate) fn sweep(&self, now: SystemTime) {
+        let deadline = self.wait_limit.after(Instant::now());
         for trade_id in self.starts.expired(now) {
-            match self.abort(&trade_id) {
+            match self.abort(&trade_id, deadline) {
                 Ok(aborted) if !aborted.already => {
                     info!(trade_id, "Trade setup aborted at SETUP_TTL.");
                 }
+                // Logged with the wait: the wallet is as busy for the rest.
+                Err(e) if is_busy(&e) => return,
                 Err(e) if self.starts.is_started(&trade_id) => {
                     warn!(trade_id, error = %e.message(), "An expired trade setup is not aborted yet; the next sweep tries again.");
                 }
@@ -250,9 +256,9 @@ impl SetupAbort {
         if !self.durable.has_pending_releases() {
             return;
         }
-        match Handle::current().block_on(self.wallet.lock()) {
+        match lock_by(&*self.wallet, deadline, None) {
             Ok(mut wallet) => self.durable.retry_releases(&mut *wallet, &self.models),
-            Err(e) => debug!(error = %e, "No release retried while the wallet is not open."),
+            Err(e) => debug!(error = %e.message(), "No release retried without the wallet."),
         }
     }
 
@@ -280,20 +286,32 @@ impl SetupAbort {
     }
 }
 
+/// Whether an abort was refused as the wallet stayed busy.
+fn is_busy(status: &Status) -> bool {
+    error::detail(status).is_some_and(|d| d.reason() == Reason::DaemonNotReady)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::future::Future;
     use std::path::Path;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use bdk_wallet::bitcoin::Amount;
+    use bdk_wallet::bitcoin::hashes::{Hash as _, sha256};
+    use bdk_wallet::bitcoin::{Amount, FeeRate};
+    use chain::observe::BoxFuture;
+    use tokio::sync::Notify;
     use tonic::Request;
+    use wallet::protocol_wallet_api::ProtocolWalletApi as _;
 
     use super::*;
+    use crate::chain_engine::ChainEngine;
     use crate::durable_trades::setup_record;
     use crate::durable_trades::tests::StoreWallet;
-    use crate::error::detail;
+    use crate::error::{Outcome, detail};
+    use crate::fee_estimate::{FeeEstimator, FeeSource};
     use crate::pb::musigrpc::musig_server::Musig as _;
     use crate::pb::musigrpc::{
         AbortTradeSetupRequest, CloseTradeRequest, CustomCloseTradeRequest,
@@ -302,9 +320,10 @@ mod tests {
         PubKeySharesResponse, PublishDepositTxRequest, ReceiverAddressAndAmount, Role as RoleProto,
         SwapTxSignatureRequest,
     };
+    use crate::protocol::TradeModel;
     use crate::protocol::trade_tests::{FEE_RATE, TestWallet, receivers};
-    use crate::server::{MAX_TRADE_ID_LEN, MusigImpl, SETUP_SWEEP_PERIOD};
-    use crate::trade_store::{RowStatus, TradeRow, TradeStore};
+    use crate::server::{MAX_TRADE_ID_LEN, MusigImpl, SETUP_SWEEP_PERIOD, WALLET_STEP_WAIT_LIMIT};
+    use crate::trade_store::{RowStatus, StoreOutbox, TradeRow, TradeStore};
 
     type Result<T, E = anyhow::Error> = std::result::Result<T, E>;
 
@@ -334,10 +353,16 @@ mod tests {
 
         /// As [`Traders::new`], with the maker's `SETUP_TTL` on `clock`.
         fn with_clock(dir: Option<&Path>, clock: WallClock) -> Self {
+            Self::with_wait_limit(dir, clock, WALLET_STEP_WAIT_LIMIT)
+        }
+
+        /// As [`Traders::with_clock`], with `limit` for the maker's waits for its wallet.
+        fn with_wait_limit(dir: Option<&Path>, clock: WallClock, limit: Duration) -> Self {
             let maker_wallet = Arc::new(StoreWallet::new(TestWallet::funded(1)));
             let taker_wallet = Arc::new(StoreWallet::new(TestWallet::funded(0)));
+            let maker = daemon(&maker_wallet, dir).with_wall_clock(clock);
             Self {
-                maker: Arc::new(daemon(&maker_wallet, dir).with_wall_clock(clock)),
+                maker: Arc::new(maker.with_wait_limit(limit)),
                 taker: Arc::new(daemon(&taker_wallet, None)),
                 maker_wallet,
             }
@@ -361,6 +386,15 @@ mod tests {
         /// The setup up to the maker's `SignDepositTx`, whose request it returns.
         async fn to_signing(&self, trade_id: &str) -> Result<DepositTxSignatureRequest> {
             let reserved = self.reserve(trade_id).await?;
+            self.signing_request(trade_id, &reserved).await
+        }
+
+        /// The rest of the setup `reserved`, up to the request of the maker's `SignDepositTx`.
+        async fn signing_request(
+            &self,
+            trade_id: &str,
+            reserved: &Reserved,
+        ) -> Result<DepositTxSignatureRequest> {
             let taker_nonces = self
                 .taker
                 .get_nonce_shares(nonce_request(trade_id, &reserved.maker_keys))
@@ -977,6 +1011,402 @@ mod tests {
         Ok(())
     }
 
+    /// A limit of the wait for the wallet that a test can wait for.
+    const SHORT_WAIT: Duration = Duration::from_millis(200);
+
+    /// The refusal of `call`, which must end while the wallet is busy.
+    async fn refused<T: std::fmt::Debug>(
+        call: impl Future<Output = Result<T, Status>>,
+    ) -> Result<Status> {
+        let outcome = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .map_err(|_| anyhow::anyhow!("the wait never ends"))?;
+        let refused = outcome.expect_err("the wallet is busy");
+        let detail = detail(&refused).expect("a detail");
+        assert_eq!(
+            (detail.reason(), detail.outcome()),
+            (Reason::DaemonNotReady, Outcome::NotAppliedRetryable),
+            "{refused}"
+        );
+        Ok(refused)
+    }
+
+    /// As [`refused`], of a call that waited [`SHORT_WAIT`] for the wallet itself.
+    async fn refused_as_busy<T: std::fmt::Debug>(
+        call: impl Future<Output = Result<T, Status>>,
+    ) -> Result<()> {
+        assert_eq!(
+            refused(call).await?.message(),
+            "the wallet is busy with another operation and the call arrived at least 0.2 s ago; \
+             nothing was done"
+        );
+        Ok(())
+    }
+
+    /// Holds the lock of a trade until the returned sender is dropped.
+    async fn hold(model: Arc<Mutex<TradeModel>>) -> Result<std::sync::mpsc::Sender<()>> {
+        let (release, released) = std::sync::mpsc::channel();
+        let (started, start) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _held = model.lock();
+            started.send(()).expect("a test that waits");
+            released.recv().expect_err("no message");
+        });
+        start.await?;
+        Ok(release)
+    }
+
+    /// What a refused call leaves as it was of the trade `t1`: its model (as a hash, as it holds
+    /// secrets), stored row, abort mark and start, the completed steps, and the wallet's locked
+    /// coins.
+    fn kept(
+        maker: &MusigImpl,
+        dir: &Path,
+        wallet: &TestWallet,
+    ) -> Result<impl PartialEq + std::fmt::Debug + use<>> {
+        let abort = maker.setup_abort()?;
+        let model = abort.models.get_trade_model("t1").map(|model| {
+            let model = model.lock().expect("no step panicked");
+            sha256::Hash::hash(&model.encode_record())
+        });
+        let row = TradeStore::open(dir, &STORE_KEY)?.trade("t1")?;
+        Ok((
+            model,
+            row.map(|row| (row.status, row.state_seq, sha256::Hash::hash(&row.record))),
+            abort.durable.unavailable_kind("t1").is_none(),
+            abort.starts.is_started("t1"),
+            abort.steps.completed(),
+            wallet.list_locked_utxos(),
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wallet_step_of_a_setup_is_refused_at_the_wait_limit_and_changes_nothing()
+    -> Result<()> {
+        // INV-0009-42 for the steps of a setup; once the wallet is free, the same request is a
+        // first call, and its repeat a replay.
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let t = Traders::with_wait_limit(Some(dir), WallClock::default(), SHORT_WAIT);
+        init(&t.maker, "t0", RoleProto::SellerAsMaker).await?;
+        let taker_keys = init(&t.taker, "t1", RoleProto::BuyerAsTaker).await?;
+
+        let init_request = || {
+            Request::new(PubKeySharesRequest {
+                trade_id: "t1".to_owned(),
+                my_role: RoleProto::SellerAsMaker.into(),
+                fee_rate_negotiation: None,
+            })
+        };
+        let held = t.maker_wallet.test_wallet().await;
+        let before = kept(&t.maker, dir, &held)?;
+        refused_as_busy(t.maker.init_trade(init_request())).await?;
+        assert_eq!(kept(&t.maker, dir, &held)?, before);
+        drop(held);
+        let maker_keys = t.maker.init_trade(init_request()).await?.into_inner();
+        let replayed = t.maker.init_trade(init_request()).await?.into_inner();
+        assert_eq!(replayed, maker_keys);
+
+        let nonces = || nonce_request("t1", &taker_keys);
+        let held = t.maker_wallet.test_wallet().await;
+        let before = kept(&t.maker, dir, &held)?;
+        refused_as_busy(t.maker.get_nonce_shares(nonces())).await?;
+        assert_eq!(kept(&t.maker, dir, &held)?, before);
+        drop(held);
+        let maker_nonces = t.maker.get_nonce_shares(nonces()).await?.into_inner();
+        let replayed = t.maker.get_nonce_shares(nonces()).await?.into_inner();
+        assert_eq!(replayed, maker_nonces);
+        assert!(!t.locked().await.is_empty());
+
+        let reserved = Reserved {
+            maker_keys,
+            maker_nonces,
+        };
+        let sign = t.signing_request("t1", &reserved).await?;
+        let sign = || Request::new(sign.clone());
+        let held = t.maker_wallet.test_wallet().await;
+        let before = kept(&t.maker, dir, &held)?;
+        refused_as_busy(t.maker.sign_deposit_tx(sign())).await?;
+        assert_eq!(kept(&t.maker, dir, &held)?, before);
+        // An abort refused at the limit is no word on the setup either.
+        refused_as_busy(abort(&t.maker, "t1")).await?;
+        assert_eq!(kept(&t.maker, dir, &held)?, before);
+        drop(held);
+        let signed = t.maker.sign_deposit_tx(sign()).await?.into_inner();
+        let replayed = t.maker.sign_deposit_tx(sign()).await?.into_inner();
+        assert_eq!(replayed, signed);
+        let committed = abort(&t.maker, "t1").await.expect_err("committed");
+        assert_eq!(reason(&committed), Reason::TradeCommitted);
+        assert!(!t.locked().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abort_refused_at_the_wait_limit_is_a_first_abort_once_the_wallet_is_free()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dir = dir.path();
+        let t = Traders::with_wait_limit(Some(dir), WallClock::default(), SHORT_WAIT);
+        t.reserve("t1").await?;
+        let reserved = t.locked().await;
+        let held = t.maker_wallet.test_wallet().await;
+        let before = kept(&t.maker, dir, &held)?;
+        refused_as_busy(abort(&t.maker, "t1")).await?;
+        assert_eq!(kept(&t.maker, dir, &held)?, before);
+        assert_eq!(
+            status(&t.maker, "t1").await?,
+            ("setup".into(), "Init".into())
+        );
+        drop(held);
+        let first = abort(&t.maker, "t1").await?;
+        assert!(!first.already_aborted);
+        assert_eq!(coins(&first.released_coins), reserved);
+        assert!(abort(&t.maker, "t1").await?.already_aborted);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sign_deposit_tx_late_before_the_wallet_is_refused_if_it_would_wait() -> Result<()> {
+        // Its limit counts the wait for the tip and the trade before the wallet's, so past it the
+        // step is refused at once, and the wallet that is free soon after is not signed with.
+        let t = Traders::with_wait_limit(None, WallClock::default(), SHORT_WAIT);
+        let sign = t.to_signing("t1").await?;
+        let models = t.maker.setup_abort()?.models;
+        let model = models.get_trade_model("t1").expect("a setup");
+        let release = hold(Arc::clone(&model)).await?;
+        let held = t.maker_wallet.test_wallet().await;
+        let calls = t.maker_wallet.lock_calls.load(Ordering::SeqCst);
+        let shares = Arc::strong_count(&model);
+        let signing = tokio::spawn({
+            let maker = Arc::clone(&t.maker);
+            async move { maker.sign_deposit_tx(Request::new(sign)).await }
+        });
+        let waits_for_the_trade = async {
+            while Arc::strong_count(&model) == shares {
+                anyhow::ensure!(!signing.is_finished(), "no wait for the trade");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(10), waits_for_the_trade).await??;
+        tokio::time::sleep(SHORT_WAIT).await;
+        drop(release);
+        lock_calls_reach(&t.maker_wallet, calls + 1).await?;
+        tokio::time::sleep(SHORT_WAIT / 4).await;
+        drop(held);
+        refused_as_busy(async { signing.await.expect("no panic") }).await?;
+        assert_eq!(
+            status(&t.maker, "t1").await?,
+            ("setup".into(), "Init".into())
+        );
+        Ok(())
+    }
+
+    /// A fee source that tells when it is asked, and answers when the test says so.
+    #[derive(Default)]
+    struct GatedFeeSource {
+        asked: Notify,
+        answer: Notify,
+    }
+
+    impl FeeSource for GatedFeeSource {
+        fn fetch(&self, _: u16) -> BoxFuture<'_, Option<FeeRate>> {
+            Box::pin(async {
+                self.asked.notify_one();
+                self.answer.notified().await;
+                Some(FEE_RATE)
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_init_trade_late_before_the_wallet_is_refused_if_it_would_wait() -> Result<()> {
+        // As for a late SignDepositTx, with the wait for the fee estimate before the wallet's.
+        let wallet = Arc::new(StoreWallet::new(TestWallet::funded(1)));
+        let source = Arc::new(GatedFeeSource::default());
+        let estimator = FeeEstimator::new(Arc::clone(&source) as _);
+        let maker = daemon(&wallet, None)
+            .with_wait_limit(SHORT_WAIT)
+            .with_fee_estimator(Arc::new(estimator));
+        let maker = Arc::new(maker);
+        let held = wallet.test_wallet().await;
+        let calls = wallet.lock_calls.load(Ordering::SeqCst);
+        let late = tokio::spawn({
+            let maker = Arc::clone(&maker);
+            async move { init(&maker, "t1", RoleProto::SellerAsMaker).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), source.asked.notified()).await?;
+        tokio::time::sleep(SHORT_WAIT).await;
+        source.answer.notify_one();
+        lock_calls_reach(&wallet, calls + 1).await?;
+        tokio::time::sleep(SHORT_WAIT / 4).await;
+        drop(held);
+        let late = async {
+            late.await
+                .expect("no panic")
+                .map_err(|e| e.downcast().unwrap())
+        };
+        refused_as_busy::<PubKeySharesResponse>(late).await?;
+        let unknown = status(&maker, "t1").await.expect_err("no trade");
+        assert_eq!(
+            reason(&unknown.downcast::<Status>()?),
+            Reason::TradeNotFound
+        );
+        // The estimate is fresh now.
+        init(&maker, "t1", RoleProto::SellerAsMaker).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abort_that_got_the_wallet_runs_to_its_end_past_the_wait_limit() -> Result<()> {
+        let t = Traders::with_wait_limit(None, WallClock::default(), SHORT_WAIT);
+        t.reserve("t1").await?;
+        let reserved = t.locked().await;
+        let model = t.maker.setup_abort()?.models.get_trade_model("t1");
+        let release = hold(model.expect("a setup")).await?;
+        let calls = t.maker_wallet.lock_calls.load(Ordering::SeqCst);
+        let aborting = tokio::spawn({
+            let maker = Arc::clone(&t.maker);
+            async move { abort(&maker, "t1").await }
+        });
+        lock_calls_reach(&t.maker_wallet, calls + 1).await?;
+        tokio::time::sleep(SHORT_WAIT * 2).await;
+        drop(release);
+        let first = aborting.await??;
+        assert!(!first.already_aborted);
+        assert_eq!(coins(&first.released_coins), reserved);
+        assert!(abort(&t.maker, "t1").await?.already_aborted);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_by_the_daemons_own_tasks_waits_for_the_wallet_past_the_limit_of_the_calls()
+    -> Result<()> {
+        // INV-0009-42: while client calls are refused, the sweep and the chain driver keep their
+        // place in the queue for the wallet, so the stored trades are loaded and watched.
+        for by_the_driver in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let t = Traders::new(Some(dir.path()));
+            t.reserve("t1").await?;
+            assert!(!t.locked().await.is_empty());
+            drop(t.maker);
+
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let outbox = Arc::new(StoreOutbox::default());
+            let source = Arc::clone(&chain);
+            let engine = ChainEngine::new(source as _, chain, Arc::clone(&outbox) as _, 0);
+            let maker = MusigImpl::with_trade_wallet(Arc::clone(&t.maker_wallet) as _)
+                .with_trade_store(dir.path().to_path_buf(), outbox)
+                .with_wait_limit(SHORT_WAIT);
+            let held = t.maker_wallet.test_wallet().await;
+            let calls = t.maker_wallet.lock_calls.load(Ordering::SeqCst);
+            let (maker, opener) = if by_the_driver {
+                maker.with_chain_engine(Arc::new(engine), Duration::from_secs(3600))
+            } else {
+                let abort = maker.setup_abort()?;
+                let sweep = tokio::spawn(async move { abort.sweep_once().await });
+                (maker, sweep)
+            };
+            lock_calls_reach(&t.maker_wallet, calls + 1).await?;
+            let get_status = maker.get_trade_status(Request::new(GetTradeStatusRequest {
+                trade_id: "t1".to_owned(),
+            }));
+            assert_eq!(
+                refused(get_status).await?.message(),
+                "the trade store is not ready"
+            );
+            drop(held);
+
+            // The open ends, and releases the coins of the setup, with no client call.
+            let ended = async {
+                while maker.setup_abort()?.durable.store().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, Status>(())
+            };
+            tokio::time::timeout(Duration::from_secs(10), ended)
+                .await
+                .map_err(|_| anyhow::anyhow!("not opened, by the driver: {by_the_driver}"))??;
+            assert!(locked(&t.maker_wallet).await.is_empty());
+            assert_eq!(
+                status(&maker, "t1").await?,
+                ("aborted".into(), String::new())
+            );
+            opener.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_that_waits_for_the_wallet_holds_no_call_past_the_limit_and_loads_once()
+    -> Result<()> {
+        // INV-0009-42 for the wait for the trade store. The open is cut after it loaded the
+        // trades and aborted the setup, where it waits for the wallet to release coins.
+        let dir = tempfile::tempdir()?;
+        let t = Traders::new(Some(dir.path()));
+        t.maker_wallet
+            .test_wallet()
+            .await
+            .add_confirmed_coin(Amount::from_sat(1_000_000))?;
+        let sign = t.to_signing("live").await?;
+        t.maker.sign_deposit_tx(Request::new(sign)).await?;
+        let of_live = t.locked().await;
+        t.reserve("setup").await?;
+        let reserved = t.locked().await;
+        assert!(reserved.len() > of_live.len());
+        drop(t.maker);
+
+        let maker = daemon(&t.maker_wallet, Some(dir.path())).with_wait_limit(SHORT_WAIT);
+        let get_status = || {
+            maker.get_trade_status(Request::new(GetTradeStatusRequest {
+                trade_id: "live".to_owned(),
+            }))
+        };
+        let new_trade = || {
+            maker.init_trade(Request::new(PubKeySharesRequest {
+                trade_id: "t2".to_owned(),
+                my_role: RoleProto::SellerAsMaker.into(),
+                fee_rate_negotiation: None,
+            }))
+        };
+        let models = maker.setup_abort()?.models;
+        let held = t.maker_wallet.test_wallet().await;
+        assert_eq!(
+            refused(get_status()).await?.message(),
+            "the trade store is not ready"
+        );
+        let loaded = models.get_trade_model("live").expect("loaded by the open");
+        let step = Request::new(NonceSharesRequest {
+            trade_id: "live".to_owned(),
+            ..NonceSharesRequest::default()
+        });
+        assert_eq!(
+            refused(maker.get_nonce_shares(step)).await?.message(),
+            "the trade store is not ready"
+        );
+        assert_eq!(
+            refused(new_trade()).await?.message(),
+            "the trade store is not ready"
+        );
+        let late = refused(abort(&maker, "setup")).await?;
+        assert_eq!(late.message(), "the trade store is not ready");
+        drop(held);
+
+        assert_eq!(
+            status(&maker, "live").await?,
+            ("live".into(), "Deposit".into())
+        );
+        let again = models.get_trade_model("live").expect("still loaded");
+        assert!(Arc::ptr_eq(&loaded, &again), "loaded once");
+        assert_eq!(
+            status(&maker, "setup").await?,
+            ("aborted".into(), String::new())
+        );
+        assert_eq!(locked(&t.maker_wallet).await, of_live);
+        new_trade().await?;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_trade_is_unknown_or_set_up_anew_while_a_row_has_no_readable_trade_id() -> Result<()>
     {
@@ -1373,6 +1803,103 @@ mod tests {
         assert_eq!(t.maker_wallet.lock_calls.load(Ordering::SeqCst), calls);
         drop(held);
         assert_eq!(t.locked().await, reserved, "the setup is not expired yet");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sweep_behind_a_busy_wallet_ends_at_the_first_refusal_and_the_next_one_goes_on()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let clock = TestClock::new();
+        let t = Traders::with_wait_limit(Some(dir.path()), clock.wall_clock(), SHORT_WAIT);
+        t.maker_wallet
+            .test_wallet()
+            .await
+            .add_confirmed_coin(Amount::from_sat(1_000_000))?;
+        t.reserve("pending").await?;
+        t.maker_wallet.test_wallet().await.refuses_unlocks = true;
+        abort(&t.maker, "pending").await?;
+        t.maker_wallet.test_wallet().await.refuses_unlocks = false;
+        t.reserve("a").await?;
+        init(&t.maker, "b", RoleProto::SellerAsMaker).await?;
+        let reserved = t.locked().await;
+        let starts = t.maker.setup_abort()?.starts;
+        let ends = |sweep| async {
+            tokio::time::timeout(Duration::from_secs(10), sweep)
+                .await
+                .map_err(|_| anyhow::anyhow!("the sweep never ends"))?
+        };
+
+        // First the release alone is due, then two setups as well.
+        for expired in [false, true] {
+            if expired {
+                clock.advance(SETUP_TTL);
+            }
+            let held = t.maker_wallet.lock().await?;
+            let calls = t.maker_wallet.lock_calls.load(Ordering::SeqCst);
+            ends(t.sweep()).await?;
+            let waited = t.maker_wallet.lock_calls.load(Ordering::SeqCst) - calls;
+            assert_eq!(waited, 1, "expired: {expired}");
+            drop(held);
+            assert_eq!(t.locked().await, reserved);
+            for trade_id in ["a", "b"] {
+                assert!(starts.is_started(trade_id), "{trade_id}");
+                assert_eq!(
+                    status(&t.maker, trade_id).await?,
+                    ("setup".into(), "Init".into())
+                );
+            }
+        }
+
+        t.sweep().await?;
+        for trade_id in ["pending", "a", "b"] {
+            assert!(!starts.is_started(trade_id), "{trade_id}");
+            assert_eq!(
+                status(&t.maker, trade_id).await?,
+                ("aborted".into(), String::new())
+            );
+        }
+        assert!(t.locked().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sweep_that_got_the_wallet_once_waits_no_second_limit_for_it() -> Result<()> {
+        // The abort of `a` keeps the wallet past the deadline of the sweep, and the wallet is
+        // busy again after it, for a moment.
+        let clock = TestClock::new();
+        let t = Traders::with_wait_limit(None, clock.wall_clock(), SHORT_WAIT);
+        for trade_id in ["a", "b"] {
+            init(&t.maker, trade_id, RoleProto::SellerAsMaker).await?;
+        }
+        clock.advance(SETUP_TTL);
+        let abort = t.maker.setup_abort()?;
+        let starts = Arc::clone(&abort.starts);
+        let model = abort.models.get_trade_model("a").expect("a setup");
+        let release_model = hold(model).await?;
+        let calls = t.maker_wallet.lock_calls.load(Ordering::SeqCst);
+        let sweep = tokio::spawn(async move { abort.sweep_once().await });
+        lock_calls_reach(&t.maker_wallet, calls + 1).await?;
+        tokio::time::sleep(SHORT_WAIT).await;
+
+        let busy_again = async {
+            let _held = t.maker_wallet.lock().await;
+            let waits = lock_calls_reach(&t.maker_wallet, calls + 3).await;
+            tokio::time::sleep(SHORT_WAIT / 4).await;
+            waits
+        };
+        let release = async {
+            let queued = lock_calls_reach(&t.maker_wallet, calls + 2).await;
+            drop(release_model);
+            queued
+        };
+        let (waits, queued) = tokio::join!(busy_again, release);
+        queued.and(waits)?;
+        sweep.await?;
+        assert!(!starts.is_started("a"));
+        assert!(starts.is_started("b"), "left to the next sweep");
+        t.sweep().await?;
+        assert!(!starts.is_started("b"));
         Ok(())
     }
 

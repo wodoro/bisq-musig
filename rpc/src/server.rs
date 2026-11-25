@@ -21,9 +21,9 @@ use protocol::fees::{self, BumpInput, FeeRateRange};
 use protocol::state::{ClosureType, TradeErrorState, TradeState};
 use protocol::timelocks::TimelockParams;
 use serde::Serialize;
-use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::timeout_at;
 use tonic::{Request, Response, Result, Status};
 use tracing::{Span, debug, error, instrument, trace, warn};
 use wallet::cpfp::{self, CpfpError, CpfpFunding, CpfpRequest};
@@ -66,7 +66,7 @@ use crate::replay::{Replay, StepRequest, StepStore};
 pub use crate::setups::{SETUP_SWEEP_PERIOD, SETUP_TTL, WallClock};
 use crate::setups::{SetupAbort, SetupStarts};
 use crate::trade_store::StoreOutbox;
-use crate::trade_wallet::TradeWallet;
+use crate::trade_wallet::{TradeWallet, WaitDeadline, lock_by};
 use crate::wallet::{TxConfidence, WalletService};
 
 /// The `Musig` trade-protocol service. Its trades are funded from, signed by and paid out to
@@ -75,8 +75,9 @@ use crate::wallet::{TxConfidence, WalletService};
 ///
 /// Every step runs on the blocking pool (RD-31): it does wallet and signing work that must not
 /// stall the async workers, and it runs to its end once started, also when its client cancels
-/// or times out, so that a retry finds the step completed and replays it (ADR-0009 D4). Only a
-/// new custom payout signature is refused past [`CUSTOM_PAYOUT_SIGN_LIMIT`].
+/// or times out, so that a retry finds the step completed and replays it (ADR-0009 D4). A step
+/// that waits for the wallet has not started: past [`WALLET_STEP_WAIT_LIMIT`] it is refused, with
+/// nothing done. A new custom payout signature is also refused past [`CUSTOM_PAYOUT_SIGN_LIMIT`].
 #[derive(Default)]
 pub struct MusigImpl {
     trade_models: Arc<TradeModelMemoryStore>,
@@ -89,6 +90,7 @@ pub struct MusigImpl {
     fee_estimator: Arc<FeeEstimator>,
     /// When each setup of this run started, for `SETUP_TTL` (ADR-0002 D2).
     setup_starts: Arc<SetupStarts>,
+    wait_limit: WaitLimit,
 }
 
 impl MusigImpl {
@@ -342,16 +344,28 @@ impl MusigImpl {
             steps: Arc::clone(&self.steps),
             starts: Arc::clone(&self.setup_starts),
             wallet: Arc::clone(self.trade_wallet()?),
+            wait_limit: self.wait_limit,
         })
     }
 
     /// Opens the trade store and reloads its trades, once the trade wallet is open. Not on the
-    /// blocking pool nor under the wallet lock, as the open waits for the wallet.
+    /// blocking pool nor under the wallet lock, as the open waits for the wallet, for
+    /// [`WALLET_STEP_WAIT_LIMIT`] at most.
     async fn trades_ready(&self) -> Result<()> {
-        match &self.trade_wallet {
-            Some(trade_wallet) => self.durable.open(&self.trade_models, &**trade_wallet).await,
-            None => Ok(()),
-        }
+        self.trades_ready_by(self.wait_limit.after(Instant::now()))
+            .await
+    }
+
+    /// As [`Self::trades_ready`], for a call that waits for the wallet itself, until `deadline`.
+    /// An open that ends here is done by a later call, or by the tasks that wait without a bound.
+    async fn trades_ready_by(&self, deadline: WaitDeadline) -> Result<()> {
+        let Some(trade_wallet) = &self.trade_wallet else {
+            return Ok(());
+        };
+        let open = self.durable.open(&self.trade_models, &**trade_wallet);
+        timeout_at(deadline.at(), open)
+            .await
+            .map_err(|_| error::status(Reason::DaemonNotReady, "the trade store is not ready"))?
     }
 
     /// Runs the step of `request` once (see [`StepStore::run`]), with its trade locked. The step
@@ -392,10 +406,12 @@ impl MusigImpl {
     /// Lock order, which every handler keeps: the async wallet lock, then the trade model's
     /// mutex, then the short [`StepStore`] mutex, which is never held across a handler. The
     /// wallet stays locked for the whole handler. A completed step is answered before the wallet
-    /// is waited for, as it needs none and a sync may hold the wallet for long.
+    /// is waited for, as it needs none and a sync may hold the wallet for long. The wait ends at
+    /// `deadline`, before anything of the step is done; the wait for the trade has no bound.
     async fn handle_musig_wallet_request<Req, Res, F>(
         &self,
         request: Request<Req>,
+        deadline: WaitDeadline,
         handler: F,
     ) -> Result<Response<Res>>
     where
@@ -403,7 +419,7 @@ impl MusigImpl {
         Res: Serialize + Message + Default + Send + 'static,
         F: FnOnce(Req, &mut TradeModel, &mut dyn ProtocolWalletApi) -> Result<Res> + Send + 'static,
     {
-        self.handle_musig_wallet_request_unless_exempt(request, |_, _| false, handler)
+        self.handle_musig_wallet_request_unless_exempt(request, deadline, |_, _| false, handler)
             .await
     }
 
@@ -412,6 +428,7 @@ impl MusigImpl {
     async fn handle_musig_wallet_request_unless_exempt<Req, Res, F>(
         &self,
         request: Request<Req>,
+        deadline: WaitDeadline,
         exempt: fn(&Req, &TradeModel) -> bool,
         handler: F,
     ) -> Result<Response<Res>>
@@ -422,7 +439,7 @@ impl MusigImpl {
     {
         handle_request_async(request, |request| async move {
             let trade_wallet = Arc::clone(self.trade_wallet()?);
-            self.trades_ready().await?;
+            self.trades_ready_by(deadline).await?;
             // Looked up first, so that a request for an unknown trade fails without waiting
             // for the wallet, which a sync may hold for long.
             let trade_model = self.trade_model(request.trade_id())?;
@@ -433,9 +450,7 @@ impl MusigImpl {
                 if let Some(response) = steps.replayed(&trade_id, request.step())? {
                     return Ok(response);
                 }
-                let mut wallet = Handle::current()
-                    .block_on(trade_wallet.lock())
-                    .map_err(|e| status_from(&e))?;
+                let mut wallet = lock_by(&*trade_wallet, deadline, Some(&trade_id))?;
                 let mut trade_model = lock_trade_model(&trade_model)?;
                 refuse_if_aborted(&durable, &trade_id)?;
                 steps.run(&trade_id, request.step(), || {
@@ -461,10 +476,11 @@ impl MusigImpl {
         request: Request<CustomPayoutPsbtRequest>,
         arrived: Instant,
     ) -> Result<Response<CustomPayoutPsbt>> {
+        let deadline = self.wait_limit.after(arrived);
         let engine = self.chain_engine.clone();
         // Read before the wallet and the trade are locked, as for `PublishWarningTx`.
         let relay_floor = self.relay_floor().await;
-        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+        self.handle_musig_wallet_request(request, deadline, move |request, trade_model, wallet| {
             let (seller_amount, fee_rate) = custom_payout_values(&request)?;
             // The stored PSBT, after a restart too, as the step store keeps responses in memory.
             // A replay is never refused for a floor that rose since: it signs nothing.
@@ -1050,10 +1066,11 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<PubKeySharesRequest>,
     ) -> Result<Response<PubKeySharesResponse>> {
+        let deadline = self.wait_limit.after(Instant::now());
         handle_request_async(request, |request| async move {
             let trade_wallet = Arc::clone(self.trade_wallet()?);
             // The first precondition of ADR-0009 D3: STORE_LOCKED until the wallet is open.
-            self.trades_ready().await?;
+            self.trades_ready_by(deadline).await?;
             check_trade_id(&request.trade_id)?;
             // A stored trade that is not served: an aborted setup is SETUP_ABORTED (ADR-0009 D4),
             // an unloadable record TRADE_QUARANTINED, and so is every id that the daemon does not
@@ -1081,9 +1098,7 @@ impl musig_server::Musig for MusigImpl {
                     return Ok(response);
                 }
                 // TODO(RP-04): Nothing caps the number of trades.
-                let mut wallet = Handle::current()
-                    .block_on(trade_wallet.lock())
-                    .map_err(|e| status_from(&e))?;
+                let mut wallet = lock_by(&*trade_wallet, deadline, Some(&request.trade_id))?;
                 // An abort, which takes the wallet lock too, may have ended the setup meanwhile
                 // and dropped its model and stored steps: its id is never set up again.
                 if let Some(refused) = durable.unavailable(&request.trade_id) {
@@ -1145,11 +1160,12 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<NonceSharesRequest>,
     ) -> Result<Response<NonceSharesMessage>> {
+        let deadline = self.wait_limit.after(Instant::now());
         // Only the chain driver sends a Redirect Tx and spends the reserve on it, and only it ends
         // the reserve's hold (ADR-0003 D4 (e)): a daemon without a chain engine pays and holds no
         // reserve, which nothing could use or release.
         let with_reserve = self.chain_engine.is_some();
-        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+        self.handle_musig_wallet_request(request, deadline, move |request, trade_model, wallet| {
             // Every rate is checked before the first setter, so a refused request changes nothing.
             // 0 is the unset field: every client sends the bound, also to a daemon that sizes no
             // reserve (ADR-0003 D4 (e)).
@@ -1238,6 +1254,7 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<DepositTxSignatureRequest>,
     ) -> Result<Response<DepositPsbt>> {
+        let deadline = self.wait_limit.after(Instant::now());
         let trade_id = request.get_ref().trade_id.clone();
         // The tip is read before the trade changes, so a chain backend without one fails the
         // call with nothing done. It starts the deposit timeout, and the trade is tracked from it
@@ -1252,7 +1269,7 @@ impl musig_server::Musig for MusigImpl {
             .clock_tip_if(&trade_id, move |m| untracked || m.deposit_clock_due())
             .await?;
         let tracking_tip = clock_tip.filter(|_| untracked);
-        let response = self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+        let response = self.handle_musig_wallet_request(request, deadline, move |request, trade_model, wallet| {
             let peers_partial_signatures = request.peers_partial_signatures
                 .ok_or_else(|| missing_field("peersPartialSignatures"))?;
             if trade_model.am_buyer() {
@@ -1502,11 +1519,12 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<CloseTradeRequest>,
     ) -> Result<Response<CloseTradeResponse>> {
+        let deadline = self.wait_limit.after(Instant::now());
         refuse_supplied_swap_tx(request.get_ref())?;
         let trade_id = request.get_ref().trade_id.clone();
         let engine = self.chain_engine.clone();
         let durable = Arc::clone(&self.durable);
-        let response = self.handle_musig_wallet_request_unless_exempt(request, is_sellers_keyless_forced_close, move |request, trade_model, wallet| {
+        let response = self.handle_musig_wallet_request_unless_exempt(request, deadline, is_sellers_keyless_forced_close, move |request, trade_model, wallet| {
             let penalty_tx_fee_rate = request.penalty_tx_fee_rate.map(u64::check_in_signed_range).transpose()?;
             // Decoded before the first change to the trade, so that a malformed request leaves
             // it as it was.
@@ -1564,6 +1582,7 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<PublishWarningTxRequest>,
     ) -> Result<Response<PublishWarningTxResponse>> {
+        let deadline = self.wait_limit.after(Instant::now());
         let engine = self
             .chain_engine
             .clone()
@@ -1575,7 +1594,7 @@ impl musig_server::Musig for MusigImpl {
         let durable = Arc::clone(&self.durable);
         let step_engine = Arc::clone(&engine);
         let response = self
-            .handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+            .handle_musig_wallet_request(request, deadline, move |request, trade_model, wallet| {
                 let own = trade_model.my_warning_tx()?;
                 let txid = own.tx.compute_txid();
                 let status = step_engine.subscribe(&request.trade_id).borrow().clone();
@@ -1693,6 +1712,7 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<BumpFeeRequest>,
     ) -> Result<Response<BumpFeeResponse>> {
+        let deadline = self.wait_limit.after(Instant::now());
         let engine = self
             .chain_engine
             .clone()
@@ -1702,7 +1722,7 @@ impl musig_server::Musig for MusigImpl {
         let trade_id = request.get_ref().trade_id.clone();
         let step_engine = Arc::clone(&engine);
         let response = self
-            .handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+            .handle_musig_wallet_request(request, deadline, move |request, trade_model, wallet| {
                 let target = request_fee_rate(request.target_fee_rate, "targetFeeRate")?;
                 let status = step_engine.subscribe(&request.trade_id).borrow().clone();
                 let own = bumpable_tx(request.tx_kind(), trade_model, status.as_ref())?;
@@ -1813,12 +1833,13 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<AbortTradeSetupRequest>,
     ) -> Result<Response<AbortTradeSetupResponse>> {
+        let deadline = self.wait_limit.after(Instant::now());
         handle_request_async(request, |request| async move {
             let abort = self.setup_abort()?;
-            self.trades_ready().await?;
+            self.trades_ready_by(deadline).await?;
             check_trade_id(&request.trade_id)?;
             let trade_id = request.trade_id;
-            run_blocking(move || abort.abort(&trade_id))
+            run_blocking(move || abort.abort(&trade_id, deadline))
                 .await
                 .map(Into::into)
         })
@@ -1927,12 +1948,37 @@ impl musig_server::Musig for MusigImpl {
     }
 }
 
+/// How long after its arrival a call may wait for the wallet, every wait before that one included
+/// (for the trade store, a chain backend, a thread of the blocking pool). Then it is refused, with
+/// nothing done, so that the thread it holds is free again whatever holds the wallet. Below the
+/// deadline of a client's call (60 s for bisq2), so that the refusal reaches a client that waits;
+/// what is left is for the transit and a step that got the wallet just before the limit. A step
+/// may end after it: the limit is one of the wait, not of the call.
+pub(crate) const WALLET_STEP_WAIT_LIMIT: Duration = Duration::from_secs(50);
+
+/// [`WALLET_STEP_WAIT_LIMIT`]; a test may set its own.
+#[derive(Clone, Copy)]
+pub(crate) struct WaitLimit(Duration);
+
+impl WaitLimit {
+    pub(crate) fn after(self, arrived: Instant) -> WaitDeadline {
+        WaitDeadline::new(arrived, self.0)
+    }
+}
+
+impl Default for WaitLimit {
+    fn default() -> Self {
+        Self(WALLET_STEP_WAIT_LIMIT)
+    }
+}
+
 /// How long after its arrival a `SignCustomPayoutTx` may make a new signature. Counted from the
 /// arrival, so every wait is in it: for the relay floor, a thread of the blocking pool, the wallet
-/// and the trade. A call that has not signed by then never does, so a client that lost the answer
-/// learns from `GetTradeStatus` whether the trade is signed, once this time and the time the call
-/// needed to arrive are over. Not below the deadline of a client's call (60 s for bisq2), which
-/// starts before the arrival, so that a client with that deadline is not refused while it waits.
+/// (whose wait ends sooner, at [`WALLET_STEP_WAIT_LIMIT`]) and the trade. A call that has not
+/// signed by then never does, so a client that lost the answer learns from `GetTradeStatus` whether
+/// the trade is signed, once this time and the time the call needed to arrive are over. Not below
+/// the deadline of a client's call (60 s for bisq2), which starts before the arrival, so that a
+/// client with that deadline is not refused by this limit while it waits.
 const CUSTOM_PAYOUT_SIGN_LIMIT: Duration = Duration::from_secs(60);
 
 /// Refuses a new custom payout signature past [`CUSTOM_PAYOUT_SIGN_LIMIT`]. Called with the trade
@@ -2768,6 +2814,7 @@ where
 #[cfg(test)]
 mod tests {
     use bdk_wallet::bitcoin::absolute::LockTime;
+    use bdk_wallet::bitcoin::hashes::sha256;
     use bdk_wallet::bitcoin::transaction::Version;
     use bdk_wallet::bitcoin::{BlockHash, Transaction};
     use bdk_wallet::chain::{BlockId, ConfirmationBlockTime};
@@ -2781,6 +2828,13 @@ mod tests {
     use crate::wallet::WalletTx;
 
     impl MusigImpl {
+        /// Ends the waits of the calls for the wallet after `limit`.
+        #[must_use]
+        pub(crate) const fn with_wait_limit(mut self, limit: Duration) -> Self {
+            self.wait_limit = WaitLimit(limit);
+            self
+        }
+
         async fn broadcast_trade_tx(
             &self,
             trade_id: &str,
@@ -3032,9 +3086,10 @@ mod tests {
                      _: &mut dyn ProtocolWalletApi|
          -> Result<NonceSharesMessage> { panic!("a completed step runs once") };
         let within = Duration::from_secs(10);
+        let deadline = musig.wait_limit.after(Instant::now());
         let replayed = tokio::time::timeout(
             within,
-            musig.handle_musig_wallet_request(Request::new(request()), never),
+            musig.handle_musig_wallet_request(Request::new(request()), deadline, never),
         )
         .await
         .expect("no wait for the wallet")
@@ -3047,7 +3102,7 @@ mod tests {
         };
         let status = tokio::time::timeout(
             within,
-            musig.handle_musig_wallet_request(Request::new(conflicting), never),
+            musig.handle_musig_wallet_request(Request::new(conflicting), deadline, never),
         )
         .await
         .expect("no wait for the wallet")
@@ -3162,6 +3217,7 @@ mod tests {
                 durable: Arc::default(),
                 fee_estimator: Arc::default(),
                 setup_starts: Arc::default(),
+                wait_limit: WaitLimit::default(),
             };
             let published = musig
                 .broadcast_trade_tx("trade", &tx, forget_if_refused)
@@ -3231,6 +3287,7 @@ mod tests {
                 durable: Arc::default(),
                 fee_estimator: Arc::default(),
                 setup_starts: Arc::default(),
+                wait_limit: WaitLimit::default(),
             };
             let tx = Transaction {
                 version: Version::TWO,
@@ -3313,6 +3370,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let published = musig.broadcast_trade_tx("trade", &b, true).await;
         assert_eq!(published.ok(), Some(b.compute_txid()));
@@ -3379,6 +3437,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: "trade".to_owned(),
@@ -3439,6 +3498,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let trade_id = "no-tip";
         assert!(musig.trade_models.add_trade_model(TradeModel::new(
@@ -3477,6 +3537,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let release = || {
             Request::new(SwapTxSignatureRequest {
@@ -3533,6 +3594,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let request = Request::new(SubscribeTradeChainStatusRequest {
             trade_id: trade_id.clone(),
@@ -3597,6 +3659,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let with_engine = musig(Some(Arc::clone(&engine)));
         let without_engine = musig(None);
@@ -3673,6 +3736,7 @@ mod tests {
             durable,
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let ended = |musig: MusigImpl| {
             let trade_id = trade_id.clone();
@@ -3765,6 +3829,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let subscribe = |trade_id: &str| {
             musig.subscribe_trade_chain_status(Request::new(SubscribeTradeChainStatusRequest {
@@ -3872,6 +3937,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         (musig, engine, outbox)
     }
@@ -3969,6 +4035,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         assert_eq!(
             state_of(&musig),
@@ -4083,6 +4150,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let with_witness = |byte| Transaction {
             version: Version::TWO,
@@ -4232,6 +4300,7 @@ mod tests {
                 durable: Arc::default(),
                 fee_estimator: Arc::default(),
                 setup_starts: Arc::default(),
+                wait_limit: WaitLimit::default(),
             }
         }
     }
@@ -4683,6 +4752,7 @@ mod tests {
             durable: Arc::clone(&first.durable),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let again = rerun
             .publish_warning_tx(publish_warning())
@@ -4916,6 +4986,7 @@ mod tests {
             durable: Arc::clone(&first.durable),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let again = rerun
             .publish_warning_tx(publish_warning())
@@ -5438,6 +5509,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
 
         let response = musig
@@ -5533,6 +5605,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         let response = musig
             .publish_warning_tx(publish_warning())
@@ -5647,6 +5720,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         (musig, wallet)
     }
@@ -5819,6 +5893,7 @@ mod tests {
             durable: Arc::default(),
             fee_estimator: Arc::default(),
             setup_starts: Arc::default(),
+            wait_limit: WaitLimit::default(),
         };
         (restarted, wallet)
     }
@@ -6193,7 +6268,8 @@ mod tests {
         for waits_for in WaitsFor::ALL {
             waits_for.run(|waits_for| async move {
                 let [(musig, wallet, id), _] = custom_payout_daemons();
-                let musig = Arc::new(musig);
+                // The wait for the wallet alone would end the call sooner.
+                let musig = Arc::new(musig.with_wait_limit(CUSTOM_PAYOUT_SIGN_LIMIT * 2));
                 let left = Duration::from_millis(500);
                 let arrived = arrived_ago(CUSTOM_PAYOUT_SIGN_LIMIT.checked_sub(left).unwrap());
                 let call = AbandonedCall::new(&musig, &wallet, &id, waits_for, Some(arrived)).await;
@@ -6276,6 +6352,29 @@ mod tests {
         assert_eq!(state_of(&musig), TradeState::CustomPayoutSigned);
     }
 
+    /// A client of `musig` on the server of musigd (without its token check).
+    async fn served(
+        musig: &Arc<MusigImpl>,
+    ) -> (
+        crate::pb::musigrpc::musig_client::MusigClient<tonic::transport::Channel>,
+        JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = crate::daemon::server_builder(
+            crate::daemon::KEEPALIVE_INTERVAL,
+            crate::daemon::KEEPALIVE_TIMEOUT,
+        )
+        .add_service(MusigServer::from_arc(Arc::clone(musig)))
+        .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener));
+        let server = tokio::spawn(async move { server.await.unwrap() });
+        let client =
+            crate::pb::musigrpc::musig_client::MusigClient::connect(format!("http://{addr}"))
+                .await
+                .unwrap();
+        (client, server)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_served_signing_call_never_signs_60_s_after_its_arrival() {
         // The arrival and the limit of the service itself, on the server of musigd (without its
@@ -6284,21 +6383,7 @@ mod tests {
         // wallet would not end it first.
         let [(musig, wallet, id), _] = custom_payout_daemons();
         let musig = Arc::new(musig);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(
-            crate::daemon::server_builder(
-                crate::daemon::KEEPALIVE_INTERVAL,
-                crate::daemon::KEEPALIVE_TIMEOUT,
-            )
-            .add_service(MusigServer::from_arc(Arc::clone(&musig)))
-            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
-        );
-        let mut client =
-            crate::pb::musigrpc::musig_client::MusigClient::connect(format!("http://{addr}"))
-                .await
-                .unwrap();
-
+        let (mut client, server) = served(&musig).await;
         let model = musig.trade_model(&id).unwrap();
         let idle_shares = Arc::strong_count(&model);
         let release = WaitsFor::Trade.held(&musig, &wallet, &id).await;
@@ -6314,6 +6399,400 @@ mod tests {
         let later = custom_payout_request(&id, 100_000, 1_000);
         client.sign_custom_payout_tx(later).await.unwrap();
         server.abort();
+    }
+
+    /// A limit of the wait for the wallet that a test can wait for.
+    const SHORT_WAIT: Duration = Duration::from_millis(200);
+
+    /// Longer than any wait of a call that ends.
+    const NO_END: Duration = Duration::from_secs(10);
+
+    fn busy_wallet(limit: Duration) -> String {
+        let limit = limit.as_secs_f64();
+        format!(
+            "the wallet is busy with another operation and the call arrived at least {limit} s \
+             ago; nothing was done"
+        )
+    }
+
+    /// Checks that `outcome` is the refusal of a call whose wait for the wallet ended at `limit`.
+    fn assert_refused_as_busy<T: std::fmt::Debug>(outcome: Result<T>, limit: Duration) {
+        let refused = outcome.expect_err("the wallet is busy");
+        assert_eq!(
+            refusal(&refused),
+            (Reason::DaemonNotReady, Outcome::NotAppliedRetryable, None),
+            "{refused}"
+        );
+        assert_eq!(refused.message(), busy_wallet(limit));
+    }
+
+    /// A daemon with [`SHORT_WAIT`] that keeps its trades, and `trade_id` of `trade_models`, in
+    /// `dir`.
+    async fn impatient_daemon(
+        dir: &std::path::Path,
+        trade_models: Arc<TradeModelMemoryStore>,
+        trade_id: &str,
+        wallet: crate::protocol::trade_tests::TestWallet,
+        chain_engine: Option<Arc<ChainEngine>>,
+    ) -> (MusigImpl, Arc<crate::durable_trades::tests::StoreWallet>) {
+        let wallet = Arc::new(crate::durable_trades::tests::StoreWallet::new(wallet));
+        let musig = MusigImpl {
+            trade_models,
+            steps: Arc::default(),
+            trade_wallet: Some(Arc::clone(&wallet) as _),
+            chain_engine,
+            durable: Arc::new(DurableTrades::in_dir(dir.to_path_buf(), Arc::default())),
+            fee_estimator: Arc::default(),
+            setup_starts: Arc::default(),
+            wait_limit: WaitLimit(SHORT_WAIT),
+        };
+        musig.trades_ready().await.unwrap();
+        let model = musig.trade_model(trade_id).unwrap();
+        musig
+            .durable
+            .commit(&lock_trade_model(&model).unwrap())
+            .unwrap();
+        (musig, wallet)
+    }
+
+    /// What a call that is refused before its step leaves as it was. The records hold secrets, so
+    /// each is kept as its hash.
+    #[derive(PartialEq, Debug)]
+    struct Kept {
+        model: sha256::Hash,
+        row: (crate::trade_store::RowStatus, u64, sha256::Hash),
+        available: bool,
+        coins: Vec<bdk_wallet::bitcoin::OutPoint>,
+        holds: Vec<(bdk_wallet::bitcoin::OutPoint, String)>,
+        completed_steps: usize,
+        queued: Vec<String>,
+    }
+
+    impl Kept {
+        fn of(
+            musig: &MusigImpl,
+            trade_id: &str,
+            wallet: &crate::protocol::trade_tests::TestWallet,
+        ) -> Self {
+            let model = musig.trade_model(trade_id).unwrap();
+            let model = sha256::Hash::hash(&lock_trade_model(&model).unwrap().encode_record());
+            let row = musig
+                .durable
+                .store()
+                .expect("an open store")
+                .trade(trade_id);
+            let row = row.unwrap().expect("a row");
+            let engine = musig.chain_engine.as_ref();
+            let queued = engine.map(|engine| engine.queued_for(trade_id));
+            Self {
+                model,
+                row: (row.status, row.state_seq, sha256::Hash::hash(&row.record)),
+                available: musig.durable.unavailable(trade_id).is_none(),
+                coins: wallet.list_locked_utxos(),
+                holds: wallet.reserved_utxos(),
+                completed_steps: musig.steps.completed(),
+                queued: queued
+                    .into_iter()
+                    .flatten()
+                    .map(|queued| format!("{queued:?}"))
+                    .collect(),
+            }
+        }
+    }
+
+    /// Checks that `call`, a wallet step of the trade `trade_id`, is refused at [`SHORT_WAIT`]
+    /// with nothing changed while the wallet is busy, that it is a first call once the wallet is
+    /// free, and that its repeat is a replay.
+    async fn check_refusal_by_a_busy_wallet<Res, F>(
+        musig: &MusigImpl,
+        wallet: &crate::durable_trades::tests::StoreWallet,
+        trade_id: &str,
+        call: impl Fn() -> F,
+    ) where
+        Res: PartialEq + std::fmt::Debug,
+        F: Future<Output = Result<Response<Res>>>,
+    {
+        let held = wallet.test_wallet().await;
+        let before = Kept::of(musig, trade_id, &held);
+        let refused = tokio::time::timeout(NO_END, call()).await;
+        assert_refused_as_busy(refused.expect("the wait never ends"), SHORT_WAIT);
+        assert_eq!(Kept::of(musig, trade_id, &held), before);
+        drop(held);
+
+        let served = call().await.unwrap().into_inner();
+        assert_eq!(musig.steps.completed(), before.completed_steps + 1);
+        assert_eq!(call().await.unwrap().into_inner(), served, "a replay");
+        assert_eq!(musig.steps.completed(), before.completed_steps + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wallet_step_of_a_trade_is_refused_at_the_wait_limit_and_changes_nothing() {
+        // INV-0009-42 for the steps of a committed trade; those of a setup are in `setups.rs`.
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = Arc::new(MemoryOutbox::default());
+        let floor = Some(kwu(10_000));
+        let mut posting = Posting::new(floor, SPARE, WARNING_VALID, outbox).await;
+        let (musig, wallet) = impatient_daemon(
+            dir.path(),
+            Arc::clone(&posting.trade_models),
+            &posting.trade_id,
+            *posting.wallet.take().unwrap(),
+            Some(Arc::clone(&posting.engine)),
+        )
+        .await;
+        let id = &posting.trade_id;
+        check_refusal_by_a_busy_wallet(&musig, &wallet, id, || {
+            musig.publish_warning_tx(publish_warning())
+        })
+        .await;
+        let posted = musig.publish_warning_tx(publish_warning()).await;
+        let posted = posted.unwrap().into_inner();
+        // Out of the mock's mempool, which takes no replacement.
+        for tx in [&posted.warning_tx, &posted.cpfp_child_tx.unwrap()] {
+            let tx: Transaction = consensus::deserialize(tx).unwrap();
+            assert!(posting.chain.evict(tx.compute_txid()));
+        }
+        check_refusal_by_a_busy_wallet(&musig, &wallet, id, || {
+            musig.bump_fee(bump(TxKind::Warning, 20_000))
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut seller = crate::protocol::trade_tests::trade_with_signed_swap_tx()
+            .unwrap()
+            .seller;
+        seller.model.set_seller_ready_to_release().unwrap();
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let outbox = Arc::new(MemoryOutbox::default());
+        let engine = ChainEngine::new(Arc::clone(&chain) as _, chain, outbox as _, 0);
+        let models = Arc::new(TradeModelMemoryStore::default());
+        assert!(models.add_trade_model(seller.model));
+        let id = "SellerAsTaker";
+        let (musig, wallet) =
+            impatient_daemon(dir.path(), models, id, seller.wallet, Some(engine.into())).await;
+        check_refusal_by_a_busy_wallet(&musig, &wallet, id, || musig.close_trade(forced_close()))
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let buyer = crate::protocol::trade_tests::Trade::set_up(true)
+            .unwrap()
+            .buyer;
+        let id = buyer.model.trade_id().to_owned();
+        let models = Arc::new(TradeModelMemoryStore::default());
+        assert!(models.add_trade_model(buyer.model));
+        let (musig, wallet) = impatient_daemon(dir.path(), models, &id, buyer.wallet, None).await;
+        check_refusal_by_a_busy_wallet(&musig, &wallet, &id, || {
+            musig.sign_custom_payout_tx(custom_payout_request(&id, 100_000, 1_000))
+        })
+        .await;
+    }
+
+    #[test]
+    fn abandoned_calls_behind_a_busy_wallet_give_their_threads_back_at_the_wait_limit() {
+        // INV-0009-42: without the limit a busy wallet fills the pool, and no status is read.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(runtime.spawn(async {
+            let [(musig, wallet, id), _] = custom_payout_daemons();
+            let musig = Arc::new(musig.with_wait_limit(SHORT_WAIT));
+            let model = musig.trade_model(&id).unwrap();
+            let idle_shares = Arc::strong_count(&model);
+            let held = wallet.wallet.lock().await;
+            let calls: Vec<_> = (0..12)
+                .map(|_| {
+                    let musig = Arc::clone(&musig);
+                    let request = custom_payout_request(&id, 100_000, 1_000);
+                    tokio::spawn(async move { musig.sign_custom_payout_tx(request).await })
+                })
+                .collect();
+            let all_arrived = || {
+                Arc::strong_count(&model) >= idle_shares + 12
+                    || calls.iter().any(JoinHandle::is_finished)
+            };
+            until(all_arrived, "the calls").await;
+            for call in calls {
+                call.abort();
+            }
+
+            let status = tokio::time::timeout(NO_END, custom_payout_status(&musig, &id)).await;
+            assert_eq!(status.expect("a thread for the status"), None);
+            let thread = tokio::task::spawn_blocking(|| {});
+            let probe = tokio::time::timeout(NO_END, thread).await;
+            probe.expect("a thread for other work").unwrap();
+            until(|| Arc::strong_count(&model) <= idle_shares, "a parked call").await;
+            drop(held);
+            assert_eq!(trade_state(&musig, &id), TradeState::Deposit);
+        }));
+        runtime.shutdown_background();
+        outcome.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_refusal_by_a_busy_wallet_reaches_a_client_before_its_deadline() {
+        let [(musig, wallet, id), _] = custom_payout_daemons();
+        let musig = Arc::new(musig.with_wait_limit(SHORT_WAIT));
+        let (mut client, server) = served(&musig).await;
+        let held = wallet.wallet.lock().await;
+        let mut request = custom_payout_request(&id, 100_000, 1_000);
+        request.set_timeout(NO_END);
+        let refused = client.sign_custom_payout_tx(request).await;
+        assert_refused_as_busy(refused, SHORT_WAIT);
+        drop(held);
+        let retry = custom_payout_request(&id, 100_000, 1_000);
+        client.sign_custom_payout_tx(retry).await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn a_call_past_the_wait_limit_is_refused_only_if_it_would_wait() {
+        // It got its thread after the limit, which counts from the arrival of the call.
+        WaitsFor::Thread.run(|waits_for| async move {
+            let [(musig, wallet, id), _] = custom_payout_daemons();
+            let musig = Arc::new(musig);
+            let late_call = || {
+                let (musig, id) = (Arc::clone(&musig), id.clone());
+                tokio::spawn(async move {
+                    let request = custom_payout_request(&id, 100_000, 1_000);
+                    let arrived = arrived_ago(WALLET_STEP_WAIT_LIMIT + Duration::from_secs(5));
+                    musig.sign_custom_payout_tx_arrived(request, arrived).await
+                })
+            };
+            let model = musig.trade_model(&id).unwrap();
+            let shares = Arc::strong_count(&model);
+            let thread = waits_for.held(&musig, &wallet, &id).await;
+            let busy = wallet.wallet.lock().await;
+            let call = late_call();
+            until(|| Arc::strong_count(&model) > shares, "no step").await;
+            drop(thread);
+            let refused = tokio::time::timeout(NO_END, call).await;
+            let refused = refused.expect("a late call waits").unwrap();
+            assert_refused_as_busy(refused, Duration::from_secs(50));
+            assert_eq!(trade_state(&musig, &id), TradeState::Deposit);
+            drop(busy);
+
+            let thread = waits_for.held(&musig, &wallet, &id).await;
+            let call = late_call();
+            until(|| Arc::strong_count(&model) > shares, "no step").await;
+            drop(thread);
+            call.await.unwrap().unwrap();
+            assert_eq!(trade_state(&musig, &id), TradeState::CustomPayoutSigned);
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_that_got_the_wallet_runs_to_its_end_past_the_wait_limit_and_replays() {
+        let wallet = crate::protocol::trade_tests::TestWallet::funded(1);
+        let wallet = Arc::new(TestTradeWallet::new(wallet));
+        let musig = MusigImpl::with_trade_wallet(wallet).with_wait_limit(SHORT_WAIT);
+        trade(&musig, "t");
+        let request = || {
+            Request::new(NonceSharesRequest {
+                trade_id: "t".to_owned(),
+                ..NonceSharesRequest::default()
+            })
+        };
+        let answer = NonceSharesMessage {
+            warning_tx_fee_bump_address: "answer".to_owned(),
+            ..NonceSharesMessage::default()
+        };
+        let (response, arrived) = (answer.clone(), Instant::now());
+        let served = musig
+            .handle_musig_wallet_request(
+                request(),
+                musig.wait_limit.after(arrived),
+                move |_, _, _| {
+                    std::thread::sleep((SHORT_WAIT * 2).saturating_sub(arrived.elapsed()));
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(arrived.elapsed() >= SHORT_WAIT * 2, "past the limit");
+        assert_eq!(served.into_inner(), answer);
+        let replayed = musig
+            .handle_musig_wallet_request(
+                request(),
+                musig.wait_limit.after(Instant::now()),
+                |_, _, _| -> Result<NonceSharesMessage> { panic!("a completed step runs once") },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed.into_inner(), answer);
+    }
+
+    #[test]
+    fn an_abandoned_signing_call_stops_to_wait_for_the_wallet_at_the_shorter_limit() {
+        // Below the 60 s deadline of bisq2's calls, with a margin for the answer.
+        assert_eq!(WALLET_STEP_WAIT_LIMIT, Duration::from_secs(50));
+        WaitsFor::Wallet.run(|waits_for| async move {
+            let [(musig, wallet, id), _] = custom_payout_daemons();
+            let musig = Arc::new(musig);
+            let model = musig.trade_model(&id).unwrap();
+            let idle_shares = Arc::strong_count(&model);
+            let release = waits_for.held(&musig, &wallet, &id).await;
+            let left = Duration::from_millis(500);
+            let arrived = arrived_ago(WALLET_STEP_WAIT_LIMIT.checked_sub(left).unwrap());
+            let call = tokio::spawn({
+                let (musig, id) = (Arc::clone(&musig), id.clone());
+                let request = custom_payout_request(&id, 100_000, 1_000);
+                async move { musig.sign_custom_payout_tx_arrived(request, arrived).await }
+            });
+            // A slow machine can see its step only once its time is over.
+            let parked = || Arc::strong_count(&model) > idle_shares || call.is_finished();
+            until(parked, "no step").await;
+            call.abort();
+            match call.await {
+                Ok(outcome) => assert_refused_as_busy(outcome, WALLET_STEP_WAIT_LIMIT),
+                Err(e) => assert!(e.is_cancelled(), "{e}"),
+            }
+            let ended = || Arc::strong_count(&model) <= idle_shares;
+            until(ended, "the step waits for a busy wallet").await;
+            assert!(wallet.wallet.try_lock().is_err(), "still busy");
+            drop(release);
+            assert_eq!(custom_payout_status(&musig, &id).await, None);
+            let later = custom_payout_request(&id, 100_000, 1_000);
+            musig.sign_custom_payout_tx(later).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_shutdown_ends_a_step_that_waits_for_the_wallet_and_poisons_no_trade() {
+        let [(musig, wallet, id), _] = custom_payout_daemons();
+        let musig = Arc::new(musig);
+        let model = musig.trade_model(&id).unwrap();
+        let idle_shares = Arc::strong_count(&model);
+        let parked = async {
+            let release = WaitsFor::Wallet.held(&musig, &wallet, &id).await;
+            let shares = Arc::strong_count(&model);
+            tokio::spawn({
+                let (musig, id) = (Arc::clone(&musig), id.clone());
+                async move {
+                    let request = custom_payout_request(&id, 100_000, 1_000);
+                    musig.sign_custom_payout_tx(request).await.map(drop)
+                }
+            });
+            until(|| Arc::strong_count(&model) > shares, "no step").await;
+            release
+        };
+        // The shutdown ends the step, with the wallet still held, and not the limit of its wait.
+        assert!(NO_END < WALLET_STEP_WAIT_LIMIT);
+        let start = Instant::now();
+        let release = crate::lifecycle::block_on_bounded(parked, SHORT_WAIT).unwrap();
+        while Arc::strong_count(&model) > idle_shares && start.elapsed() < NO_END {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(Arc::strong_count(&model) <= idle_shares, "a parked step");
+        assert!(wallet.wallet.try_lock().is_err(), "still busy");
+        drop(release);
+        assert!(!model.is_poisoned());
+        assert_eq!(
+            lock_trade_model(&model).unwrap().state(),
+            TradeState::Deposit
+        );
     }
 
     /// A daemon that keeps its trades in `dir` and committed `trader`'s, and what it starts from.

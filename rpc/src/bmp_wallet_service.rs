@@ -524,7 +524,11 @@ impl<S: ChainDataSource + Sync> BMPWalletServiceImpl<S> {
         let Some(wallet) = guard.as_mut() else {
             return Ok(false);
         };
-        wallet.sync_all(chain_data_source).await?;
+        let start = Instant::now();
+        let synced = wallet.sync_all(chain_data_source).await;
+        let held_ms = start.elapsed().as_millis();
+        debug!(held_ms, ok = synced.is_ok(), "A sync held the wallet.");
+        synced?;
         // Before the confidence map, so that no observer sees a confirmation above the tip.
         self.tip_height
             .store(wallet.latest_checkpoint().height(), Ordering::Release);
@@ -737,7 +741,15 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
 
         // Argon2, the page rewrite, the proofs and their busy waits block the thread, for many
         // seconds when another connection locks the file.
-        match task::block_in_place(|| wallet.change_password(&old_password, &new_password)) {
+        let start = Instant::now();
+        let changed = task::block_in_place(|| wallet.change_password(&old_password, &new_password));
+        let held_ms = start.elapsed().as_millis();
+        debug!(
+            held_ms,
+            ok = changed.is_ok(),
+            "A password change held the wallet."
+        );
+        match changed {
             Ok(()) => Ok(()),
             Err(WalletErrorKind::InvalidPassword) => Err(InvalidPassword.into()),
             Err(err @ WalletErrorKind::PasswordChangeUnresolved) => {

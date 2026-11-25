@@ -250,6 +250,15 @@ impl StepStore {
         }
     }
 
+    /// How many steps completed, of all trades.
+    #[cfg(test)]
+    pub(crate) fn completed(&self) -> usize {
+        self.steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     /// Runs `step`, the step of a request, once: as [`Self::replayed`] if it completed, else
     /// `run`, whose response is stored if it succeeds. The caller holds the trade's lock across
     /// the call, so that two equal requests cannot both run.
