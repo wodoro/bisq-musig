@@ -48,6 +48,7 @@ use rpc::pb::musigrpc::{
     TradeOutputSpend, TradeStatus, TxConfirmationStatus,
 };
 use rpc::server::MusigImpl;
+use rpc::trade_store::{RowStatus, TradeRow, TradeStore};
 use rpc::trade_wallet::TradeWallet as _;
 use testenv::{TestEnv, procs};
 use tokio::net::TcpListener;
@@ -3625,6 +3626,87 @@ async fn a_peer_warning_is_answered_by_the_redirect_tx_across_a_restart() -> any
         "the presigned rate on the signed weight, rounded up"
     );
     reorg_after_a_restart(&mut env, &mut t, redirect_txid).await
+}
+
+/// Leaves the test trade's row in the store of the musigd in `dir` with the next number, as a
+/// commit does that fails once it is written, by a connection of its own with the store's `key`.
+/// Returns the number.
+fn move_stored_row(dir: &Path, key: &[u8; 32], role: &str) -> anyhow::Result<u64> {
+    let store = TradeStore::open(&dir.join("data"), key)?;
+    let row = store.trade(TRADE_ID)?.context("the trade has a row")?;
+    let moved = TradeRow {
+        trade_id: TRADE_ID,
+        role,
+        network: "regtest",
+        state: "Deposit",
+        error_state: None,
+        state_seq: row.state_seq + 1,
+        status: RowStatus::Live,
+        record: &row.record,
+    };
+    store.commit(&moved, Some(row.state_seq))?;
+    Ok(moved.state_seq)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_warning_is_answered_over_a_row_the_daemon_does_not_know_and_closes_after_a_restart()
+-> anyhow::Result<()> {
+    // INV-0004-28 end to end on regtest: the buyer's row has a newer number than its daemon knows,
+    // so every commit of the trade is refused. The running daemon still answers the seller's
+    // Warning Tx with its Redirect Tx, which confirms, and the trade stays as it was, `unsettled`.
+    // A restart loads the row and closes the trade on the Redirect Tx.
+    use Side::{Buyer, Seller};
+    let _watchdog = watchdog();
+    let mut env = TestEnv::node_only()?;
+    let mut t = Traders::new(EngineOn::CoreRpc)?;
+    let deposit = trade_to_confirmed_deposit(&mut env, &mut t).await?;
+    let redirect_txid: Txid = deposit.txids.buyers_redirect_tx_id.parse()?;
+    // The key comes from the wallet, which is read while no daemon has it open.
+    t.kill(Buyer);
+    let dir = t.dirs[Buyer as usize].path().to_owned();
+    let key = BMPWallet::load_wallet(
+        DBStorage::File(dir.join("wallet")),
+        Network::Regtest,
+        &Password::check(PASSWORD)?,
+    )?
+    .trade_store_key()?;
+    let buyer = t.start(&env, Buyer).await?;
+    let live = settled_status(buyer, &env, TRADE_ID).await?;
+    assert_eq!((&*live.status, &*live.state), ("live", "Deposit"));
+    let moved = move_stored_row(&dir, &key, "BuyerAsTaker")?;
+    assert_eq!(moved, live.state_seq + 1);
+    let unsettled = TradeStatus {
+        status: "unsettled".to_owned(),
+        ..live
+    };
+    assert_eq!(trade_status(buyer, TRADE_ID).await?, unsettled);
+
+    let warning_tx = publish_warning_when_valid(&mut env, &mut t, Seller).await?;
+    wait_for_mempool(&env, warning_tx.compute_txid(), "the Warning Tx").await?;
+    let rpc = env.bitcoin_core_rpc_client()?;
+    env.mine_block()?;
+    acted_on_tip(t.daemon(Buyer)?, &env).await?;
+    ensure!(
+        rpc.get_mempool_entry(&redirect_txid).is_err(),
+        "the Redirect Tx was sent before the grace ended"
+    );
+    // The grace ends at tip h_W + 1; the seller's Claim Tx is valid from h_W + 5.
+    env.mine_block()?;
+    wait_for_mempool(&env, redirect_txid, "the Redirect Tx").await?;
+    env.mine_block()?;
+    wait_for_state(&mut t, Seller, "BuyersRedirect").await?;
+    let confirmed = rpc.get_raw_transaction_info(&redirect_txid, None)?;
+    assert_eq!(confirmed.confirmations, Some(1));
+    let status = settled_status(t.daemon(Buyer)?, &env, TRADE_ID).await?;
+    assert_eq!(status, unsettled, "nothing is committed");
+
+    t.kill(Buyer);
+    t.start(&env, Buyer).await?;
+    wait_for_state(&mut t, Buyer, "BuyersRedirect").await?;
+    let status = settled_status(t.daemon(Buyer)?, &env, TRADE_ID).await?;
+    assert_eq!(status.status, "live");
+    assert!(status.state_seq > moved, "{status:?}");
+    Ok(())
 }
 
 /// The node's minimum for a new tx, as the daemon's backend reads it.

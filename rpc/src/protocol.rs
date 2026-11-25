@@ -110,6 +110,9 @@ pub struct TradeModel {
     /// The start of the deposit timeout (ADR-0005 D7): the tip at which the Deposit Tx was
     /// signed, until the chain driver sees it in a block. Never set again once cleared.
     deposit_clock: Option<u32>,
+    /// Whether the chain driver saw the Deposit Tx in a block in this run. Not in the record: it
+    /// holds the reclaim back while the store refuses the stopped clock, over every reload.
+    deposit_seen: bool,
     /// `t_F` of ADR-0002 D4, the seller's only: the tip at which it released message F.
     released_tip: Option<u32>,
     /// The known outcome (sent or refused) of the last submission of the finalized custom
@@ -378,6 +381,7 @@ impl TradeModel {
             redirect_receiver_bound: None,
             redirect_reserve_released: false,
             deposit_clock: None,
+            deposit_seen: false,
             released_tip: None,
             custom_payout_last_send: None,
         };
@@ -491,8 +495,10 @@ impl TradeModel {
     }
 
     /// Stops the deposit timeout for good, once the Deposit Tx was in a block: from then on the
-    /// peer may act on it, so its inputs are never reclaimed. Whether the clock ran.
+    /// peer may act on it, so its inputs are not reclaimed in this run, nor in a later one once
+    /// the stop is stored. Whether the clock ran.
     pub const fn stop_deposit_clock(&mut self) -> bool {
+        self.deposit_seen = true;
         self.deposit_clock.take().is_some()
     }
 
@@ -512,14 +518,25 @@ impl TradeModel {
     /// E) moves it to. A buyer that withholds the Deposit Tx may send E, and no step checks the
     /// deposit's confirmation first (BT-01), so E alone must not end the timeout. A trade we moved
     /// on ourselves (our own E or F, a Custom Payout, our Warning Tx) keeps its inputs for the
-    /// Deposit Tx.
+    /// Deposit Tx, and so does one whose Deposit Tx was seen in a block in this run.
     pub fn reclaim_deadline(&self) -> Option<u32> {
         let reclaims = match self.state {
             TradeState::Deposit => true,
             TradeState::BuyerReadyToRelease => !self.am_buyer(),
             _ => false,
         };
-        self.deposit_deadline().filter(|_| reclaims)
+        self.deposit_deadline()
+            .filter(|_| reclaims && !self.deposit_seen)
+    }
+
+    /// Whether the Deposit Tx was seen in a block in this run.
+    pub const fn deposit_seen(&self) -> bool {
+        self.deposit_seen
+    }
+
+    /// Keeps [`Self::deposit_seen`] of the model that this one takes the place of.
+    pub const fn keep_deposit_seen(&mut self, seen: bool) {
+        self.deposit_seen |= seen;
     }
 
     /// Sets the deposit clock as a signed trade's record would hold it.

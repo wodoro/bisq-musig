@@ -292,8 +292,10 @@ pub(super) struct DueReclaim {
 /// The reclaim of our deposit inputs, once the clock that `SignDepositTx` started reached the
 /// deadline ([`TradeModel::reclaim_deadline`]) with the Deposit Tx in no block since: while no
 /// other tx spends one of them and none is queued to. A deposit that was ever in a block stopped
-/// the clock for good (`record_facts`), and a reclaim still queued then is withdrawn, so the peer
-/// never loses a trade it saw confirmed.
+/// the clock for good once that is committed (`record_facts`), and a reclaim still queued then is
+/// withdrawn, so the peer never loses a trade it saw confirmed. While the store refuses the stop,
+/// the model keeps for this run that the deposit was seen; a restart in between loses that
+/// (ADR-0004 D7).
 pub(super) fn due_reclaim(model: &TradeModel, facts: &Facts<'_>) -> Option<Reclaim> {
     let status = facts.status;
     // At every sync with the Deposit Tx in a block, not only at the one that stops the clock, so

@@ -214,6 +214,7 @@ impl TradeModel {
                 .transpose()?,
             redirect_reserve_released: record.redirect_reserve_released,
             deposit_clock: record.deposit_clock_tip,
+            deposit_seen: false,
             released_tip: record.seller_released_tip.filter(|_| !am_buyer),
             custom_payout_last_send: record
                 .custom_payout_last_send

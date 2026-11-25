@@ -153,7 +153,10 @@ service Musig {
   // Ends a trade setup that its own SignDepositTx has not committed, and releases the coins it
   // reserved (ADR-0004 D5, RP-04): the client calls it as soon as it gives up a trade with no
   // successful SignDepositTx answer, for a refused take, a peer gone, a user cancel, or a refused
-  // SignDepositTx (ADR-0004 D7). Decided from the daemon's own record under the trade's lock, never
+  // SignDepositTx (ADR-0004 D7). Past its write-ahead marker the client calls it before it gives up
+  // the trade, once SignDepositTx was refused for good while GetTradeStatus reads "setup": of the
+  // answers of this call only OK ends the trade then (proposed, needs maintainer ratification).
+  // Decided from the daemon's own record under the trade's lock, never
   // from the client's word: a trade whose SignDepositTx committed is TRADE_COMMITTED and keeps its
   // coins reserved until its Deposit Tx or a conflicting spend is final (ADR-0003 D4 (e)); the
   // deposit timeout reclaims them (ADR-0005 D7). The abort is stored before any coin is unlocked;
@@ -352,8 +355,10 @@ message TradeStatus {
   // is not refused and makes the same change again; a refusal, a not applied one too, says nothing
   // about the earlier call. A restart loads a row that such a change wrote, which settles it too,
   // and is needed if the status stays: until then the daemon may be unable to store any change of
-  // the trade, and it then does not answer a confirmed Warning Tx of the peer, whose Claim Tx can
-  // take the escrow once its lock ends.
+  // the trade, so that its steps fail and it does not close. The daemon's answer to a Warning Tx of
+  // the peer does not wait for it, unless the store takes no queue entry for the answer either (the
+  // daemon log then says that a trade tx is not queued): the peer's Claim Tx can then take the
+  // escrow once its lock ends.
   // With a store that is damaged or was replaced a restart can do harm instead: what the daemon
   // still knows of a trade whose row is missing, replaced or damaged is gone after it, and a row
   // that cannot be read can keep the store from opening for every trade. This status is the same
@@ -374,9 +379,10 @@ message TradeStatus {
   uint64 stateSeq = 5;
   // The deposit timeout (ADR-0005 D7): the first tip at which the daemon reclaims this trader's
   // deposit inputs if the Deposit Tx was in no block until then. 0 before SignDepositTx, once the
-  // Deposit Tx was in a block (the timeout then never applies again), for a trade signed by an
-  // older daemon, on a daemon without a chain engine, which reclaims nothing, and once this
-  // trader moved the trade on by its own step (its own E or F, a Custom Payout, its Warning Tx).
+  // Deposit Tx was in a block (the timeout then stops in that run; a restart before this is stored
+  // can forget it, ADR-0004 D7), for a trade signed by an older daemon, on a daemon without a
+  // chain engine, which reclaims nothing, and once this trader moved the trade on by its own step
+  // (its own E or F, a Custom Payout, its Warning Tx).
   // A seller moved to BuyerReadyToRelease by the buyer's E alone keeps its deadline.
   uint32 depositDeadline = 6;
   // Empty, "RECLAIMING" from the deadline, or once a tx other than the Deposit Tx spends or is

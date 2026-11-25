@@ -214,7 +214,8 @@ impl ChainDriver {
 
     /// The closures, answers and due txs that `status` calls for (ADR-0005 D7). Each is derived
     /// from the chain and the model as they are now, so one that fails is taken again at the next
-    /// sync, also after a restart.
+    /// sync, also after a restart. No answer and no due tx waits for the commit of a chain fact
+    /// (INV-0004-28).
     async fn act(&self, trade_id: &str, status: &TradeChainStatus, market: Market) {
         if let Some(swap) = swap_to_close_on(status) {
             self.close_on_swap(trade_id, &swap.tx, swap.block.hash)
@@ -238,9 +239,12 @@ impl ChainDriver {
                 );
                 return;
             };
+            // A failure holds up nothing below, as the peer's Claim Tx does not wait either: the
+            // model is the committed one again if it has one that loads, the answers and due txs
+            // come from it and the chain, and what else follows has a commit of its own or depends
+            // on the chain, the committed deposit clock and a Deposit Tx seen in a block.
             if let Err(e) = self.record_facts(&mut model, status) {
-                warn!(trade_id, error = %e, "The chain facts of the trade are not stored; retrying.");
-                return;
+                warn!(trade_id, error = %e, "The chain facts of the trade are not stored; retrying, and acting on them all the same.");
             }
             if let Err(e) = self.store_payout_send(&mut model) {
                 warn!(trade_id, error = %e, "The custom payout's send outcome is not stored; retrying.");
@@ -276,6 +280,11 @@ impl ChainDriver {
         };
         trade_id.clone_into(&mut next.entry.trade_id);
         if let Some(child_for) = next.child.take() {
+            // The parent first: the change of a child takes a fresh address of the wallet, so none
+            // is built at every sync while the outbox takes no entry.
+            if child_for.replaces().is_none() && !self.queue(&next) {
+                return;
+            }
             let attached = self.attach_child(trade_id, &mut next, &child_for).await;
             if attached && matches!(child_for.parent, ChildParent::Redirect { .. }) {
                 self.memory
@@ -290,8 +299,7 @@ impl ChainDriver {
         let txid = next.entry.txid();
         if let Some(replaced) = next.replaces {
             // Queued before the old one is forgotten, so a crash in between keeps one of them.
-            if let Err(e) = self.engine.enqueue(&next.entry) {
-                warn!(trade_id, error = %e, "The bumped tx is not queued; retrying.");
+            if !self.queue(&next) {
                 return;
             }
             if !next.keep_replaced_until_taken {
@@ -317,6 +325,18 @@ impl ChainDriver {
             }
             Err(e) => warn!(trade_id, %txid, error = %e, "A trade tx is not queued; retrying."),
         }
+    }
+
+    /// Puts the entry of `next` into the outbox, without sending it; false, with a warning, if that
+    /// fails.
+    fn queue(&self, next: &NextTx) -> bool {
+        let entry = &next.entry;
+        self.engine
+            .enqueue(entry)
+            .inspect_err(|e| {
+                warn!(trade_id = entry.trade_id, txid = %entry.txid(), what = next.what, error = %e, "A trade tx is not queued; retrying.");
+            })
+            .is_ok()
     }
 
     /// The tx the trade sends at this sync: a due Swap Tx or a child for one queued alone, else
@@ -364,12 +384,37 @@ impl ChainDriver {
 
     /// Moves the model by the confirmed spends of `status` and commits it: the peer's Warning
     /// Tx, the Custom Payout Tx, a closure on an escrow, the end of the deposit timeout, and the
-    /// error state of a reorg (ADR-0004 D6).
+    /// error state of a reorg (ADR-0004 D6). After an error the model is the committed one, if it
+    /// has one that loads.
     fn record_facts(
         &self,
         model: &mut TradeModel,
         status: &TradeChainStatus,
     ) -> Result<(), Status> {
+        let mut changed = match Self::record_spends(model, status) {
+            Ok(changed) => changed,
+            // Reloads the model of a stored trade, so that no part of the moves stays in memory
+            // only.
+            Err(e) => return self.durable.finish(model, Err(e.into())),
+        };
+        // The deposit timeout ends for good with the Deposit Tx's first block (ADR-0005 D7).
+        if status.deposit.confirmations >= TRIGGER_DEPTH {
+            changed |= model.stop_deposit_clock();
+        }
+        let (reorged, seen) = self.check_reorg(model, status);
+        if changed || reorged {
+            self.durable.finish(model, Ok(()))?;
+        }
+        // Kept only once the model is committed, so that a failed commit sees the reorg again.
+        self.memory
+            .lock()
+            .confirmed
+            .insert(model.trade_id().to_owned(), seen);
+        Ok(())
+    }
+
+    /// Moves the model by the confirmed spends of `status`, and returns whether it changed.
+    fn record_spends(model: &mut TradeModel, status: &TradeChainStatus) -> ModelResult<bool> {
         let me = model.party();
         let mut changed = false;
         for spend in status
@@ -390,20 +435,7 @@ impl ChainDriver {
                 _ => false,
             };
         }
-        // The deposit timeout ends for good with the Deposit Tx's first block (ADR-0005 D7).
-        if status.deposit.confirmations >= TRIGGER_DEPTH {
-            changed |= model.stop_deposit_clock();
-        }
-        let (reorged, seen) = self.check_reorg(model, status);
-        if changed || reorged {
-            self.durable.finish(model, Ok(()))?;
-        }
-        // Kept only once the model is committed, so that a failed commit sees the reorg again.
-        self.memory
-            .lock()
-            .confirmed
-            .insert(model.trade_id().to_owned(), seen);
-        Ok(())
+        Ok(changed)
     }
 
     /// Commits the outcome of the finalized custom payout's last submission once it changed, so

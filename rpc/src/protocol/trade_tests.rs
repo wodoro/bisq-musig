@@ -39,6 +39,8 @@ use crate::pb::musigrpc::{
     PartialSignaturesMessage, SwapTxSignatureResponse,
 };
 
+pub(crate) mod stale_rows;
+
 type Result<T, E = anyhow::Error> = std::result::Result<T, E>;
 
 //noinspection SpellCheckingInspection
@@ -3825,9 +3827,9 @@ impl crate::trade_wallet::TradeWallet for DriverWallet {
 }
 
 /// What a test of the chain driver looks at.
-struct Driven {
-    driver: crate::chain_driver::ChainDriver,
-    chain: Arc<chain::mock::MockChain>,
+pub(crate) struct Driven {
+    pub(crate) driver: crate::chain_driver::ChainDriver,
+    pub(crate) chain: Arc<chain::mock::MockChain>,
     wallet: Arc<DriverWallet>,
     model: Arc<std::sync::Mutex<TradeModel>>,
     trade_id: String,
@@ -3845,7 +3847,11 @@ fn driven_on(trader: Trader, deposit: Option<&Transaction>, lock_failures: u32) 
 
 /// [`driven`], with the trades and the outbox kept in the store in `dir`, as musigd keeps them:
 /// its first tick opens the store.
-fn driven_in(trader: Trader, deposit: &Transaction, dir: &std::path::Path) -> Result<Driven> {
+pub(crate) fn driven_in(
+    trader: Trader,
+    deposit: &Transaction,
+    dir: &std::path::Path,
+) -> Result<Driven> {
     driven_with(trader, Some(deposit), 0, Some(dir))
 }
 
@@ -3855,52 +3861,26 @@ fn driven_with(
     lock_failures: u32,
     dir: Option<&std::path::Path>,
 ) -> Result<Driven> {
-    use crate::durable_trades::DurableTrades;
     use crate::protocol::TradeModelStore as _;
     let chain = Arc::new(chain::mock::MockChain::new());
     let start_height = chain.tip().height;
-    let store_outbox = dir.map(|_| Arc::new(crate::trade_store::StoreOutbox::default()));
-    let outbox: Arc<dyn crate::chain_engine::Outbox> = match &store_outbox {
-        Some(outbox) => Arc::clone(outbox) as _,
-        None => Arc::new(crate::chain_engine::MemoryOutbox::default()),
-    };
-    let engine = Arc::new(crate::chain_engine::ChainEngine::new(
-        Arc::clone(&chain) as _,
-        Arc::clone(&chain) as _,
-        outbox,
-        start_height,
-    ));
-    let durable = match (dir, store_outbox) {
-        (Some(dir), Some(outbox)) => {
-            let durable = DurableTrades::in_dir(dir.to_path_buf(), outbox);
-            durable.set_engine(Arc::clone(&engine));
-            Arc::new(durable)
-        }
-        _ => Arc::default(),
-    };
-    if let Some(deposit) = deposit {
-        chain.mine_with(vec![deposit.clone()]);
-    }
-    let trade_id = trader.model.trade_id.clone();
-    engine.track(&trade_id, trader.model.tracked_trade(start_height)?);
-    let trade_models = Arc::new(crate::protocol::TradeModelMemoryStore::default());
-    assert!(trade_models.add_trade_model(trader.model));
-    let model = trade_models
-        .get_trade_model(&trade_id)
-        .ok_or_else(|| anyhow::anyhow!("just added"))?;
     let wallet = Arc::new(DriverWallet {
         wallet: tokio::sync::Mutex::new(trader.wallet),
         lock_failures: lock_failures.into(),
         published: 0.into(),
     });
-    let driver = crate::chain_driver::ChainDriver {
-        engine,
-        trade_models,
-        trade_wallet: Some(Arc::clone(&wallet) as _),
-        durable,
-        fee_estimator: Arc::default(),
-        memory: crate::chain_driver::DriverMemory::default(),
-    };
+    let driver = driver_on(&chain, &wallet, dir);
+    if let Some(deposit) = deposit {
+        chain.mine_with(vec![deposit.clone()]);
+    }
+    let trade_id = trader.model.trade_id.clone();
+    let tracked = trader.model.tracked_trade(start_height)?;
+    driver.engine.track(&trade_id, tracked);
+    assert!(driver.trade_models.add_trade_model(trader.model));
+    let model = driver
+        .trade_models
+        .get_trade_model(&trade_id)
+        .ok_or_else(|| anyhow::anyhow!("just added"))?;
     Ok(Driven {
         driver,
         chain,
@@ -3910,7 +3890,44 @@ fn driven_with(
     })
 }
 
-fn deposit_of(trade: &Trade) -> Result<Transaction> {
+/// A chain driver without trades on `chain`, with the trades and the outbox kept in the store in
+/// `dir`, if given.
+fn driver_on(
+    chain: &Arc<chain::mock::MockChain>,
+    wallet: &Arc<DriverWallet>,
+    dir: Option<&std::path::Path>,
+) -> crate::chain_driver::ChainDriver {
+    use crate::durable_trades::DurableTrades;
+    let store_outbox = dir.map(|_| Arc::new(crate::trade_store::StoreOutbox::default()));
+    let outbox: Arc<dyn crate::chain_engine::Outbox> = match &store_outbox {
+        Some(outbox) => Arc::clone(outbox) as _,
+        None => Arc::new(crate::chain_engine::MemoryOutbox::default()),
+    };
+    let engine = Arc::new(crate::chain_engine::ChainEngine::new(
+        Arc::clone(chain) as _,
+        Arc::clone(chain) as _,
+        outbox,
+        chain.tip().height,
+    ));
+    let durable = match (dir, store_outbox) {
+        (Some(dir), Some(outbox)) => {
+            let durable = DurableTrades::in_dir(dir.to_path_buf(), outbox);
+            durable.set_engine(Arc::clone(&engine));
+            Arc::new(durable)
+        }
+        _ => Arc::default(),
+    };
+    crate::chain_driver::ChainDriver {
+        engine,
+        trade_models: Arc::default(),
+        trade_wallet: Some(Arc::clone(wallet) as _),
+        durable,
+        fee_estimator: Arc::default(),
+        memory: crate::chain_driver::DriverMemory::default(),
+    }
+}
+
+pub(crate) fn deposit_of(trade: &Trade) -> Result<Transaction> {
     let seller_psbt = trade.seller.model.deposit_psbt()?.clone();
     Ok(trade.buyer.model.signed_deposit_tx_with(seller_psbt)?)
 }

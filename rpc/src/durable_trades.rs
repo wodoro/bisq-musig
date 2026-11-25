@@ -729,9 +729,12 @@ impl DurableTrades {
 
     /// Puts `model` back to its last committed record, if it has one, but keeps a peer share for
     /// our payout that it holds, with the full key it gives: "no error and no reload discards it".
+    /// The same goes for a Deposit Tx that was seen in a block, which no record holds.
     fn reload_keeping_share(&self, model: &mut TradeModel) {
         let received = model.peer_private_key_share_for_my_output();
+        let seen = model.deposit_seen();
         self.reload_model(model);
+        model.keep_deposit_seen(seen);
         if let Some(share) = received {
             let kept = model
                 .set_peer_private_key_share_for_my_output(share)

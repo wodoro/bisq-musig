@@ -6450,6 +6450,118 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_stays_unsettled_after_its_answer_to_a_warning_whose_fact_is_refused() {
+        use crate::protocol::trade_tests::{Trade, deposit_of, driven_in, stale_rows};
+
+        let trade = Trade::set_up(true).unwrap();
+        let warning = trade.seller.model.my_warning_tx().unwrap().tx;
+        let redirect = trade.buyer.model.my_redirect_tx().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let deposit = deposit_of(&trade).unwrap();
+        let id = trade.buyer.model.trade_id().to_owned();
+        let d = driven_in(trade.buyer, &deposit, dir.path()).unwrap();
+        let d = stale_rows::committed(d).await.unwrap();
+        let musig = MusigImpl {
+            trade_models: Arc::clone(&d.driver.trade_models),
+            trade_wallet: d.driver.trade_wallet.clone(),
+            chain_engine: Some(Arc::clone(&d.driver.engine)),
+            durable: Arc::clone(&d.driver.durable),
+            ..MusigImpl::default()
+        };
+        let live = trade_status(&musig, &id).await;
+        assert_eq!((&*live.status, &*live.state), ("live", "Deposit"));
+        in_store(&musig, MOVE_ROW);
+        for block in [vec![warning], vec![]] {
+            d.chain.mine_with(block);
+            d.driver.tick(&mut 0).await;
+        }
+        assert!(d.driver.engine.is_queued(redirect.compute_txid()));
+        let unsettled = TradeStatus {
+            status: "unsettled".to_owned(),
+            warning_obligations_ended: false,
+            ..live
+        };
+        assert_eq!(trade_status(&musig, &id).await, unsettled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deposit_seen_in_a_block_can_be_published_again_past_its_deadline_and_settles() {
+        use crate::protocol::trade_tests::{Trade, deposit_of, stale_rows};
+        use crate::trade_store::FailingDirSync;
+
+        // The taker's commit of `PublishDepositTx` failed once it was written, so the stop of the
+        // deposit clock is refused at the first block. A reorg then takes the Deposit Tx out past
+        // the deadline: nothing is reclaimed, and a repeat of the step is not refused. It makes the
+        // record of the first call, which settles the row, as it did before that block.
+        for buyer in [false, true] {
+            let trade = Trade::set_up(!buyer).unwrap();
+            let deposit = deposit_of(&trade).unwrap();
+            let (trader, peer) = if buyer {
+                (trade.buyer, trade.seller)
+            } else {
+                (trade.seller, trade.buyer)
+            };
+            let peers_psbt = peer.model.deposit_psbt().unwrap().clone();
+            let id = trader.model.trade_id().to_owned();
+            let dir = tempfile::tempdir().unwrap();
+            let d = stale_rows::awaiting_deposit(trader, dir.path()).unwrap();
+            let d = stale_rows::committed(d).await.unwrap();
+            let musig = MusigImpl {
+                trade_models: Arc::clone(&d.driver.trade_models),
+                trade_wallet: d.driver.trade_wallet.clone(),
+                chain_engine: Some(Arc::clone(&d.driver.engine)),
+                durable: Arc::clone(&d.driver.durable),
+                ..MusigImpl::default()
+            };
+            let store = musig.durable.store().expect("open");
+            let written = || store.trade(&id).unwrap().expect("a row");
+            {
+                let model = musig.trade_model(&id).unwrap();
+                let mut model = model.lock().unwrap();
+                let fault = FailingDirSync::new(dir.path()).unwrap();
+                model.combine_deposit_psbts(peers_psbt.clone()).unwrap();
+                assert!(musig.durable.finish(&mut model, Ok(())).is_err());
+                drop(fault);
+            }
+            let first = written();
+            assert_eq!(first.state_seq, 2, "written");
+
+            d.chain.mine_with(vec![deposit]);
+            d.driver.tick(&mut 0).await;
+            d.chain.disconnect(1);
+            for _ in 0..5 {
+                d.chain.mine_with(vec![]);
+                d.driver.tick(&mut 0).await;
+            }
+            let status = trade_status(&musig, &id).await;
+            assert_eq!(
+                (&*status.status, &*status.deposit_timeout),
+                ("unsettled", "")
+            );
+            assert_eq!(status.deposit_deadline, 0);
+            assert_eq!(d.chain.submissions(), [], "no reclaim");
+
+            musig
+                .publish_deposit_tx(Request::new(PublishDepositTxRequest {
+                    trade_id: id.clone(),
+                    peers_deposit_psbt: Some(DepositPsbt {
+                        deposit_psbt: peers_psbt.serialize(),
+                    }),
+                }))
+                .await
+                .map(drop)
+                .unwrap();
+            let row = written();
+            assert_eq!(row.state_seq, 2);
+            assert_eq!(**row.record, **first.record, "the same record");
+            let live = trade_status(&musig, &id).await;
+            assert_eq!((&*live.status, live.state_seq), ("live", 2));
+            assert_eq!((live.deposit_deadline, &*live.deposit_timeout), (0, ""));
+        }
+    }
+
     #[tokio::test]
     async fn a_trade_that_signs_no_payout_any_more_stays_live_whatever_its_row_is() {
         use crate::protocol::trade_tests::{Trade, Trader};
