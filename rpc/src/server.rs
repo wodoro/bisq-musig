@@ -75,7 +75,8 @@ use crate::wallet::{TxConfidence, WalletService};
 ///
 /// Every step runs on the blocking pool (RD-31): it does wallet and signing work that must not
 /// stall the async workers, and it runs to its end once started, also when its client cancels
-/// or times out, so that a retry finds the step completed and replays it (ADR-0009 D4).
+/// or times out, so that a retry finds the step completed and replays it (ADR-0009 D4). Only a
+/// new custom payout signature is refused past [`CUSTOM_PAYOUT_SIGN_LIMIT`].
 #[derive(Default)]
 pub struct MusigImpl {
     trade_models: Arc<TradeModelMemoryStore>,
@@ -449,6 +450,60 @@ impl MusigImpl {
                 })
             })
             .await
+        })
+        .await
+    }
+
+    /// `SignCustomPayoutTx` of a call that came at `arrived`: it makes a new signature only within
+    /// [`CUSTOM_PAYOUT_SIGN_LIMIT`] of that, and answers a replay, which signs nothing, at any age.
+    async fn sign_custom_payout_tx_arrived(
+        &self,
+        request: Request<CustomPayoutPsbtRequest>,
+        arrived: Instant,
+    ) -> Result<Response<CustomPayoutPsbt>> {
+        let engine = self.chain_engine.clone();
+        // Read before the wallet and the trade are locked, as for `PublishWarningTx`.
+        let relay_floor = self.relay_floor().await;
+        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
+            let (seller_amount, fee_rate) = custom_payout_values(&request)?;
+            // The stored PSBT, after a restart too, as the step store keeps responses in memory.
+            // A replay is never refused for a floor that rose since: it signs nothing.
+            let psbt =
+                if let Some(psbt) = trade_model.custom_payout_replay(seller_amount, fee_rate)? {
+                    psbt
+                } else {
+                    if let Some(engine) = &engine {
+                        let status = engine.subscribe(&request.trade_id).borrow().clone();
+                        let queued = engine.queued_for(&request.trade_id);
+                        let timed_out = deposit_timeout(trade_model, status.as_ref(), &queued);
+                        check_custom_payout_inputs(status.as_ref(), timed_out)?;
+                        // Without a floor nothing tells that the node takes the payout, as for
+                        // `PublishWarningTx`; a daemon without an engine has none to ask.
+                        let floor = relay_floor.ok_or_else(|| {
+                            error::status(
+                                Reason::ChainBackendUnavailable,
+                                "the node gave no relay floor for the Custom Payout Tx",
+                            )
+                        })?;
+                        let (_, fee, weight) =
+                            trade_model.preview_custom_payout(seller_amount, fee_rate)?;
+                        check_custom_payout_relay_floor(fee, weight, floor)?;
+                    }
+                    check_custom_payout_in_time(&request.trade_id, arrived)?;
+                    trade_model.sign_custom_payout(seller_amount, fee_rate, wallet)?
+                };
+            let txid = psbt.unsigned_tx.compute_txid();
+            if let Some(engine) = &engine {
+                // The engine knows the payout by its txid from its first signature on, so that
+                // the peer's finalization is classified at once.
+                engine.set_custom_payout(&request.trade_id, txid);
+            }
+            Ok(CustomPayoutPsbt {
+                psbt: psbt.serialize(),
+                tx_id: txid.to_string(),
+                buyers_payout_amount_including_fee: output_sats(&psbt.unsigned_tx, 0),
+                sellers_payout_amount_including_fee: output_sats(&psbt.unsigned_tx, 1),
+            })
         })
         .await
     }
@@ -1339,6 +1394,12 @@ impl musig_server::Musig for MusigImpl {
                         "setup"
                     } else if durable.is_degraded(&trade_id) {
                         "degraded"
+                    } else if matches!(state, TradeState::Deposit | TradeState::BuyerReadyToRelease)
+                        && !durable.is_settled(&trade_id)
+                    {
+                        // A custom payout signature may be in the store, and a client reads from
+                        // `live` without a payout that there is none.
+                        "unsettled"
                     } else {
                         "live"
                     };
@@ -1797,50 +1858,8 @@ impl musig_server::Musig for MusigImpl {
         &self,
         request: Request<CustomPayoutPsbtRequest>,
     ) -> Result<Response<CustomPayoutPsbt>> {
-        let engine = self.chain_engine.clone();
-        // Read before the wallet and the trade are locked, as for `PublishWarningTx`.
-        let relay_floor = self.relay_floor().await;
-        self.handle_musig_wallet_request(request, move |request, trade_model, wallet| {
-            let (seller_amount, fee_rate) = custom_payout_values(&request)?;
-            // The stored PSBT, after a restart too, as the step store keeps responses in memory.
-            // A replay is never refused for a floor that rose since: it signs nothing.
-            let psbt =
-                if let Some(psbt) = trade_model.custom_payout_replay(seller_amount, fee_rate)? {
-                    psbt
-                } else {
-                    if let Some(engine) = &engine {
-                        let status = engine.subscribe(&request.trade_id).borrow().clone();
-                        let queued = engine.queued_for(&request.trade_id);
-                        let timed_out = deposit_timeout(trade_model, status.as_ref(), &queued);
-                        check_custom_payout_inputs(status.as_ref(), timed_out)?;
-                        // Without a floor nothing tells that the node takes the payout, as for
-                        // `PublishWarningTx`; a daemon without an engine has none to ask.
-                        let floor = relay_floor.ok_or_else(|| {
-                            error::status(
-                                Reason::ChainBackendUnavailable,
-                                "the node gave no relay floor for the Custom Payout Tx",
-                            )
-                        })?;
-                        let (_, fee, weight) =
-                            trade_model.preview_custom_payout(seller_amount, fee_rate)?;
-                        check_custom_payout_relay_floor(fee, weight, floor)?;
-                    }
-                    trade_model.sign_custom_payout(seller_amount, fee_rate, wallet)?
-                };
-            let txid = psbt.unsigned_tx.compute_txid();
-            if let Some(engine) = &engine {
-                // The engine knows the payout by its txid from its first signature on, so that
-                // the peer's finalization is classified at once.
-                engine.set_custom_payout(&request.trade_id, txid);
-            }
-            Ok(CustomPayoutPsbt {
-                psbt: psbt.serialize(),
-                tx_id: txid.to_string(),
-                buyers_payout_amount_including_fee: output_sats(&psbt.unsigned_tx, 0),
-                sellers_payout_amount_including_fee: output_sats(&psbt.unsigned_tx, 1),
-            })
-        })
-        .await
+        self.sign_custom_payout_tx_arrived(request, Instant::now())
+            .await
     }
 
     /// ADR-0006 D5 in three parts. The step verifies the peer's signatures, stores the signed tx
@@ -1905,6 +1924,34 @@ impl musig_server::Musig for MusigImpl {
         .await?;
         Ok(response)
     }
+}
+
+/// How long after its arrival a `SignCustomPayoutTx` may make a new signature. Counted from the
+/// arrival, so every wait is in it: for the relay floor, a thread of the blocking pool, the wallet
+/// and the trade. A call that has not signed by then never does, so a client that lost the answer
+/// learns from `GetTradeStatus` whether the trade is signed, once this time and the time the call
+/// needed to arrive are over. Not below the deadline of a client's call (60 s for bisq2), which
+/// starts before the arrival, so that a client with that deadline is not refused while it waits.
+const CUSTOM_PAYOUT_SIGN_LIMIT: Duration = Duration::from_secs(60);
+
+/// Refuses a new custom payout signature past [`CUSTOM_PAYOUT_SIGN_LIMIT`]. Called with the trade
+/// locked until the step is committed: `GetTradeStatus` takes the same lock, so a status without
+/// the payout, read past the limit of a call, is not followed by the call's signature.
+fn check_custom_payout_in_time(trade_id: &str, arrived: Instant) -> Result<()> {
+    let age = arrived.elapsed();
+    if age < CUSTOM_PAYOUT_SIGN_LIMIT {
+        return Ok(());
+    }
+    // Nothing else logs the end of a call whose client gave up.
+    warn!(
+        trade_id,
+        ?age,
+        "A call that waited too long signs no custom payout."
+    );
+    Err(error::status(
+        Reason::DaemonNotReady,
+        "the call waited too long: it signs no custom payout",
+    ))
 }
 
 /// The seller amount and fee rate of a custom payout request.
@@ -3677,6 +3724,20 @@ mod tests {
             ended(musig(Some(&engine), degraded)).await,
             ("degraded".to_owned(), false)
         );
+        // A store that holds another row of the trade, which is in Deposit, than it committed.
+        let moved = tempfile::tempdir().unwrap();
+        let durable = Arc::new(DurableTrades::in_dir(moved.path().into(), Arc::default()));
+        let wallet = crate::durable_trades::tests::StoreWallet::new(
+            crate::protocol::trade_tests::TestWallet::funded(0),
+        );
+        let loaded = TradeModelMemoryStore::default();
+        durable.open(&loaded, &wallet).await.unwrap();
+        let model = trade_models.get_trade_model(&trade_id).unwrap();
+        durable.commit(&model.lock().unwrap()).unwrap();
+        let stored = || musig(Some(&engine), Arc::clone(&durable));
+        assert_eq!(ended(stored()).await, live());
+        in_store(&stored(), MOVE_ROW);
+        assert_eq!(ended(stored()).await, ("unsettled".to_owned(), false));
         // A store that holds no commit of the trade: still in setup.
         let uncommitted = Arc::new(DurableTrades::in_dir(
             store.path().to_path_buf(),
@@ -5967,6 +6028,697 @@ mod tests {
             .custom_payout()
             .map(|(tx, ..)| tx.compute_txid().to_string());
         assert_eq!(stored, Some(signed.into_inner().tx_id));
+    }
+
+    /// Returns once `done`, which takes no longer than 30 s in a test that passes.
+    async fn until(done: impl Fn() -> bool, what: &str) {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(30), wait).await;
+        assert!(waited.is_ok(), "{what}");
+    }
+
+    /// What a signing call waits for before its step runs.
+    #[derive(Copy, Clone, Debug)]
+    enum WaitsFor {
+        Wallet,
+        Trade,
+        /// A thread of the blocking pool.
+        Thread,
+    }
+
+    impl WaitsFor {
+        const ALL: [Self; 3] = [Self::Wallet, Self::Trade, Self::Thread];
+
+        /// Runs `test` on a runtime of its own, whose blocking pool has no thread beside the one
+        /// that a [`Self::Thread`] takes away, or else one for a status read beside the step. The
+        /// pool is not waited for, as a failed test may leave a step parked in it.
+        fn run<F: Future<Output = ()> + Send + 'static>(self, test: impl FnOnce(Self) -> F) {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(if matches!(self, Self::Thread) { 1 } else { 2 })
+                .enable_all()
+                .build()
+                .unwrap();
+            let outcome = runtime.block_on(runtime.spawn(test(self)));
+            runtime.shutdown_background();
+            outcome.unwrap();
+        }
+
+        /// Keeps what is waited for until the returned sender is dropped.
+        async fn held(
+            self,
+            musig: &MusigImpl,
+            wallet: &Arc<TestTradeWallet>,
+            trade_id: &str,
+        ) -> std::sync::mpsc::Sender<()> {
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (started, start) = tokio::sync::oneshot::channel();
+            let hold = move || {
+                started.send(()).unwrap();
+                released.recv().unwrap_err();
+            };
+            match self {
+                Self::Wallet => {
+                    let wallet = Arc::clone(wallet);
+                    std::thread::spawn(move || {
+                        let _held = wallet.wallet.blocking_lock();
+                        hold();
+                    });
+                }
+                Self::Trade => {
+                    let model = musig.trade_model(trade_id).unwrap();
+                    std::thread::spawn(move || {
+                        let _held = model.lock().unwrap();
+                        hold();
+                    });
+                }
+                Self::Thread => drop(tokio::task::spawn_blocking(hold)),
+            }
+            start.await.unwrap();
+            release
+        }
+    }
+
+    /// A signing call whose step is parked and whose client gave it up.
+    struct AbandonedCall {
+        waits_for: WaitsFor,
+        model: Arc<Mutex<TradeModel>>,
+        idle_shares: usize,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl AbandonedCall {
+        async fn new(
+            musig: &Arc<MusigImpl>,
+            wallet: &Arc<TestTradeWallet>,
+            trade_id: &str,
+            waits_for: WaitsFor,
+            arrived: Option<Instant>,
+        ) -> Self {
+            let model = musig.trade_model(trade_id).unwrap();
+            let idle_shares = Arc::strong_count(&model);
+            let release = waits_for.held(musig, wallet, trade_id).await;
+            let shares = Arc::strong_count(&model);
+            let call = tokio::spawn({
+                let musig = Arc::clone(musig);
+                let request = custom_payout_request(trade_id, 100_000, 1_000);
+                async move {
+                    match arrived {
+                        Some(arrived) => {
+                            musig.sign_custom_payout_tx_arrived(request, arrived).await
+                        }
+                        None => musig.sign_custom_payout_tx(request).await,
+                    }
+                }
+            });
+            // The step takes a share of the trade along onto the blocking pool.
+            let parked = || {
+                assert!(!call.is_finished(), "{waits_for:?}");
+                Arc::strong_count(&model) > shares
+            };
+            until(parked, &format!("{waits_for:?}: no step")).await;
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled(), "{waits_for:?}");
+            assert!(Arc::strong_count(&model) > shares, "{waits_for:?}: parked");
+            Self {
+                waits_for,
+                model,
+                idle_shares,
+                release,
+            }
+        }
+
+        /// Ends the wait, and returns once the step ran to its end.
+        async fn released(self) {
+            drop(self.release);
+            let ended = || Arc::strong_count(&self.model) <= self.idle_shares;
+            until(ended, &format!("{:?}: the step goes on", self.waits_for)).await;
+        }
+    }
+
+    #[test]
+    fn an_abandoned_signing_call_still_signs_once_it_gets_its_turn() {
+        // A signing call is not stopped when its client gives up, wherever it waits. So a status
+        // without the payout, read meanwhile, does not tell that the call will not sign.
+        for waits_for in WaitsFor::ALL {
+            waits_for.run(|waits_for| async move {
+                let [(musig, wallet, id), _] = custom_payout_daemons();
+                let musig = Arc::new(musig);
+                let call = AbandonedCall::new(&musig, &wallet, &id, waits_for, None).await;
+                // The status needs the trade and a thread itself.
+                if matches!(waits_for, WaitsFor::Wallet) {
+                    assert_eq!(custom_payout_status(&musig, &id).await, None);
+                }
+                call.released().await;
+                let signed = custom_payout_status(&musig, &id).await;
+                assert!(signed.is_some(), "{waits_for:?}");
+            });
+        }
+    }
+
+    /// The arrival of a call that is `age` old.
+    fn arrived_ago(age: Duration) -> Instant {
+        Instant::now().checked_sub(age).unwrap()
+    }
+
+    #[test]
+    fn an_abandoned_signing_call_never_signs_past_its_limit() {
+        // Wherever the call waits, also when its time was not over as the wait began. A status
+        // without the payout, read from then on, stays true. A later call signs.
+        for waits_for in WaitsFor::ALL {
+            waits_for.run(|waits_for| async move {
+                let [(musig, wallet, id), _] = custom_payout_daemons();
+                let musig = Arc::new(musig);
+                let left = Duration::from_millis(500);
+                let arrived = arrived_ago(CUSTOM_PAYOUT_SIGN_LIMIT.checked_sub(left).unwrap());
+                let call = AbandonedCall::new(&musig, &wallet, &id, waits_for, Some(arrived)).await;
+                tokio::time::sleep(left).await;
+                call.released().await;
+                let signed = custom_payout_status(&musig, &id).await;
+                assert_eq!(signed, None, "{waits_for:?}");
+                assert_eq!(
+                    trade_state(&musig, &id),
+                    TradeState::Deposit,
+                    "{waits_for:?}"
+                );
+                let later = custom_payout_request(&id, 100_000, 1_000);
+                musig.sign_custom_payout_tx(later).await.unwrap();
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_custom_payout_signature_is_refused_as_not_applied_and_a_late_replay_is_not() {
+        // The limit is not below the 60 s deadline of bisq2's trade calls, so no call with that
+        // deadline is refused while its client still waits.
+        assert_eq!(CUSTOM_PAYOUT_SIGN_LIMIT, Duration::from_secs(60));
+        let [(musig, _, id), _] = custom_payout_daemons();
+        let call = |musig: &Arc<MusigImpl>, age: Duration| {
+            let (musig, request) = (
+                Arc::clone(musig),
+                custom_payout_request(&id, 100_000, 1_000),
+            );
+            let arrived = arrived_ago(age);
+            async move { musig.sign_custom_payout_tx_arrived(request, arrived).await }
+        };
+        let musig = Arc::new(musig);
+        let refused = call(&musig, CUSTOM_PAYOUT_SIGN_LIMIT)
+            .await
+            .expect_err("past its limit");
+        assert_eq!(
+            refusal(&refused),
+            (Reason::DaemonNotReady, Outcome::NotAppliedRetryable, None),
+            "{refused}"
+        );
+        // Of the call and not of the trade, which an earlier call may have signed in the store.
+        assert_eq!(
+            refused.message(),
+            "the call waited too long: it signs no custom payout"
+        );
+        assert_eq!(trade_state(&musig, &id), TradeState::Deposit);
+        assert_eq!(custom_payout_status(&musig, &id).await, None);
+
+        let signed = call(&musig, Duration::from_secs(30)).await.unwrap();
+        let signed = signed.into_inner();
+        // Replayed from the stored step, and after a restart from the trade's record.
+        let late = CUSTOM_PAYOUT_SIGN_LIMIT + Duration::from_secs(1);
+        let replayed = call(&musig, late).await.unwrap().into_inner();
+        assert_eq!(replayed, signed);
+        let restarted = Arc::new(restarted(&musig, &id).0);
+        let replayed = call(&restarted, late).await.unwrap().into_inner();
+        assert_eq!(replayed, signed);
+    }
+
+    #[tokio::test]
+    async fn a_late_custom_payout_signature_is_refused_with_a_chain_engine_too() {
+        // After the checks that need one, which this call passes.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting =
+            Posting::new(Some(kwu(1_000)), Amount::ZERO, DepositAt::Buried(0), outbox).await;
+        let musig = posting.daemon();
+        let call = |age| {
+            let request = custom_payout_request(&posting.trade_id, 100_000, 1_001);
+            musig.sign_custom_payout_tx_arrived(request, arrived_ago(age))
+        };
+        let refused = call(CUSTOM_PAYOUT_SIGN_LIMIT).await.expect_err("too late");
+        assert_eq!(
+            refusal(&refused),
+            (Reason::DaemonNotReady, Outcome::NotAppliedRetryable, None),
+            "{refused}"
+        );
+        assert_eq!(state_of(&musig), TradeState::Deposit);
+        call(Duration::from_secs(30)).await.unwrap();
+        assert_eq!(state_of(&musig), TradeState::CustomPayoutSigned);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_served_signing_call_never_signs_60_s_after_its_arrival() {
+        // The arrival and the limit of the service itself, on the server of musigd (without its
+        // token check): the client's deadline ends the call, which gets the trade after 60 s. It
+        // waits for that and not for the wallet, so that a shorter limit of the wait for the
+        // wallet would not end it first.
+        let [(musig, wallet, id), _] = custom_payout_daemons();
+        let musig = Arc::new(musig);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            crate::daemon::server_builder(
+                crate::daemon::KEEPALIVE_INTERVAL,
+                crate::daemon::KEEPALIVE_TIMEOUT,
+            )
+            .add_service(MusigServer::from_arc(Arc::clone(&musig)))
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+        );
+        let mut client =
+            crate::pb::musigrpc::musig_client::MusigClient::connect(format!("http://{addr}"))
+                .await
+                .unwrap();
+
+        let model = musig.trade_model(&id).unwrap();
+        let idle_shares = Arc::strong_count(&model);
+        let release = WaitsFor::Trade.held(&musig, &wallet, &id).await;
+        let held_shares = Arc::strong_count(&model);
+        let mut request = custom_payout_request(&id, 100_000, 1_000);
+        request.set_timeout(Duration::from_millis(500));
+        client.sign_custom_payout_tx(request).await.unwrap_err();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(Arc::strong_count(&model) > held_shares, "parked");
+        drop(release);
+        until(|| Arc::strong_count(&model) <= idle_shares, "a step").await;
+        assert_eq!(custom_payout_status(&musig, &id).await, None);
+        let later = custom_payout_request(&id, 100_000, 1_000);
+        client.sign_custom_payout_tx(later).await.unwrap();
+        server.abort();
+    }
+
+    /// A daemon that keeps its trades in `dir` and committed `trader`'s, and what it starts from.
+    async fn storing_daemon(
+        dir: PathBuf,
+        trader: Box<crate::protocol::trade_tests::Trader>,
+    ) -> (MusigImpl, impl Fn() -> MusigImpl, String) {
+        let wallet = Arc::new(crate::durable_trades::tests::StoreWallet::new(
+            trader.wallet,
+        ));
+        let start = move || {
+            MusigImpl::with_trade_wallet(Arc::clone(&wallet) as _)
+                .with_trade_store(dir.clone(), Arc::default())
+        };
+        let musig = start();
+        musig.trades_ready().await.unwrap();
+        musig.durable.commit(&trader.model).unwrap();
+        let trade_id = trader.model.trade_id().to_owned();
+        assert!(musig.trade_models.add_trade_model(trader.model));
+        (musig, start, trade_id)
+    }
+
+    async fn trade_status(musig: &MusigImpl, trade_id: &str) -> TradeStatus {
+        musig
+            .get_trade_status(Request::new(GetTradeStatusRequest {
+                trade_id: trade_id.to_owned(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    /// Runs `sql` on the trade store of `musig`.
+    fn in_store(musig: &MusigImpl, sql: &str) {
+        let store = musig.durable.store().expect("open");
+        store.execute_for_test(sql).unwrap();
+    }
+
+    /// Leaves the row of every trade as a commit does that the daemon does not know of.
+    const MOVE_ROW: &str = "UPDATE trades SET state_seq = state_seq + 1";
+
+    #[tokio::test]
+    async fn a_trade_that_may_still_sign_a_payout_is_unsettled_while_its_row_is_not_the_known_one()
+    {
+        use crate::protocol::trade_tests::Trade;
+
+        for state in ["Deposit", "BuyerReadyToRelease"] {
+            let mut trade = Trade::set_up(true).unwrap();
+            if state == "BuyerReadyToRelease" {
+                trade.release_swap_partial_signature().unwrap();
+            }
+            for trader in [Box::new(trade.buyer), Box::new(trade.seller)] {
+                let dir = tempfile::tempdir().unwrap();
+                let (musig, _, id) = storing_daemon(dir.path().into(), trader).await;
+                in_store(
+                    &musig,
+                    "CREATE TEMP TABLE kept AS SELECT * FROM main.trades",
+                );
+                let live = trade_status(&musig, &id).await;
+                assert_eq!((&*live.status, &*live.state), ("live", state));
+                for change in [
+                    MOVE_ROW,
+                    "UPDATE trades SET record = x'00'",
+                    "UPDATE trades SET status = 'aborted'",
+                    "UPDATE trades SET status = 'unreadable'",
+                    "DELETE FROM trades",
+                ] {
+                    in_store(&musig, change);
+                    let unsettled = TradeStatus {
+                        status: "unsettled".to_owned(),
+                        ..live.clone()
+                    };
+                    assert_eq!(trade_status(&musig, &id).await, unsettled, "{change}");
+                    in_store(
+                        &musig,
+                        "DELETE FROM main.trades; INSERT INTO main.trades SELECT * FROM kept",
+                    );
+                    assert_eq!(trade_status(&musig, &id).await, live, "after {change}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_trade_keeps_its_deposit_timeout() {
+        // A client ends the trade by it. With a chain engine, as without one it is always empty.
+        let outbox = Arc::new(MemoryOutbox::default());
+        let mut posting = Posting::new(None, Amount::ZERO, DepositAt::Unconfirmed, outbox).await;
+        let id = posting.trade_id.clone();
+        let model = posting.trade_models.get_trade_model(&id).unwrap();
+        let start = posting.chain.tip().height;
+        let own_input = {
+            let mut model = model.lock().unwrap();
+            model.set_deposit_clock_for_test(Some(start));
+            model.my_deposit_inputs().unwrap()[0]
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let durable = Arc::new(DurableTrades::in_dir(dir.path().into(), Arc::default()));
+        let wallet = crate::durable_trades::tests::StoreWallet::new(
+            crate::protocol::trade_tests::TestWallet::funded(0),
+        );
+        let loaded = TradeModelMemoryStore::default();
+        durable.open(&loaded, &wallet).await.unwrap();
+        durable.commit(&model.lock().unwrap()).unwrap();
+        let musig = MusigImpl {
+            durable,
+            ..posting.daemon()
+        };
+        let reclaim = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![bdk_wallet::bitcoin::TxIn {
+                previous_output: own_input,
+                ..Default::default()
+            }],
+            output: vec![],
+        };
+        posting.chain.mine_with(vec![reclaim]);
+        for (blocks, timeout) in [
+            (0, "RECLAIMING"),
+            (protocol::chain_watch::FINAL_DEPTH - 1, "RECLAIMED"),
+        ] {
+            posting.chain.mine_blocks(blocks);
+            posting.engine.sync(&NoSwapTx).await.unwrap();
+            let live = trade_status(&musig, &id).await;
+            assert_eq!((&*live.status, &*live.deposit_timeout), ("live", timeout));
+            assert_ne!(live.deposit_deadline, 0);
+            in_store(&musig, MOVE_ROW);
+            let unsettled = TradeStatus {
+                status: "unsettled".to_owned(),
+                ..live
+            };
+            assert_eq!(trade_status(&musig, &id).await, unsettled);
+            in_store(&musig, "UPDATE trades SET state_seq = 1");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_that_signs_no_payout_any_more_stays_live_whatever_its_row_is() {
+        use crate::protocol::trade_tests::{Trade, Trader};
+
+        // A client decides a close by the status of these, which is certain without the row.
+        async fn stays_live(trader: Box<Trader>, state: &str) {
+            let dir = tempfile::tempdir().unwrap();
+            let (musig, _, id) = storing_daemon(dir.path().into(), trader).await;
+            for change in [MOVE_ROW, "DELETE FROM trades"] {
+                in_store(&musig, change);
+                let read = status(&musig, &id).await.unwrap();
+                assert_eq!(read, ("live".into(), state.into(), 1), "{change}");
+            }
+        }
+        let mut trade = Trade::set_up(true).unwrap();
+        let signer = &mut trade.buyer;
+        signer
+            .model
+            .sign_custom_payout(
+                Amount::from_sat(100_000),
+                FeeRate::from_sat_per_kwu(1_000),
+                &mut signer.wallet,
+            )
+            .unwrap();
+        stays_live(Box::new(trade.buyer), "CustomPayoutSigned").await;
+
+        let mut trade = Trade::set_up(true).unwrap();
+        trade.release_swap_partial_signature().unwrap();
+        let seller = &mut trade.seller.model;
+        seller.compute_signed_swap_tx().unwrap();
+        seller.set_seller_ready_to_release().unwrap();
+        let share = *seller.my_private_key_share_for_peer_output().unwrap();
+        stays_live(Box::new(trade.seller), "SellerReadyToRelease").await;
+
+        let buyer = &mut trade.buyer;
+        buyer.model.set_penalty_tx_fee_rate(None).unwrap();
+        buyer.model.compute_unsigned_penalty_tx().unwrap();
+        buyer
+            .model
+            .set_peer_private_key_share_for_my_output(share)
+            .unwrap();
+        buyer.model.aggregate_private_keys_for_my_output().unwrap();
+        buyer.model.compute_signed_penalty_tx().unwrap();
+        buyer
+            .model
+            .close_trade(ClosureType::Cooperative, &mut buyer.wallet)
+            .unwrap();
+        stays_live(Box::new(trade.buyer), "TradeClosed:Cooperative").await;
+    }
+
+    #[tokio::test]
+    async fn a_degraded_trade_stays_degraded_whatever_its_row_is() {
+        use crate::protocol::trade_tests::Trade;
+
+        for released in [false, true] {
+            let mut trade = Trade::set_up(true).unwrap();
+            if released {
+                trade.release_swap_partial_signature().unwrap();
+            }
+            // It signs nothing anew, and the restart that found it degraded read its row.
+            let dir = tempfile::tempdir().unwrap();
+            let (musig, _, id) = storing_daemon(dir.path().into(), Box::new(trade.seller)).await;
+            musig.durable.mark_degraded_for_test(&id);
+            for change in [MOVE_ROW, "DELETE FROM trades"] {
+                in_store(&musig, change);
+                assert_eq!(status(&musig, &id).await.unwrap().0, "degraded", "{change}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trade_whose_failed_step_kept_a_key_share_stays_live() {
+        // The trade in memory is then ahead of its row, which is the one committed last.
+        use crate::protocol::trade_tests::Trade;
+
+        let mut trade = Trade::set_up(true).unwrap();
+        trade.release_swap_partial_signature().unwrap();
+        let seller = &mut trade.seller.model;
+        seller.compute_signed_swap_tx().unwrap();
+        seller.set_seller_ready_to_release().unwrap();
+        let share = seller.my_private_key_share_for_peer_output().unwrap();
+        let close = CloseTradeRequest {
+            trade_id: trade.buyer.model.trade_id().to_owned(),
+            my_output_peers_prv_key_share: Some(share.serialize().to_vec()),
+            ..CloseTradeRequest::default()
+        };
+        let committed = trade.buyer.model.encode_record();
+        let dir = tempfile::tempdir().unwrap();
+        let (musig, _, id) = storing_daemon(dir.path().into(), Box::new(trade.buyer)).await;
+        musig.durable.store().unwrap().fail_commits().unwrap();
+        let failed = musig.close_trade(Request::new(close)).await;
+        assert_eq!(reason_of(&failed.unwrap_err()), Reason::StoreFailure);
+        let model = musig.trade_model(&id).unwrap();
+        assert_ne!(model.lock().unwrap().encode_record(), committed);
+        assert_eq!(
+            status(&musig, &id).await.unwrap(),
+            ("live".into(), "BuyerReadyToRelease".into(), 1)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_payout_signature_that_a_failed_commit_wrote_is_unsettled_until_the_daemon_knows_it()
+    {
+        use crate::protocol::trade_tests::Trade;
+        use crate::trade_store::FailingDirSync;
+
+        // The retry of the call finds the row of the first, and a restart loads it.
+        for (released, restart) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut trade = Trade::set_up(true).unwrap();
+            if released {
+                trade.release_swap_partial_signature().unwrap();
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (mut musig, start, id) =
+                storing_daemon(dir.path().into(), Box::new(trade.seller)).await;
+            let request = || custom_payout_request(&id, 100_000, 1_000);
+            let live = trade_status(&musig, &id).await;
+            assert_eq!(live.status, "live");
+            let wanted = musig.preview_custom_payout_tx(request()).await.unwrap();
+
+            let fault = FailingDirSync::new(dir.path()).unwrap();
+            let failed = musig
+                .sign_custom_payout_tx(request())
+                .await
+                .expect_err("the commit fails");
+            assert_eq!(
+                refusal(&failed),
+                (Reason::StoreFailure, Outcome::MaybeApplied, None),
+                "{failed}"
+            );
+            let unsettled = TradeStatus {
+                status: "unsettled".to_owned(),
+                ..live
+            };
+            assert_eq!(trade_status(&musig, &id).await, unsettled);
+            drop(fault);
+            assert_eq!(
+                trade_status(&musig, &id).await,
+                unsettled,
+                "until it is known"
+            );
+
+            if restart {
+                drop(musig);
+                musig = start();
+                musig.trades_ready().await.unwrap();
+            } else {
+                // Another split, signed beside the one in the store, does not leave the daemon
+                // and does not take the place of the stored one.
+                let other = custom_payout_request(&id, 100_001, 1_000);
+                let refused = musig.sign_custom_payout_tx(other).await.unwrap_err();
+                assert_eq!(
+                    refusal(&refused),
+                    (Reason::StoreFailure, Outcome::MaybeApplied, None),
+                    "{refused}"
+                );
+                assert_eq!(trade_status(&musig, &id).await, unsettled);
+                musig.sign_custom_payout_tx(request()).await.unwrap();
+            }
+            let settled = trade_status(&musig, &id).await;
+            assert_eq!(
+                (&*settled.status, &*settled.state, settled.state_seq),
+                ("live", "CustomPayoutSigned", 2)
+            );
+            let payout = settled.custom_payout.expect("signed");
+            assert_eq!(payout.tx_id, wanted.into_inner().tx_id);
+            let replayed = musig.sign_custom_payout_tx(request()).await.unwrap();
+            assert_eq!(replayed.into_inner().tx_id, payout.tx_id);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_release_or_close_that_a_failed_commit_wrote_is_unsettled_until_the_daemon_knows_it()
+    {
+        use crate::protocol::trade_tests::Trade;
+        use crate::trade_store::FailingDirSync;
+
+        fn assert_failed<T: std::fmt::Debug>(call: Result<T>) {
+            let expected = (Reason::StoreFailure, Outcome::MaybeApplied, None);
+            assert_eq!(refusal(&call.unwrap_err()), expected);
+        }
+        let read = |status: &str, state: &str, seq| (status.to_owned(), state.to_owned(), seq);
+
+        // The repeat of the call finds the row of the first, and a restart loads it.
+        for restart in [false, true] {
+            let trade = Trade::set_up(true).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (mut musig, start, id) =
+                storing_daemon(dir.path().into(), Box::new(trade.buyer)).await;
+            let fault = FailingDirSync::new(dir.path()).unwrap();
+            assert_failed(musig.get_partial_signatures(release_request(&id)).await);
+            drop(fault);
+            let unsettled = read("unsettled", "Deposit", 1);
+            assert_eq!(status(&musig, &id).await.unwrap(), unsettled);
+            let settled = read("live", "BuyerReadyToRelease", 2);
+            if restart {
+                drop(musig);
+                musig = start();
+                assert_eq!(status(&musig, &id).await.unwrap(), settled);
+            }
+            let released = musig.get_partial_signatures(release_request(&id)).await;
+            let share = released.unwrap().into_inner();
+            assert!(share.swap_tx_input_partial_signature.is_some());
+            assert_eq!(status(&musig, &id).await.unwrap(), settled);
+
+            let mut trade = Trade::set_up(true).unwrap();
+            trade.release_swap_partial_signature().unwrap();
+            let seller = &mut trade.seller.model;
+            seller.compute_signed_swap_tx().unwrap();
+            seller.set_seller_ready_to_release().unwrap();
+            let share = seller.my_private_key_share_for_peer_output().unwrap();
+            let close = CloseTradeRequest {
+                trade_id: trade.buyer.model.trade_id().to_owned(),
+                my_output_peers_prv_key_share: Some(share.serialize().to_vec()),
+                ..CloseTradeRequest::default()
+            };
+            let close = || Request::new(close.clone());
+            let dir = tempfile::tempdir().unwrap();
+            let (mut musig, start, id) =
+                storing_daemon(dir.path().into(), Box::new(trade.buyer)).await;
+            let fault = FailingDirSync::new(dir.path()).unwrap();
+            // The received share is committed first. The same commit, made anew as the failed
+            // step ends, finds its row, so the trade is settled again.
+            assert_failed(musig.close_trade(close()).await);
+            let stored = read("live", "BuyerReadyToRelease", 2);
+            assert_eq!(status(&musig, &id).await.unwrap(), stored);
+            // The close itself.
+            assert_failed(musig.close_trade(close()).await);
+            drop(fault);
+            let unsettled = read("unsettled", "BuyerReadyToRelease", 2);
+            assert_eq!(status(&musig, &id).await.unwrap(), unsettled);
+            let settled = read("live", "TradeClosed:Cooperative", 3);
+            if restart {
+                drop(musig);
+                musig = start();
+                assert_eq!(status(&musig, &id).await.unwrap(), settled);
+            }
+            musig.close_trade(close()).await.unwrap();
+            assert_eq!(status(&musig, &id).await.unwrap(), settled);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_setup_whose_first_commit_failed_after_the_write_stays_a_setup() {
+        use crate::durable_trades::tests::StoreWallet;
+        use crate::protocol::trade_tests::{TestWallet, Trade};
+        use crate::trade_store::FailingDirSync;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Arc::new(StoreWallet::new(TestWallet::funded(9)));
+        let musig = MusigImpl::with_trade_wallet(wallet as _)
+            .with_trade_store(dir.path().to_path_buf(), Arc::default());
+        musig.trades_ready().await.unwrap();
+        let model = Trade::set_up(true).unwrap().seller.model;
+        let id = model.trade_id().to_owned();
+        let fault = FailingDirSync::new(dir.path()).unwrap();
+        let failed = musig.durable.commit(&model).unwrap_err();
+        assert_eq!(reason_of(&failed), Reason::StoreFailure);
+        drop(fault);
+        assert!(musig.trade_models.add_trade_model(model));
+        let store = musig.durable.store().unwrap();
+        assert_eq!(store.trade(&id).unwrap().map(|row| row.state_seq), Some(1));
+        assert_eq!(
+            status(&musig, &id).await.unwrap(),
+            ("setup".into(), "Deposit".into(), 0)
+        );
     }
 
     fn custom_payout_request(

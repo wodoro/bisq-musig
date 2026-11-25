@@ -620,6 +620,92 @@ impl TradeStore {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use failing_dir_sync::FailingDirSync;
+
+/// Makes SQLite's sync of a directory fail, through the system call overrides that its unix VFS
+/// has for fault injection. The sync is the last part of a commit, when its row is written.
+#[cfg(all(test, unix))]
+mod failing_dir_sync {
+    use std::ffi::{CStr, OsStr, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, Once, OnceLock, PoisonError};
+    use std::{io, mem, ptr};
+
+    use bdk_wallet::rusqlite::ffi;
+
+    /// How SQLite opens the directory of a file, to sync it.
+    type OpenDirectory = unsafe extern "C" fn(*const c_char, *mut c_int) -> c_int;
+    /// How SQLite passes any of its system calls.
+    type SystemCall = unsafe extern "C" fn();
+
+    static SQLITES: OnceLock<OpenDirectory> = OnceLock::new();
+    static FAILING: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
+    fn failing() -> MutexGuard<'static, Vec<PathBuf>> {
+        FAILING.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every sync of one directory by SQLite fails while this lives.
+    pub(crate) struct FailingDirSync(PathBuf);
+
+    impl FailingDirSync {
+        pub(crate) fn new(dir: &Path) -> io::Result<Self> {
+            static OVERRIDDEN: Once = Once::new();
+            OVERRIDDEN.call_once(override_open_directory);
+            // As SQLite names the files in it.
+            let dir = dir.canonicalize()?;
+            failing().push(dir.clone());
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for FailingDirSync {
+        fn drop(&mut self) {
+            failing().retain(|dir| *dir != self.0);
+        }
+    }
+
+    /// Puts [`open_directory`] in the place of SQLite's own, for the whole process and for good.
+    fn override_open_directory() {
+        let name = c"openDirectory".as_ptr();
+        // SAFETY: the default VFS of SQLite on unix is static and has both functions, and the
+        // system call of this name has the type `OpenDirectory`. The write is not synchronised
+        // with other tests' threads, which read the pointer as they sync a directory: a data race,
+        // tolerated in a test, on one aligned pointer whose old and new values are both good.
+        unsafe {
+            let vfs = ffi::sqlite3_vfs_find(ptr::null());
+            let get = (*vfs).xGetSystemCall.expect("a unix VFS");
+            let set = (*vfs).xSetSystemCall.expect("a unix VFS");
+            let sqlites = get(vfs, name).expect("SQLite's own");
+            SQLITES.get_or_init(|| mem::transmute::<SystemCall, OpenDirectory>(sqlites));
+            let ours = mem::transmute::<OpenDirectory, SystemCall>(open_directory);
+            assert_eq!(set(vfs, name, Some(ours)), ffi::SQLITE_OK);
+        }
+    }
+
+    unsafe extern "C" fn open_directory(file: *const c_char, fd: *mut c_int) -> c_int {
+        // SAFETY: SQLite passes the path of a file, with a NUL at its end, and a place for the
+        // file descriptor, which it closes.
+        unsafe {
+            let path = Path::new(OsStr::from_bytes(CStr::from_ptr(file).to_bytes()));
+            if path
+                .parent()
+                .is_some_and(|dir| failing().iter().any(|f| f == dir))
+            {
+                // The fsync of no file fails. An error from here would not do: SQLite goes on
+                // without the sync then. It only logs that the close fails too.
+                *fd = -1;
+                return ffi::SQLITE_OK;
+            }
+            SQLITES
+                .get()
+                .map_or(ffi::SQLITE_CANTOPEN, |sqlites| sqlites(file, fd))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -698,6 +784,28 @@ mod tests {
         );
         assert_eq!(trades[0].status, RowStatus::Live);
         assert_eq!(&**trades[0].record, b"record one");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_whose_directory_sync_fails_is_an_error_and_is_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = TradeStore::open(dir.path(), &KEY)?;
+        store.commit(&row("t1", 1, b"one"), None)?;
+        let fault = FailingDirSync::new(dir.path())?;
+        let failed = store.commit(&row("t1", 2, b"two"), Some(1));
+        let Err(StoreError::Sql(rusqlite::Error::SqliteFailure(e, _))) = failed else {
+            anyhow::bail!("not an SQLite error: {failed:?}");
+        };
+        assert_eq!(e.extended_code, rusqlite::ffi::SQLITE_IOERR_DIR_FSYNC);
+        let seq = |store: &TradeStore| store.trade("t1").map(|t| t.map(|t| t.state_seq));
+        assert_eq!(seq(&store)?, Some(2));
+        assert_eq!(seq(&TradeStore::open(dir.path(), &KEY)?)?, Some(2));
+        drop(fault);
+        let stale = store.commit(&row("t1", 2, b"two"), Some(1));
+        assert!(matches!(stale, Err(StoreError::Stale)), "{stale:?}");
+        store.commit(&row("t1", 3, b"three"), Some(2))?;
         Ok(())
     }
 

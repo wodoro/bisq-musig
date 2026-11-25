@@ -50,10 +50,19 @@ service Musig {
   // the payout's virtual size, rounded up (FEE_TOO_LOW, field feeRate), and a node that gives no
   // floor, or a chain status marked stale, is CHAIN_BACKEND_UNAVAILABLE (retryable).
   // INTERNAL_ERROR if the wallet's own signature does not verify. A request that fails changes
-  // nothing, so a corrected split or rate may follow (RP-17). Once signed, in any later state, a
-  // request with the same values returns the stored PSBT, also after a restart, and one
-  // with other values is CONFLICTING_REPLAY: every further signed version would be a payout the
-  // peer could still broadcast.
+  // nothing, so a corrected split or rate may follow (RP-17), except that the signature of one
+  // that fails with STORE_FAILURE may be stored (see TradeStatus.status): a refusal of its repeat
+  // does not say that it is not. Once signed, in any later state, a request with the same values
+  // returns the stored PSBT, also after a restart, and one with other values is
+  // CONFLICTING_REPLAY: every further signed version would be a payout the peer could still
+  // broadcast.
+  // A call runs on when its client gives up, but makes a new signature only within 60 s of its
+  // arrival: the start of its handling, after the token check and once the request is read in
+  // full. Every wait is in the 60 s, for the node, the wallet, the trade or a thread. From then on
+  // it signs nothing, also later: if nothing else refuses it, it is DAEMON_NOT_READY (retryable).
+  // A request for the stored PSBT has no such limit. So while the wallet is held for longer, as by
+  // a long sync, no payout is signed until a call gets the wallet within 60 s of its own arrival.
+  // Since API minor 1.
   rpc SignCustomPayoutTx (CustomPayoutPsbtRequest) returns (CustomPayoutPsbt);
 
   // Finalizes the Custom Payout Tx with the peer's two signatures and sends it (ADR-0006 D5).
@@ -122,6 +131,10 @@ service Musig {
 
   // The trade as the daemon holds it (ADR-0004 D7), with no secret, for a client to compare with
   // its own view after either side restarted. NOT_FOUND for a trade the daemon never stored.
+  // It waits for a step that holds the trade. An answer with status "live" or "degraded", in state
+  // Deposit or BuyerReadyToRelease and without customPayout, tells that the trade is not signed in
+  // the store either, and that no SignCustomPayoutTx that came more than 60 s before the answer
+  // was made signs it any more (since API minor 1, daemon.proto). A later call can sign it.
   rpc GetTradeStatus (GetTradeStatusRequest) returns (TradeStatus);
 
   // The client's fee estimate (ADR-0003 D1), the source of the daemon's fee rate ranges, a lower
@@ -321,6 +334,8 @@ message GetTradeStatusRequest {
 message TradeStatus {
   string tradeId = 1;
   // "setup" until SignDepositTx is committed, "live" from then on (closed trades included),
+  // "unsettled" (since API minor 1) instead of "live" while the stored row of a trade in Deposit or
+  // BuyerReadyToRelease is in doubt (see below),
   // "degraded" for a live trade that a restart left unwatched, with a stored tx that does not
   // load and is not sent, or with locks that miss this binary's margins (see the daemon log): it
   // is answered with its stored txs, and every step that signs or releases a key share is
@@ -328,6 +343,22 @@ message TradeStatus {
   // "unloadable" for a stored trade whose record does not load.
   // An aborted or unloadable trade has no state, and every other call on it is
   // FAILED_PRECONDITION. New values may be added.
+  // "unsettled" says that, in the states in which a custom payout can be signed, the stored row of
+  // the trade is not the one that the daemon committed last, or cannot be read. A step that
+  // answered STORE_FAILURE, or a change that the daemon made itself after a block, may have been
+  // stored all the same, and a restart would then load what this answer does not show. Every other
+  // field is as it is for "live", except that warningObligationsEnded is false.
+  // The identical request of the step (the next sync for a change of the daemon) settles it, if it
+  // is not refused and makes the same change again; a refusal, a not applied one too, says nothing
+  // about the earlier call. A restart loads a row that such a change wrote, which settles it too,
+  // and is needed if the status stays: until then the daemon may be unable to store any change of
+  // the trade, and it then does not answer a confirmed Warning Tx of the peer, whose Claim Tx can
+  // take the escrow once its lock ends.
+  // With a store that is damaged or was replaced a restart can do harm instead: what the daemon
+  // still knows of a trade whose row is missing, replaced or damaged is gone after it, and a row
+  // that cannot be read can keep the store from opening for every trade. This status is the same
+  // for all of them: the daemon log names what it found and says whether to restart, and it has
+  // to be read first.
   string status = 2;
   // The trade state's stable name, as the store keeps it: Init, Deposit, BuyerReadyToRelease,
   // SellerReadyToRelease, CustomPayoutSigned, BuyersWarning, SellersWarning,

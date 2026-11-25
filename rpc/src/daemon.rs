@@ -21,9 +21,10 @@ use crate::server::{MusigImpl, MusigServer, WalletImpl, WalletServer, trades_all
 use crate::trade_wallet::TradeWallet;
 
 /// The daemon API version (ADR-0009 D5): the major changes on a breaking proto change, the minor
-/// on an addition, including a new error reason.
+/// on an addition, including a new error reason, and on a behaviour that a client has to require.
 pub const API_MAJOR: u32 = 1;
-pub const API_MINOR: u32 = 0;
+/// Minor 1: the limit of a custom payout signature and the `unsettled` status (`daemon.proto`).
+pub const API_MINOR: u32 = 1;
 
 /// The bisq2 `MuSigProtocol.VERSION` values this daemon trades with.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2.0.0"];
@@ -222,7 +223,7 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!((info.api_major, info.api_minor), (1, 0));
+        assert_eq!((info.api_major, info.api_minor), (1, 1));
         assert_eq!(info.daemon_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(info.network(), NetworkProto::Regtest);
         assert_eq!(info.supported_protocol_versions, ["2.0.0"]);

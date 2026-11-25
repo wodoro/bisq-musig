@@ -43,7 +43,9 @@ use crate::chain_engine::{ChainEngine, Outbox as _, OutboxEntry};
 use crate::error::{self, DaemonError, Reason};
 use crate::pb::trade_store as pb;
 use crate::protocol::{TradeModel, TradeModelMemoryStore, TradeModelStore as _};
-use crate::trade_store::{RowStatus, StoreError, StoreOutbox, TradeRow, TradeStore, blocking};
+use crate::trade_store::{
+    RowStatus, StoreError, StoreOutbox, StoredTrade, TradeRow, TradeStore, blocking,
+};
 use crate::trade_wallet::TradeWallet;
 
 const STORE_LOCKED: &str = "the trade store is locked: open the wallet first";
@@ -132,6 +134,9 @@ pub(crate) struct DurableTrades {
     /// Served trades that a reload left without a part of their defence: one whose chain watch
     /// could not be set up, or whose stored outbox entry does not load and is not sent.
     degraded: Mutex<BTreeSet<String>>,
+    /// Trades whose stored row was not the known one at the last read of their status, each logged
+    /// once rather than at every read.
+    in_doubt: Mutex<BTreeSet<String>>,
     /// Aborted setups whose release is not complete, with the coins still locked; an empty list
     /// is one whose row could not be emptied yet (D5).
     releases: Mutex<BTreeMap<String, Vec<OutPoint>>>,
@@ -466,29 +471,45 @@ impl DurableTrades {
             }
             last.map(|c| c.state_seq)
         };
-        let state_seq = expected.unwrap_or(0) + 1;
+        let committed_seq = expected.unwrap_or(0);
+        let state_seq = committed_seq + 1;
         let error_state = model.error_state().map(TradeErrorState::stored_name);
         match store.commit(
             &row(model, state_seq, error_state, RowStatus::Live, &record),
             expected,
         ) {
             Ok(()) => {}
-            Err(StoreError::Stale) if is_on_disk(&store, model.trade_id(), state_seq, &record) => {
-                // An earlier commit whose outcome was unknown wrote this very row.
-                info!(
-                    trade_id = model.trade_id(),
-                    state_seq, "A trade commit was already on disk."
-                );
-            }
-            Err(StoreError::Stale) => {
+            Err(StoreError::Stale) => match store.trade(model.trade_id()) {
+                Ok(Some(row)) if is_live_row(&row, state_seq, &record) => {
+                    // An earlier commit whose outcome was unknown wrote this very row.
+                    info!(
+                        trade_id = model.trade_id(),
+                        state_seq, "A trade commit was already on disk."
+                    );
+                }
+                row => {
+                    let (found, advice) = doubt(&row, committed_seq);
+                    error!(
+                        trade_id = model.trade_id(),
+                        state_seq,
+                        found,
+                        advice,
+                        "The trade's stored row is not the one this daemon wrote: a commit that \
+                         failed wrote it, another daemon uses this directory, or the store was \
+                         restored from a copy or is damaged."
+                    );
+                    return Err(store_status(&StoreError::Stale));
+                }
+            },
+            Err(e) => {
                 error!(
                     trade_id = model.trade_id(),
-                    "The trade's stored row is not the one this daemon wrote: another daemon uses \
-                     this directory, or the store was restored from a copy. Restart the daemon."
+                    state_seq,
+                    error = %e,
+                    "A trade's commit failed. It may be stored all the same."
                 );
-                return Err(store_status(&StoreError::Stale));
+                return Err(store_status(&e));
             }
-            Err(e) => return Err(store_failure(e)),
         }
         lock(&self.committed).insert(
             model.trade_id().to_owned(),
@@ -498,6 +519,7 @@ impl DurableTrades {
                 setup_record: vec![],
             },
         );
+        lock(&self.in_doubt).remove(model.trade_id());
         Ok(())
     }
 
@@ -771,6 +793,51 @@ impl DurableTrades {
                 .is_some_and(|c| c.record.is_some())
     }
 
+    /// Whether the stored row of a trade, whose model the caller has locked, is the one that this
+    /// daemon committed last; always true without a store. A commit that reported an error may
+    /// have written its row all the same: until a commit of the same record finds the row (see
+    /// [`Self::commit`]), a restart would load what this daemon does not know of. A row that
+    /// cannot be read is not known to be the one.
+    pub(crate) fn is_settled(&self, trade_id: &str) -> bool {
+        if self.dir.is_none() {
+            return true;
+        }
+        let committed = lock(&self.committed)
+            .get(trade_id)
+            .and_then(|last| Some((last.state_seq, last.record.clone()?)));
+        let Some((store, (state_seq, record))) = self.store().zip(committed) else {
+            return false;
+        };
+        match store.trade(trade_id) {
+            Ok(Some(row)) if is_live_row(&row, state_seq, &record) => {
+                lock(&self.in_doubt).remove(trade_id);
+                true
+            }
+            row => {
+                self.row_in_doubt(trade_id, state_seq, &row);
+                false
+            }
+        }
+    }
+
+    /// Logs that the status of a trade found its stored row in doubt, and returns whether it was
+    /// not yet logged since the row was last the known one: a client may read the status again and
+    /// again.
+    fn row_in_doubt(&self, trade_id: &str, committed_seq: u64, row: &ReadRow) -> bool {
+        let new = lock(&self.in_doubt).insert(trade_id.to_owned());
+        if new {
+            let (found, advice) = doubt(row, committed_seq);
+            error!(
+                trade_id,
+                state_seq = committed_seq,
+                found,
+                advice,
+                "The trade's stored row is not the one this daemon committed last."
+            );
+        }
+        new
+    }
+
     /// The number of commits of a trade, `0` for one not committed past `Init`.
     pub(crate) fn state_seq(&self, trade_id: &str) -> u64 {
         lock(&self.committed)
@@ -823,18 +890,34 @@ fn row<'a>(
     }
 }
 
-/// Whether the stored row of a trade is the live row with `state_seq` and `record`.
-fn is_on_disk(store: &TradeStore, trade_id: &str, state_seq: u64, record: &[u8]) -> bool {
-    match store.trade(trade_id) {
+/// The stored row of one trade as read.
+type ReadRow = Result<Option<StoredTrade>, StoreError>;
+
+const RESTART: &str = "If a repeat of the failed step does not settle the trade, copy the data \
+                       directory, then restart the daemon, which loads this row.";
+const KEEP_RUNNING: &str = "Do not stop the daemon before its data directory is copied and \
+                            checked: a restart may lose what only the daemon still knows of the \
+                            trade, and over a row that cannot be read the store opens for no trade.";
+
+/// What the log says of a row that is not the one which the daemon committed last, with the number
+/// `committed_seq`: what was found, and what to do. A restart helps only if it loads a newer row.
+fn doubt(row: &ReadRow, committed_seq: u64) -> (String, &'static str) {
+    match row {
         Ok(Some(row)) => {
-            row.status == RowStatus::Live && row.state_seq == state_seq && **row.record == *record
+            let newer = row.status == RowStatus::Live && row.state_seq > committed_seq;
+            (
+                format!("{:?} row, number {}", row.status, row.state_seq),
+                if newer { RESTART } else { KEEP_RUNNING },
+            )
         }
-        Ok(None) => false,
-        Err(e) => {
-            error!(trade_id, error = %e, "A trade row cannot be read back.");
-            false
-        }
+        Ok(None) => ("no row".to_owned(), KEEP_RUNNING),
+        Err(e) => (e.to_string(), KEEP_RUNNING),
     }
+}
+
+/// Whether `row` is the live row with `state_seq` and `record`.
+fn is_live_row(row: &StoredTrade, state_seq: u64, record: &[u8]) -> bool {
+    row.status == RowStatus::Live && row.state_seq == state_seq && **row.record == *record
 }
 
 /// Whether the row of `trade_id` is an aborted setup's.
@@ -1237,6 +1320,136 @@ pub(crate) mod tests {
         assert!(!durable.open_failed("one"));
         assert!(durable.open_failed("two"));
         assert!(durable.open_failed("one"));
+    }
+
+    #[tokio::test]
+    async fn a_row_in_doubt_is_logged_once_until_it_is_settled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let mut seller = Trade::set_up(true)?.seller.model;
+        let id = seller.trade_id().to_owned();
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(0)))
+            .await?;
+        run.durable.commit(&seller)?;
+        let set_row = |to: &str| {
+            let store = run.durable.store().expect("open");
+            store.execute_for_test(&format!("UPDATE trades SET {to}"))
+        };
+        for doubt in ["state_seq = 2", "status = 'unreadable'"] {
+            set_row(doubt)?;
+            assert!(!run.durable.is_settled(&id), "{doubt}");
+            let again = run.durable.row_in_doubt(&id, 1, &Ok(None));
+            assert!(!again, "{doubt}");
+            set_row("state_seq = 1, status = 'live'")?;
+            assert!(run.durable.is_settled(&id), "{doubt}");
+            assert!(run.durable.row_in_doubt(&id, 1, &Ok(None)), "{doubt}: anew");
+            assert!(run.durable.is_settled(&id), "{doubt}");
+        }
+        // Also by a commit, with no read of the status in between.
+        set_row("record = x'00'")?;
+        assert!(!run.durable.is_settled(&id));
+        seller.set_start_height(seller.start_height() + 1);
+        run.durable.commit(&seller)?;
+        assert!(run.durable.row_in_doubt(&id, 2, &Ok(None)), "anew");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_log_advises_a_restart_for_the_row_that_a_failed_commit_wrote() -> Result<()> {
+        use crate::protocol::trade_tests::CapturedLog;
+        use crate::trade_store::FailingDirSync;
+
+        // The log is that of the whole process, and test trades share their ids: no other test
+        // commits a trade this often.
+        const COMMITS: u64 = 20;
+        let log = CapturedLog::global();
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let mut seller = Trade::set_up(true)?.seller.model;
+        let id = seller.trade_id().to_owned();
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(0)))
+            .await?;
+        for height in 1..=COMMITS {
+            seller.set_start_height(u32::try_from(height)?);
+            run.durable.commit(&seller)?;
+        }
+        assert_eq!(run.durable.state_seq(&id), COMMITS);
+        // The fields of an event are logged together, the message first.
+        let assert_logged = |message_end: &str, state_seq: u64, found: &str, advice: &str| {
+            let event = format!(
+                "{message_end}\ntrade_id={id:?}\nstate_seq={state_seq}\nfound={found:?}\n\
+                 advice={advice:?}\n"
+            );
+            assert!(log.contents().contains(&event), "{event}");
+        };
+        let (status, refusal) = ("committed last.", "or is damaged.");
+
+        let fault = FailingDirSync::new(dir.path())?;
+        seller.set_start_height(100);
+        let failed = run.durable.commit(&seller);
+        assert_eq!(reason(&failed), Some(Reason::StoreFailure));
+        drop(fault);
+        let stored = format!("Live row, number {}", COMMITS + 1);
+        assert!(!run.durable.is_settled(&id));
+        assert_logged(status, COMMITS, &stored, RESTART);
+        // A commit of another record does not find the row to be its own.
+        seller.set_start_height(101);
+        let refused = run.durable.commit(&seller);
+        assert_eq!(reason(&refused), Some(Reason::StoreFailure));
+        assert_logged(refusal, COMMITS + 1, &stored, RESTART);
+
+        // The repeat of the failed commit takes the row. A row that is as old as the known one is
+        // not what a failed commit leaves.
+        seller.set_start_height(100);
+        run.durable.commit(&seller)?;
+        assert_eq!(run.durable.state_seq(&id), COMMITS + 1);
+        let store = run.durable.store().expect("open");
+        store.execute_for_test("UPDATE trades SET record = x'00'")?;
+        assert!(!run.durable.is_settled(&id));
+        assert_logged(status, COMMITS + 1, &stored, KEEP_RUNNING);
+        Ok(())
+    }
+
+    #[test]
+    fn the_log_advises_a_restart_for_a_newer_live_row_only() {
+        let row = |status, state_seq| {
+            let (trade_id, record) = ("id".to_owned(), vec![].into());
+            Ok(Some(StoredTrade {
+                trade_id,
+                status,
+                state_seq,
+                record,
+            }))
+        };
+        let cases = [
+            (row(RowStatus::Live, 3), "Live row, number 3", RESTART),
+            (row(RowStatus::Live, 2), "Live row, number 2", KEEP_RUNNING),
+            (row(RowStatus::Live, 1), "Live row, number 1", KEEP_RUNNING),
+            (
+                row(RowStatus::Setup, 3),
+                "Setup row, number 3",
+                KEEP_RUNNING,
+            ),
+            (
+                row(RowStatus::Aborted, 3),
+                "Aborted row, number 3",
+                KEEP_RUNNING,
+            ),
+            (Ok(None), "no row", KEEP_RUNNING),
+            (
+                Err(StoreError::MalformedRow("status")),
+                "trade store row status is malformed",
+                KEEP_RUNNING,
+            ),
+        ];
+        for (row, found, advice) in cases {
+            assert_eq!(doubt(&row, 2), (found.to_owned(), advice));
+        }
     }
 
     #[tokio::test]

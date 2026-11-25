@@ -34,7 +34,13 @@ message GetInfoRequest {
 
 message GetInfoResponse {
   // The daemon API version, separate from the trade protocol version. The major changes on any
-  // breaking proto change, the minor on additions, including a new error reason.
+  // breaking proto change, the minor on additions, including a new error reason, and on a
+  // behaviour that a client has to require. What a minor has, every later minor of the same major
+  // has too.
+  // Minor 1: SignCustomPayoutTx makes no new signature later than 60 s after its arrival, and
+  // GetTradeStatus reports a trade whose stored row is in doubt as "unsettled", so that a client
+  // can rely on a status without customPayout (see both calls in rpc.proto). A client that
+  // relies on it requires minor 1.
   uint32 apiMajor = 1;
   uint32 apiMinor = 2;
   string daemonVersion = 3;
@@ -124,6 +130,7 @@ enum Reason {
   REASON_UNSPECIFIED = 0;
   // UNAVAILABLE, retryable
   REASON_STORE_LOCKED = 1;
+  // Also SignCustomPayoutTx for a new signature later than 60 s after its arrival.
   REASON_DAEMON_NOT_READY = 2;
   REASON_CHAIN_BACKEND_UNAVAILABLE = 3;
   REASON_SHUTTING_DOWN = 4;

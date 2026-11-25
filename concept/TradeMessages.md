@@ -181,12 +181,12 @@ A seller that signed a custom payout cannot release F: `SignSwapTx` with `seller
 | Step | Call or message | Fields |
 |---|---|---|
 | Try a split | `PreviewCustomPayoutTx` (`CustomPayoutPsbtRequest`) | request `sellersPayoutAmountExcludingFee`, `feeRate`; response `CustomPayoutPreview` with `txId`, `buyersPayoutAmountIncludingFee`, `sellersPayoutAmountIncludingFee`, `fee`. Nothing is signed or stored |
-| Accept the mediation result | `SignCustomPayoutTx` (`CustomPayoutPsbtRequest`) | response `CustomPayoutPsbt` with `psbt`, `txId`, `buyersPayoutAmountIncludingFee`, `sellersPayoutAmountIncludingFee`; the trade moves to `CustomPayoutSigned`. One payout per trade: a repeat with the same values returns the stored PSBT, other values are `CONFLICTING_REPLAY` |
+| Accept the mediation result | `SignCustomPayoutTx` (`CustomPayoutPsbtRequest`) | response `CustomPayoutPsbt` with `psbt`, `txId`, `buyersPayoutAmountIncludingFee`, `sellersPayoutAmountIncludingFee`; the trade moves to `CustomPayoutSigned`. One payout per trade: a repeat with the same values returns the stored PSBT, other values are `CONFLICTING_REPLAY`. A new signature is made only within 60 s of the call's arrival, after that the call signs nothing and is `DAEMON_NOT_READY`, if nothing else refuses it |
 | Send it | `MuSigCustomPayoutPsbtMessage`, each trader to the other | `mediationResultHash`, `txId`, `psbt` (the `CustomPayoutPsbt.psbt`) |
 | Finalize | `CustomCloseTrade` (`CustomCloseTradeRequest.peersCustomPayoutPsbt`, the peer's `psbt`) | response `CustomCloseTradeResponse.customPayoutTx`; the daemon verifies the peer's two signatures, stores and sends the tx, and closes `TradeClosed:Custom` once it reached the network |
 | Reject | `MuSigMediationResultRejectionMessage` | `mediationResultHash`; no daemon call |
 
-`TradeStatus.customPayout` reports the signed payout and its `sendState`.
+`TradeStatus.customPayout` reports the signed payout and its `sendState`. When a status without it is final for a call whose answer was lost, and why its `status` can be `unsettled`, is in ADR-0006 D4 and ADR-0004 D7.
 
 ## Error report
 
