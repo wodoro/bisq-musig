@@ -41,6 +41,7 @@ use crate::pb::musigrpc::{
 
 mod malformed_rows;
 pub(crate) mod stale_rows;
+mod wallet_wait;
 
 type Result<T, E = anyhow::Error> = std::result::Result<T, E>;
 
@@ -3802,11 +3803,14 @@ struct DriverWallet {
     wallet: tokio::sync::Mutex<TestWallet>,
     lock_failures: std::sync::atomic::AtomicU32,
     published: std::sync::atomic::AtomicU32,
+    /// How often the wallet's lock was asked for, also by a wait that ran out or failed.
+    locks: std::sync::atomic::AtomicU32,
 }
 
 #[tonic::async_trait]
 impl crate::trade_wallet::TradeWallet for DriverWallet {
     async fn lock(&self) -> Result<crate::trade_wallet::TradeWalletGuard<'_>> {
+        self.locks.fetch_add(1, Ordering::SeqCst);
         let failures_left = self.lock_failures.load(Ordering::SeqCst);
         if failures_left > 0 {
             self.lock_failures
@@ -3888,6 +3892,7 @@ fn driven_with(
         wallet: tokio::sync::Mutex::new(trader.wallet),
         lock_failures: lock_failures.into(),
         published: 0.into(),
+        locks: 0.into(),
     });
     let driver = driver_on(&chain, &wallet, dir);
     if let Some(deposit) = deposit {

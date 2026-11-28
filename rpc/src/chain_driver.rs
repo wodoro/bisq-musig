@@ -1,8 +1,11 @@
 //! Drives the trades from the chain engine (ADR-0005 D7): syncs the engine, and acts on the
 //! status of every tracked trade. Actions follow the status, not the one-off events, so one that
-//! fails (the wallet busy, say) is tried again at the next sync; each is idempotent.
+//! fails (the wallet busy, say) is tried again at the next sync; each is idempotent. A sync sends
+//! every tx that needs no wallet first, then waits for the wallet at most once, for the wallet
+//! work of all its trades.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,6 +23,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tonic::Status;
 use tracing::{debug, info, warn};
 use wallet::cpfp::{self, CpfpFunding, CpfpRequest};
+use wallet::protocol_wallet_api::ProtocolWalletApi;
 
 use crate::chain_engine::{
     ChainEngine, OutboxEntry, SendOutcome, SpendStatus, TradeChainStatus, TradeOracle,
@@ -49,10 +53,14 @@ pub const MIN_INTERVAL: Duration = Duration::from_millis(10);
 /// The failed syncs in a row after which the statuses say they may be out of date.
 pub const STALE_AFTER_FAILED_SYNCS: u32 = 3;
 
-/// The message the driver logs at debug level at the end of each sync: the end of what the sync
-/// committed, which no status shows. The regtest tests wait for it before they compare stored
-/// state or reorg a spend.
+/// The message the driver logs at debug level at the end of each sync, after its wallet work and
+/// the sends that follow it: the end of what the sync committed, which no status shows. The
+/// regtest tests wait for it before they compare stored state or reorg a spend.
 pub const SYNC_END_LOG: &str = "Chain sync acted on.";
+
+/// How long a sync waits for a busy wallet, once, for all its wallet work. A wait that runs out
+/// leaves the work to the next sync.
+const DRIVER_WALLET_WAIT: Duration = Duration::from_secs(30);
 
 pub struct ChainDriver {
     pub(crate) engine: Arc<ChainEngine>,
@@ -98,11 +106,29 @@ struct Memory {
     reserve_released: BTreeSet<String>,
     /// The trades whose dead Custom Payout Tx the wallet forgot, as for `reserve_released`.
     payout_forgotten: BTreeSet<String>,
+    /// How long a sync waits for the wallet; none is [`DRIVER_WALLET_WAIT`].
+    wallet_wait: Option<Duration>,
+    /// The syncs with wallet work in a row whose work did not run, as the wallet stayed busy or
+    /// failed; a sync with none leaves it. A wait that runs out gives up its place in the
+    /// wallet's queue, so nothing bounds this streak.
+    missed_wallet_syncs: u32,
 }
 
 impl DriverMemory {
     fn lock(&self) -> MutexGuard<'_, Memory> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets how long a sync waits for the wallet.
+    #[cfg(test)]
+    pub(crate) fn set_wallet_wait(&self, wait: Duration) {
+        self.lock().wallet_wait = Some(wait);
+    }
+
+    /// The syncs in a row whose wallet work did not run.
+    #[cfg(test)]
+    pub(crate) fn missed_wallet_syncs(&self) -> u32 {
+        self.lock().missed_wallet_syncs
     }
 }
 
@@ -186,7 +212,8 @@ impl ChainDriver {
                 "Trade output spent."
             );
         }
-        self.release_dropped_child_coins().await;
+        let dropped = self.dropped_child_coins();
+        let mut work = vec![];
         let mut market = None;
         let trades = self.engine.tracked_ids();
         for trade_id in &trades {
@@ -195,10 +222,11 @@ impl ChainDriver {
                 if market.is_none() && needs_relay_floor(&status) {
                     market = Some(self.market().await);
                 }
-                self.act(trade_id, &status, market.unwrap_or_default())
+                self.act(trade_id, &status, market.unwrap_or_default(), &mut work)
                     .await;
             }
         }
+        self.wallet_phase(dropped, work).await;
         debug!(trades = trades.len(), "{SYNC_END_LOG}");
         Ok(())
     }
@@ -215,11 +243,24 @@ impl ChainDriver {
     /// The closures, answers and due txs that `status` calls for (ADR-0005 D7). Each is derived
     /// from the chain and the model as they are now, so one that fails is taken again at the next
     /// sync, also after a restart. No answer and no due tx waits for the commit of a chain fact
-    /// (INV-0004-28).
-    async fn act(&self, trade_id: &str, status: &TradeChainStatus, market: Market) {
+    /// (INV-0004-28), and none that needs no wallet waits for the wallet: what needs it, a CPFP
+    /// child with the send of its parent among it, goes into `work`, for the wallet phase at the
+    /// end of the sync.
+    async fn act(
+        &self,
+        trade_id: &str,
+        status: &TradeChainStatus,
+        market: Market,
+        work: &mut Vec<(String, WalletWork)>,
+    ) {
         if let Some(swap) = swap_to_close_on(status) {
-            self.close_on_swap(trade_id, &swap.tx, swap.block.hash)
-                .await;
+            if self.closes_on_swap(trade_id) {
+                let (swap_tx, block) = (Arc::clone(&swap.tx), swap.block.hash);
+                work.push((
+                    trade_id.to_owned(),
+                    WalletWork::CloseOnSwap { swap_tx, block },
+                ));
+            }
         }
         let Some(model) = self.trade_models.get_trade_model(trade_id) else {
             return;
@@ -231,7 +272,7 @@ impl ChainDriver {
             .start_tip
             .get_or_insert(status.tip_height);
         let degraded = self.durable.is_degraded(trade_id);
-        let (entry, reclaim, reserve_released, dead_payout) = {
+        let (entry, reclaim, reserve_released, dead_payout, queued) = {
             let Ok(mut model) = model.lock() else {
                 warn!(
                     trade_id,
@@ -270,37 +311,206 @@ impl ChainDriver {
             let reclaim = timeouts::due_reclaim(&model, &facts);
             let next = self.due_tx(&mut model, &facts);
             let dead_payout = dead_custom_payout(&model, status);
-            (next, reclaim, reserve_released, dead_payout)
+            (next, reclaim, reserve_released, dead_payout, queued)
         };
-        // A reclaim is built with no trade locked, as the wallet is locked first.
+        // The trade's wallet work, in this order after its key import, each step only if its
+        // checks that need no wallet call for it.
         if let Some(reclaim) = reclaim {
-            self.on_reclaim(trade_id, reclaim).await;
+            self.on_reclaim(trade_id, reclaim, work).await;
         }
-        if reserve_released {
-            self.release_reserve_hold(trade_id).await;
+        let has_wallet = self.trade_wallet.is_some();
+        if has_wallet && reserve_released && !self.memory.lock().reserve_released.contains(trade_id)
+        {
+            work.push((trade_id.to_owned(), WalletWork::ReleaseHold));
         }
-        self.forget_dead_payout(trade_id, dead_payout).await;
+        if let Some((payout, winner)) = dead_payout {
+            if has_wallet && !self.memory.lock().payout_forgotten.contains(trade_id) {
+                work.push((
+                    trade_id.to_owned(),
+                    WalletWork::ForgetPayout { payout, winner },
+                ));
+            }
+        }
         let Some(mut next) = entry else {
             return;
         };
         trade_id.clone_into(&mut next.entry.trade_id);
         if let Some(child_for) = next.child.take() {
+            let fresh = !queued.iter().any(|q| q.txid() == next.entry.txid());
             // The parent first: the change of a child takes a fresh address of the wallet, so none
             // is built at every sync while the outbox takes no entry.
             if child_for.replaces().is_none() && !self.queue(&next) {
                 return;
             }
-            let attached = self.attach_child(trade_id, &mut next, &child_for).await;
-            if attached && matches!(child_for.parent, ChildParent::Redirect { .. }) {
-                self.memory
-                    .lock()
-                    .redirect_child_built_at
-                    .insert(trade_id.to_owned(), status.tip_height);
-            } else if child_for.replaces().is_some() {
-                // The queued package stays as it is: the parent alone would take its place.
-                return;
+            let child = Box::new(ChildWork {
+                next,
+                child_for,
+                tip: status.tip_height,
+                fresh,
+            });
+            if has_wallet {
+                work.push((trade_id.to_owned(), WalletWork::Child(child)));
+            } else if let Some(next) = self.after_child(trade_id, *child, ChildOutcome::NotBuilt) {
+                self.send(trade_id, next).await;
+            }
+            return;
+        }
+        self.send(trade_id, next).await;
+    }
+
+    /// Takes the wallet once for the wallet work of the sync: the coins of dropped children
+    /// first, so that a child built after can take them, then the steps of each trade in the
+    /// order they were found. It waits at most [`DRIVER_WALLET_WAIT`] for any wallet work,
+    /// housekeeping alone included, since only a waiter keeps its place in the wallet's queue
+    /// against a wallet held briefly at each sync; a wallet that stays busy or fails leaves every
+    /// step to the next sync. What the steps built goes out once the wallet is free again, as no
+    /// broadcast holds it (ADR-0005 D8).
+    async fn wallet_phase(&self, dropped: BTreeSet<OutPoint>, work: Vec<(String, WalletWork)>) {
+        let Some(trade_wallet) = &self.trade_wallet else {
+            return;
+        };
+        if dropped.is_empty() && work.is_empty() {
+            return;
+        }
+        let wait = self.memory.lock().wallet_wait.unwrap_or(DRIVER_WALLET_WAIT);
+        let steps = work.len() + usize::from(!dropped.is_empty());
+        let started = Instant::now();
+        let outgoing: Vec<Outgoing> = match time::timeout(wait, trade_wallet.lock()).await {
+            Ok(Ok(mut wallet)) => {
+                let missed = mem::take(&mut self.memory.lock().missed_wallet_syncs);
+                if missed > 0 {
+                    info!(steps, waited = ?started.elapsed(), missed, "The wallet work of the sync runs.");
+                } else {
+                    debug!(steps, waited = ?started.elapsed(), "The wallet work of the sync runs.");
+                }
+                let holds = Instant::now();
+                self.release_dropped_child_coins(&dropped, &mut *wallet);
+                let outgoing = work
+                    .into_iter()
+                    .filter_map(|(trade_id, step)| self.wallet_step(&trade_id, step, &mut *wallet))
+                    .collect();
+                drop(wallet);
+                let held_ms = holds.elapsed().as_millis();
+                debug!(
+                    steps,
+                    held_ms, missed, "The wallet work of the sync held the wallet."
+                );
+                outgoing
+            }
+            locked => {
+                let missed = {
+                    let mut memory = self.memory.lock();
+                    memory.missed_wallet_syncs = memory.missed_wallet_syncs.saturating_add(1);
+                    memory.missed_wallet_syncs
+                };
+                match locked {
+                    Ok(Err(e)) => {
+                        warn!(steps, missed, error = %e, "The wallet is unavailable: its work waits for the next sync.");
+                    }
+                    _ => {
+                        warn!(steps, missed, waited = ?wait, "The wallet stayed busy: its work waits for the next sync.");
+                    }
+                }
+                work.into_iter()
+                    .filter_map(|(trade_id, step)| self.without_wallet(&trade_id, step))
+                    .collect()
+            }
+        };
+        for out in outgoing {
+            match out {
+                Outgoing::Tx(trade_id, next) => self.send(&trade_id, *next).await,
+                Outgoing::Reclaim(trade_id, built) => self.send_reclaim(&trade_id, built).await,
             }
         }
+    }
+
+    /// One step of the wallet phase, with the wallet held; what it leaves to send.
+    fn wallet_step(
+        &self,
+        trade_id: &str,
+        step: WalletWork,
+        wallet: &mut (dyn ProtocolWalletApi + Send),
+    ) -> Option<Outgoing> {
+        match step {
+            WalletWork::CloseOnSwap { swap_tx, block } => {
+                self.close_on_swap(trade_id, &swap_tx, block, wallet);
+                None
+            }
+            WalletWork::Reclaim { due, rate } => self
+                .build_reclaim(trade_id, &due, rate, wallet)
+                .map(|built| Outgoing::Reclaim(trade_id.to_owned(), built)),
+            WalletWork::ReleaseHold => {
+                self.release_reserve_hold(trade_id, wallet);
+                None
+            }
+            WalletWork::ForgetPayout { payout, winner } => {
+                self.forget_dead_payout(trade_id, payout, &winner, wallet);
+                None
+            }
+            WalletWork::Child(mut child) => {
+                // A parent that left the outbox while the sync waited is no longer to be sent.
+                let parent = child.next.entry.txid();
+                if !self.engine.is_queued(parent) {
+                    debug!(trade_id, %parent, "No CPFP child: its parent left the outbox.");
+                    return None;
+                }
+                let outcome =
+                    self.attach_child(trade_id, &mut child.next, &child.child_for, wallet);
+                self.after_child(trade_id, *child, outcome)
+                    .map(|next| Outgoing::Tx(trade_id.to_owned(), Box::new(next)))
+            }
+        }
+    }
+
+    /// What a step leaves to send when the wallet could not be had: a child's parent, as
+    /// [`Self::after_child`] says.
+    fn without_wallet(&self, trade_id: &str, step: WalletWork) -> Option<Outgoing> {
+        let WalletWork::Child(child) = step else {
+            return None;
+        };
+        self.after_child(trade_id, *child, ChildOutcome::NoWallet)
+            .map(|next| Outgoing::Tx(trade_id.to_owned(), Box::new(next)))
+    }
+
+    /// The tx to send after a child step: the package; the parent alone if no child was built,
+    /// but never in place of a queued package. With no wallet, only a parent that nothing sent
+    /// yet goes, as the outbox resubmits a queued one, and the child is looked at again at the
+    /// next sync, also within the block.
+    fn after_child(
+        &self,
+        trade_id: &str,
+        child: ChildWork,
+        outcome: ChildOutcome,
+    ) -> Option<NextTx> {
+        let ChildWork {
+            next,
+            child_for,
+            tip,
+            fresh,
+        } = child;
+        let no_package = child_for.replaces().is_none();
+        match outcome {
+            ChildOutcome::Queued => {
+                if matches!(child_for.parent, ChildParent::Redirect { .. }) {
+                    self.memory
+                        .lock()
+                        .redirect_child_built_at
+                        .insert(trade_id.to_owned(), tip);
+                }
+                Some(next)
+            }
+            ChildOutcome::NotBuilt => no_package.then_some(next),
+            ChildOutcome::NoWallet => {
+                let mut memory = self.memory.lock();
+                memory.redirect_child_at.remove(trade_id);
+                memory.swap_child_at.remove(trade_id);
+                (fresh && no_package).then_some(next)
+            }
+        }
+    }
+
+    /// Sends `next` through the outbox, and settles the queued entry it replaces.
+    async fn send(&self, trade_id: &str, next: NextTx) {
         let txid = next.entry.txid();
         if let Some(replaced) = next.replaces {
             // Queued before the old one is forgotten, so a crash in between keeps one of them.
@@ -516,22 +726,12 @@ impl ChainDriver {
         reserve.is_some_and(|reserve| spent.any(|coin| coin == reserve.outpoint))
     }
 
-    /// Ends the wallet's hold of a released Redirect reserve, once per run; a busy wallet or a
-    /// failed write is tried again at the next sync.
-    async fn release_reserve_hold(&self, trade_id: &str) {
+    /// Ends the wallet's hold of a released Redirect reserve, once per run, with the wallet held;
+    /// a busy wallet or a failed write is tried again at the next sync.
+    fn release_reserve_hold(&self, trade_id: &str, wallet: &mut (dyn ProtocolWalletApi + Send)) {
         if self.memory.lock().reserve_released.contains(trade_id) {
             return;
         }
-        let Some(trade_wallet) = &self.trade_wallet else {
-            return;
-        };
-        let mut wallet = match trade_wallet.lock().await {
-            Ok(wallet) => wallet,
-            Err(e) => {
-                debug!(trade_id, error = %e, "The Redirect reserve stays held: the wallet is busy.");
-                return;
-            }
-        };
         match wallet.release_utxos(trade_id) {
             Ok(coins) => {
                 for coin in coins {
@@ -547,27 +747,20 @@ impl ChainDriver {
         }
     }
 
-    /// Has the wallet forget our dead Custom Payout Tx (ADR-0006 A4), once per run; a busy wallet
-    /// or a refusal, as from a wallet that still sees the payout confirmed, is tried again at the
-    /// next sync.
-    async fn forget_dead_payout(&self, trade_id: &str, dead: Option<(Txid, Arc<Transaction>)>) {
-        let Some((payout, winner)) = dead else {
-            return;
-        };
+    /// Has the wallet forget our dead Custom Payout Tx (ADR-0006 A4), which `winner` beat, once
+    /// per run, with the wallet held; a busy wallet or a refusal, as from a wallet that still sees
+    /// the payout confirmed, is tried again at the next sync.
+    fn forget_dead_payout(
+        &self,
+        trade_id: &str,
+        payout: Txid,
+        winner: &Transaction,
+        wallet: &mut (dyn ProtocolWalletApi + Send),
+    ) {
         if self.memory.lock().payout_forgotten.contains(trade_id) {
             return;
         }
-        let Some(trade_wallet) = &self.trade_wallet else {
-            return;
-        };
-        let mut wallet = match trade_wallet.lock().await {
-            Ok(wallet) => wallet,
-            Err(e) => {
-                debug!(trade_id, error = %e, "The dead Custom Payout Tx stays: the wallet is busy.");
-                return;
-            }
-        };
-        match wallet.forget_conflicted_tx(payout, &winner) {
+        match wallet.forget_conflicted_tx(payout, winner) {
             Ok(()) => {
                 info!(trade_id, %payout, "A spend that beat our Custom Payout Tx confirmed: the wallet forgot the payout.");
                 self.memory
@@ -982,19 +1175,15 @@ impl ChainDriver {
     /// (f)); for a target past the reserve rate, the reserve at that rate, which it is sized for;
     /// the reserve at the relay floor, so the tx is relayed at least when the spend cap is below
     /// the reserve rate. A child that replaces a queued one takes that child's coins first.
-    /// Returns whether the package is queued: a child the wallet cannot build leaves the tx to go
-    /// out alone, and leaves a queued package to the caller.
-    async fn attach_child(&self, trade_id: &str, next: &mut NextTx, child_for: &ChildFor) -> bool {
-        let Some(trade_wallet) = &self.trade_wallet else {
-            return false;
-        };
-        let mut wallet = match trade_wallet.lock().await {
-            Ok(wallet) => wallet,
-            Err(e) => {
-                warn!(trade_id, error = %e, what = next.what, "No CPFP child: the wallet is busy.");
-                return false;
-            }
-        };
+    /// Answers [`ChildOutcome::Queued`] or [`ChildOutcome::NotBuilt`]; the wallet phase answers
+    /// [`ChildOutcome::NoWallet`] for a child it could not take the wallet for.
+    fn attach_child(
+        &self,
+        trade_id: &str,
+        next: &mut NextTx,
+        child_for: &ChildFor,
+        wallet: &mut (dyn ProtocolWalletApi + Send),
+    ) -> ChildOutcome {
         let parent = next.entry.submission.main_tx().clone();
         let mut fundings = vec![];
         let reserve = child_for.reserve();
@@ -1040,7 +1229,7 @@ impl ChainDriver {
             if let Some(e) = last_error {
                 warn!(trade_id, what = next.what, error = %e, "No CPFP child is built.");
             }
-            return false;
+            return ChildOutcome::NotBuilt;
         };
         let parent_txid = parent.compute_txid();
         let coins: Vec<OutPoint> = child
@@ -1071,14 +1260,14 @@ impl ChainDriver {
             warn!(trade_id, error = %e, "The package is not queued; retrying.");
             next.entry.submission = Submission::Single(next.entry.submission.main_tx().clone());
             next.entry.package_fee = None;
-            return false;
+            return ChildOutcome::NotBuilt;
         }
         for coin in coins {
             if let Err(e) = wallet.lock_utxo(coin) {
                 warn!(trade_id, %coin, error = %e, "A coin of a CPFP child is not locked.");
             }
         }
-        true
+        ChildOutcome::Queued
     }
 
     /// Our claim of our escrow: the presigned key-path Claim Tx while it pays the target, else
@@ -1158,39 +1347,39 @@ impl ChainDriver {
         Ok(Some(next))
     }
 
-    /// Unlocks the wallet coins of a CPFP child whose entry left the outbox, or whose entry has
-    /// another child now (ADR-0003 D4): the child never confirmed, or it did and its coins are
-    /// spent, so the lock is no longer needed either way. Coins still in a queued child stay, and
-    /// a coin stays due until its unlock succeeds, a busy wallet included.
-    async fn release_dropped_child_coins(&self) {
-        let Some(trade_wallet) = &self.trade_wallet else {
-            return;
-        };
+    /// The wallet coins to unlock of CPFP children whose entry left the outbox, or whose entry
+    /// has another child now (ADR-0003 D4): the child never confirmed, or it did and its coins
+    /// are spent, so the lock is no longer needed either way. A coin stays due until its unlock
+    /// succeeds, a busy wallet included.
+    fn dropped_child_coins(&self) -> BTreeSet<OutPoint> {
+        if self.trade_wallet.is_none() {
+            return BTreeSet::new();
+        }
         let current = self.queued_child_coins();
-        let due = {
-            let mut memory = self.memory.lock();
-            let still: BTreeSet<OutPoint> = current.values().flatten().copied().collect();
-            let dropped: Vec<OutPoint> = memory
-                .child_coins
-                .values()
-                .flatten()
-                .filter(|coin| !still.contains(coin))
-                .copied()
-                .collect();
-            memory.unlock_due.extend(dropped);
-            memory.child_coins = current;
-            memory.unlock_due.clone()
-        };
+        let mut memory = self.memory.lock();
+        let still: BTreeSet<OutPoint> = current.values().flatten().copied().collect();
+        let dropped: Vec<OutPoint> = memory
+            .child_coins
+            .values()
+            .flatten()
+            .filter(|coin| !still.contains(coin))
+            .copied()
+            .collect();
+        memory.unlock_due.extend(dropped);
+        memory.child_coins = current;
+        memory.unlock_due.clone()
+    }
+
+    /// Unlocks the coins `due` of [`Self::dropped_child_coins`], with the wallet held. Coins still
+    /// in a queued child stay.
+    fn release_dropped_child_coins(
+        &self,
+        due: &BTreeSet<OutPoint>,
+        wallet: &mut (dyn ProtocolWalletApi + Send),
+    ) {
         if due.is_empty() {
             return;
         }
-        let mut wallet = match trade_wallet.lock().await {
-            Ok(wallet) => wallet,
-            Err(e) => {
-                warn!(error = %e, "The coins of a dropped CPFP child stay locked; retrying.");
-                return;
-            }
-        };
         // Read again with the wallet held, as a step that queues a child holds it too: a coin
         // that a child queued meanwhile spends stays locked.
         let still: BTreeSet<OutPoint> = self.queued_child_coins().into_values().flatten().collect();
@@ -1202,7 +1391,7 @@ impl ChainDriver {
             .map(|(coin, _)| coin)
             .collect();
         let mut settled = BTreeSet::new();
-        for coin in &due {
+        for coin in due {
             if still.contains(coin) || !locked.contains(coin) || held.contains(coin) {
                 settled.insert(*coin);
                 continue;
@@ -1245,32 +1434,37 @@ impl ChainDriver {
             .collect()
     }
 
-    /// The buyer's side of a Swap Tx on chain (ADR-0001 D3 (c)): the adaptor signature reveals the
-    /// seller's key share for the buyer's payout, so the buyer closes `Forced` with the full key
-    /// of its payout imported into the wallet.
-    async fn close_on_swap(&self, trade_id: &str, swap_tx: &Transaction, block: BlockHash) {
-        let (Some(trade_wallet), Some(model)) = (
+    /// Whether the buyer's trade is still to close on a Swap Tx in a block. Checked with no wallet,
+    /// so a closed trade or a seller's own sweep makes no wallet work, and no sync waits for the
+    /// wallet for it.
+    fn closes_on_swap(&self, trade_id: &str) -> bool {
+        let (Some(_), Some(model)) = (
             &self.trade_wallet,
             self.trade_models.get_trade_model(trade_id),
         ) else {
-            return;
+            return false;
         };
-        // Checked before waiting for the wallet, which a sync may hold for long, so a closed
-        // trade or a seller's own sweep costs nothing at every sync.
-        match model.lock() {
-            Ok(model) if model.closes_on_swap_tx() => {}
-            Ok(_) => return,
-            Err(_) => {
+        model.lock().map_or_else(
+            |_| {
                 warn!(trade_id, "Swap Tx seen, but the trade state is unusable.");
-                return;
-            }
-        }
-        let mut wallet = match trade_wallet.lock().await {
-            Ok(wallet) => wallet,
-            Err(e) => {
-                warn!(trade_id, error = %e, "Swap Tx seen, but the wallet is unavailable.");
-                return;
-            }
+                false
+            },
+            |model| model.closes_on_swap_tx(),
+        )
+    }
+
+    /// The buyer's side of a Swap Tx on chain (ADR-0001 D3 (c)), with the wallet held: the adaptor
+    /// signature reveals the seller's key share for the buyer's payout, so the buyer closes
+    /// `Forced` with the full key of its payout imported into the wallet.
+    fn close_on_swap(
+        &self,
+        trade_id: &str,
+        swap_tx: &Transaction,
+        block: BlockHash,
+        wallet: &mut (dyn ProtocolWalletApi + Send),
+    ) {
+        let Some(model) = self.trade_models.get_trade_model(trade_id) else {
+            return;
         };
         let Ok(mut model) = model.lock() else {
             warn!(trade_id, "Swap Tx seen, but the trade state is unusable.");
@@ -1281,7 +1475,7 @@ impl ChainDriver {
             return;
         }
         // The key import writes the wallet's database, which blocks (Q-18), as publishing does.
-        let closed = task::block_in_place(|| model.close_on_swap_tx(swap_tx, block, &mut *wallet))
+        let closed = task::block_in_place(|| model.close_on_swap_tx(swap_tx, block, wallet))
             .map_err(Status::from);
         match self.durable.finish(&mut model, closed) {
             Ok(()) => {
@@ -1316,6 +1510,59 @@ struct Facts<'a> {
     degraded: bool,
     /// The trade's queued outbox entries.
     queued: &'a [OutboxEntry],
+}
+
+/// A step of a trade that needs the wallet, which the sync takes in its wallet phase.
+enum WalletWork {
+    /// The buyer's close on the Swap Tx in `block`, which imports its payout key.
+    CloseOnSwap {
+        swap_tx: Arc<Transaction>,
+        block: BlockHash,
+    },
+    /// The reclaim of a timed-out deposit, at the rate of the market read when it was found.
+    Reclaim {
+        due: timeouts::DueReclaim,
+        rate: FeeRate,
+    },
+    /// The end of the wallet's hold of a released Redirect reserve.
+    ReleaseHold,
+    /// The wallet's forgetting of our dead Custom Payout Tx, which `winner` beat.
+    ForgetPayout {
+        payout: Txid,
+        winner: Arc<Transaction>,
+    },
+    /// The CPFP child of a due tx, which is sent with it or, without a wallet, as
+    /// [`ChainDriver::after_child`] says.
+    Child(Box<ChildWork>),
+}
+
+/// A tx whose CPFP child the wallet phase builds. Its parent is queued, unless it replaces a
+/// queued package, and nothing of it is sent before the child step.
+struct ChildWork {
+    next: NextTx,
+    child_for: ChildFor,
+    /// The tip of the sync, the start of a Redirect Tx child's bump interval.
+    tip: u32,
+    /// Whether the parent was not queued before this sync, so that nothing sent it yet.
+    fresh: bool,
+}
+
+/// What became of a CPFP child.
+#[derive(Clone, Copy, Debug)]
+enum ChildOutcome {
+    /// Built, and the package queued.
+    Queued,
+    /// None built: no funding builds one, or the package is not queued, or the daemon has no
+    /// trade wallet.
+    NotBuilt,
+    /// None tried: the wait for the wallet ran out, or the wallet's lock failed.
+    NoWallet,
+}
+
+/// A tx of the wallet phase, sent once the wallet is free again.
+enum Outgoing {
+    Tx(String, Box<NextTx>),
+    Reclaim(String, timeouts::BuiltReclaim),
 }
 
 /// A tx to send, and the queued entry it replaces.

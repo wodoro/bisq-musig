@@ -56,6 +56,7 @@ fn driver_wallet(wallet: TestWallet) -> Arc<DriverWallet> {
         wallet: tokio::sync::Mutex::new(wallet),
         lock_failures: 0.into(),
         published: 0.into(),
+        locks: 0.into(),
     })
 }
 
