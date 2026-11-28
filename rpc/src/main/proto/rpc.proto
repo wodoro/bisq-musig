@@ -60,8 +60,10 @@ service Musig {
   // arrival: the start of its handling, after the token check and once the request is read in
   // full. Every wait is in the 60 s, for the node, the wallet, the trade or a thread. From then on
   // it signs nothing, also later: if nothing else refuses it, it is DAEMON_NOT_READY (retryable).
-  // A request for the stored PSBT has no such limit. So while the wallet is held for longer, as by
-  // a long sync, no payout is signed until a call gets the wallet within 60 s of its own arrival.
+  // The wait for the wallet or the trade store ends sooner, 50 s after the arrival, with
+  // DAEMON_NOT_READY and nothing done (ADR-0009 D4). A request for the stored PSBT has no such
+  // limit. So while the wallet is held for longer, as by a long sync, no payout is signed until a
+  // call gets the wallet within 50 s of its own arrival.
   // Since API minor 1.
   rpc SignCustomPayoutTx (CustomPayoutPsbtRequest) returns (CustomPayoutPsbt);
 

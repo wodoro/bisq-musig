@@ -130,7 +130,8 @@ enum Reason {
   REASON_UNSPECIFIED = 0;
   // UNAVAILABLE, retryable
   REASON_STORE_LOCKED = 1;
-  // Also SignCustomPayoutTx for a new signature later than 60 s after its arrival.
+  // Also a call that waits 50 s for the wallet or the trade store (ADR-0009 D4), and
+  // SignCustomPayoutTx for a new signature later than 60 s after its arrival.
   REASON_DAEMON_NOT_READY = 2;
   REASON_CHAIN_BACKEND_UNAVAILABLE = 3;
   REASON_SHUTTING_DOWN = 4;
