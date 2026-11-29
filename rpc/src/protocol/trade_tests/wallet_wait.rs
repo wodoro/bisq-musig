@@ -3,6 +3,7 @@
 //! nothing from facts that went stale while it waited. A busy wallet is held by the test, and
 //! the driver's wait is set short, so no test waits the daemon's full time.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,14 +18,20 @@ use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Fuse, FusedFuture as _};
 use wallet::protocol_wallet_api::ProtocolWalletApi as _;
 
+use super::stale_rows::committed;
 use super::{
-    Driven, Result, Trade, Trader, deposit_of, driven, driven_on, is_closed, last_package,
-    last_sent_spend_of, lock_all_coins_but, lock_model, released_seller, reserve_holds,
-    sellers_warning_and_buyers_redirect, sent_packages, sent_txids,
+    Driven, DriverWallet, Result, Trade, Trader, deposit_of, driven, driven_in, driven_on,
+    driver_on, is_closed, last_package, last_sent_spend_of, lock_all_coins_but, lock_model,
+    released_seller, reserve_holds, sellers_warning_and_buyers_redirect, sent_packages, sent_txids,
     sign_custom_payout_on_both_sides, times_fee_rate, trade_with_signed_swap_tx,
     unpublished_deposit_maker,
 };
+use crate::chain_driver::ChainDriver;
+use crate::chain_engine::OutboxEntry;
 use crate::protocol::{TradeModel, TradeModelStore as _};
+use crate::server::WaitLimit;
+use crate::setups::SetupAbort;
+use crate::trade_store::{RowStatus, TradeRow};
 
 /// How long a test lets a sync run before it fails: a sync that waits for a held wallet with no
 /// bound never ends.
@@ -34,9 +41,14 @@ type Sync<'a> = Fuse<BoxFuture<'a, ()>>;
 
 /// One sync of `d`'s driver, to poll beside what the test does.
 fn sync_of(d: &Driven) -> Sync<'_> {
+    tick_of(&d.driver)
+}
+
+/// One sync of `driver`, to poll beside what the test does.
+fn tick_of(driver: &ChainDriver) -> Sync<'_> {
     async move {
         let mut failed_syncs = 0;
-        d.driver.tick(&mut failed_syncs).await;
+        driver.tick(&mut failed_syncs).await;
     }
     .boxed()
     .fuse()
@@ -670,7 +682,7 @@ async fn the_coin_of_a_dropped_child_is_unlocked_before_a_new_child_is_built_in_
     };
     let deposit = deposit_of(&trade)?;
     let d = driven(trade.buyer, &deposit, 0)?;
-    d.driver.engine.enqueue(&crate::chain_engine::OutboxEntry {
+    d.driver.engine.enqueue(&OutboxEntry {
         trade_id: d.trade_id.clone(),
         submission: Submission::Package {
             parent: parent.clone(),
@@ -823,6 +835,11 @@ async fn housekeeping_alone_waits_for_a_held_wallet_up_to_the_wait() -> Result<(
     let mut sync = sync_of(&d);
     let pending = ready_while(&mut sync, || wallet_locks(&d) > locks).await?;
     assert!(pending, "it waits for the wallet");
+    // Held a while longer: a wait that gives up at once would end the sync now.
+    assert!(
+        pending_after(&mut sync, Duration::from_millis(50)).await,
+        "it keeps waiting while the wallet is held"
+    );
     drop(held);
     ended_within(&mut sync, LIMIT).await?;
     assert_eq!(reserve_holds(&d), vec![], "in that sync");
@@ -862,6 +879,12 @@ async fn housekeeping_alone_runs_in_the_first_sync_of_a_wallet_held_at_each_sync
         if sync_number == 1 {
             let pending = ready_while(&mut sync, || wallet_locks(&d) > locks).await?;
             assert!(pending, "it asks for the wallet while it is held");
+            // Held a while longer: a wait that gives up at once would end the sync now, and only
+            // a drop of the hold right after the ask would let it end the hold.
+            assert!(
+                pending_after(&mut sync, Duration::from_millis(50)).await,
+                "it keeps its place while the wallet is held"
+            );
         } else {
             pending_after(&mut sync, Duration::from_millis(50)).await;
         }
@@ -891,5 +914,481 @@ async fn a_trade_closed_on_a_swap_tx_in_a_block_does_not_wait_for_a_held_wallet(
     d.driver.memory.set_wallet_wait(LIMIT * 2);
     let _held = d.wallet.wallet.lock().await;
     ended_within(&mut sync_of(&d), LIMIT / 2).await?;
+    Ok(())
+}
+
+/// `d`'s daemon restarted over the same chain, wallet and store in `dir`, before its first sync.
+fn restarted(
+    d: Driven,
+    dir: &std::path::Path,
+) -> (ChainDriver, Arc<chain::mock::MockChain>, Arc<DriverWallet>) {
+    let Driven {
+        driver,
+        chain,
+        wallet,
+        ..
+    } = d;
+    drop(driver);
+    (driver_on(&chain, &wallet, Some(dir)), chain, wallet)
+}
+
+/// Whether `coin` is locked in `wallet`, read without the trade side.
+fn coin_locked(wallet: &DriverWallet, coin: OutPoint) -> bool {
+    let wallet = wallet.wallet.try_lock().expect("the wallet is free");
+    wallet.is_utxo_locked(coin)
+}
+
+/// Locks a new coin of `wallet` that no trade or queued tx spends, as an aborted setup leaves
+/// its coins.
+fn stray_lock(wallet: &DriverWallet) -> Result<OutPoint> {
+    let mut wallet = wallet.wallet.try_lock().context("the wallet is free")?;
+    let coin = wallet.add_confirmed_coin(Amount::from_sat(20_000))?;
+    wallet.lock_utxo(coin)?;
+    Ok(coin)
+}
+
+/// A queued package of another trade whose CPFP child spends `coin`, unlocked, as a stop
+/// between the enqueue and the lock leaves it.
+fn package_spending(coin: OutPoint) -> OutboxEntry {
+    let tx = |input: Vec<OutPoint>| Transaction {
+        version: Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: input
+            .into_iter()
+            .map(|previous_output| TxIn {
+                previous_output,
+                ..TxIn::default()
+            })
+            .collect(),
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: bdk_wallet::bitcoin::ScriptBuf::new(),
+        }],
+    };
+    let parent = tx(vec![OutPoint::new(Txid::from_byte_array([3; 32]), 7)]);
+    let child = tx(vec![OutPoint::new(parent.compute_txid(), 0), coin]);
+    OutboxEntry {
+        trade_id: "another".to_owned(),
+        submission: Submission::Package { parent, child },
+        parent_fee_rate: None,
+        package_fee: None,
+    }
+}
+
+/// The setup sweep of the daemon of `driver`, over the same trades, store and wallet.
+fn sweep_of(driver: &ChainDriver, wallet: &Arc<DriverWallet>) -> SetupAbort {
+    SetupAbort {
+        models: Arc::clone(&driver.trade_models),
+        durable: Arc::clone(&driver.durable),
+        steps: Arc::default(),
+        starts: Arc::default(),
+        wallet: Arc::clone(wallet) as _,
+        wait_limit: WaitLimit::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_with_the_wallet_held_a_due_penalty_and_the_outbox_go_out_in_the_first_sync()
+-> Result<()> {
+    // The first sync after a restart loads the store without the wallet, resubmits the stored
+    // outbox entries and sends the Penalty Tx due on the peer's Warning Tx while the wallet is
+    // held, then waits for the wallet once. The coins are reconciled at the first sync that gets
+    // the wallet.
+    let dir = tempfile::tempdir()?;
+    let a = Trade::set_up(true)?;
+    let (a_warning, redirect, _) = sellers_warning_and_buyers_redirect(&a)?;
+    let a_deposit = deposit_of(&a)?;
+    let mut b = Trade::set_up_with_coins(false, 2)?;
+    b.release_swap_partial_signature()?;
+    b.close_cooperatively()?;
+    let b_warning = &b.seller.model.seller_txs.warning.builder;
+    let (b_warning, penalty_of) = (b_warning.signed_tx()?.clone(), b_warning.escrow()?.outpoint);
+    let b_deposit = deposit_of(&b)?;
+    let b_redirect = b.buyer.model.my_redirect_tx()?.compute_txid();
+    let d = committed(driven_in(a.buyer, &a_deposit, dir.path())?).await?;
+    let b_model = add_trade(&d, b.buyer, &b_deposit)?;
+    d.driver
+        .durable
+        .commit(&b_model.lock().expect("not poisoned"))?;
+    d.chain.mine_with(vec![a_warning]);
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_with(vec![]);
+    d.driver.tick(&mut 0).await;
+    let redirect_txid = redirect.compute_txid();
+    assert!(
+        d.driver.engine.is_queued(redirect_txid),
+        "queued in the first run"
+    );
+    assert!(
+        d.chain.evict(redirect_txid),
+        "lost from the mempool meanwhile"
+    );
+    d.chain.mine_with(vec![b_warning]);
+    let stray = stray_lock(&d.wallet)?;
+
+    let (driver, chain, wallet) = restarted(d, dir.path());
+    let wait = Duration::from_secs(2);
+    driver.memory.set_wallet_wait(wait);
+    let held = wallet.wallet.lock().await;
+    let (started, locks) = (Instant::now(), wallet.locks.load(Ordering::SeqCst));
+    let mut sync = tick_of(&driver);
+    let sent =
+        || last_sent_spend_of(&chain, penalty_of).is_some() && chain.in_mempool(redirect_txid);
+    let pending = ready_while(&mut sync, sent).await?;
+    let sent_after = started.elapsed();
+    assert!(pending, "sent while the sync waits for the wallet");
+    assert!(
+        sent_after < wait,
+        "sent before the wait ran out: {sent_after:?}"
+    );
+    let penalty = last_sent_spend_of(&chain, penalty_of).expect("sent");
+    assert_ne!(
+        penalty.compute_txid(),
+        b_redirect,
+        "the Penalty Tx, not the Redirect Tx"
+    );
+    ended_within(&mut sync, LIMIT).await?;
+    assert!(started.elapsed() >= wait, "it waited for the wallet");
+    assert_eq!(wallet.locks.load(Ordering::SeqCst), locks + 1, "once");
+    assert_eq!(driver.memory.missed_wallet_syncs(), 1);
+    assert!(driver.durable.reconcile_pending());
+    assert!(held.is_utxo_locked(stray), "no coin step ran");
+    drop(held);
+    driver.tick(&mut 0).await;
+    assert!(!driver.durable.reconcile_pending());
+    assert!(!coin_locked(&wallet, stray), "reconciled at the next sync");
+    assert_eq!(driver.memory.missed_wallet_syncs(), 0);
+    Ok(())
+}
+
+/// A committed trade of a buyer's daemon in `dir`, restarted, with a stray lock in its wallet.
+async fn restarted_with_a_stray_lock(
+    dir: &std::path::Path,
+) -> Result<(ChainDriver, Arc<DriverWallet>, OutPoint)> {
+    let trade = Trade::set_up(true)?;
+    let deposit = deposit_of(&trade)?;
+    let d = committed(driven_in(trade.buyer, &deposit, dir)?).await?;
+    let stray = stray_lock(&d.wallet)?;
+    let (driver, _, wallet) = restarted(d, dir);
+    Ok((driver, wallet, stray))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_sync_with_no_other_wallet_work_waits_once_for_a_held_wallet_and_the_next_reconciles()
+-> Result<()> {
+    // The reconciliation is the wallet work of the first sync: it waits as any wallet work does,
+    // and a driver alone, with no client call and no sweep, runs it.
+    let dir = tempfile::tempdir()?;
+    let (driver, wallet, stray) = Box::pin(restarted_with_a_stray_lock(dir.path())).await?;
+    let wait = Duration::from_millis(500);
+    driver.memory.set_wallet_wait(wait);
+    {
+        let _held = wallet.wallet.lock().await;
+        let (started, locks) = (Instant::now(), wallet.locks.load(Ordering::SeqCst));
+        ended_within(&mut tick_of(&driver), LIMIT).await?;
+        assert!(started.elapsed() >= wait, "it waited for the wallet");
+        assert_eq!(wallet.locks.load(Ordering::SeqCst), locks + 1, "once");
+    }
+    assert_eq!(driver.memory.missed_wallet_syncs(), 1);
+    assert!(driver.durable.reconcile_pending());
+    assert!(coin_locked(&wallet, stray));
+    driver.tick(&mut 0).await;
+    assert!(!driver.durable.reconcile_pending());
+    assert!(
+        !coin_locked(&wallet, stray),
+        "reconciled by the driver alone"
+    );
+    assert_eq!(driver.memory.missed_wallet_syncs(), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_the_reconciliation_runs_in_the_first_sync_of_a_wallet_held_at_each_sync_start()
+-> Result<()> {
+    // The wallet's own sync, on the same period, holds the wallet briefly at the start of each
+    // chain sync: a reconciliation that is the only wallet work keeps its place in the queue and
+    // runs in the first sync.
+    let dir = tempfile::tempdir()?;
+    let (driver, wallet, stray) = Box::pin(restarted_with_a_stray_lock(dir.path())).await?;
+    driver.memory.set_wallet_wait(LIMIT * 2);
+    let locks = || wallet.locks.load(Ordering::SeqCst);
+    let mut reconciled_at = None;
+    for sync_number in 1..=3 {
+        let held = wallet.wallet.lock().await;
+        let before = locks();
+        let mut sync = tick_of(&driver);
+        if sync_number == 1 {
+            let pending = ready_while(&mut sync, || locks() > before).await?;
+            assert!(pending, "it asks for the wallet while it is held");
+            // Held a while longer: a wait that gives up at once would end the sync now, and only
+            // a drop of the hold right after the ask would let it reconcile.
+            assert!(
+                pending_after(&mut sync, Duration::from_millis(50)).await,
+                "it keeps its place while the wallet is held"
+            );
+        } else {
+            pending_after(&mut sync, Duration::from_millis(50)).await;
+        }
+        drop(held);
+        ended_within(&mut sync, LIMIT).await?;
+        if reconciled_at.is_none() && !driver.durable.reconcile_pending() {
+            reconciled_at = Some(sync_number);
+        }
+    }
+    assert_eq!(reconciled_at, Some(1), "in the first sync");
+    assert!(!coin_locked(&wallet, stray));
+    assert_eq!(driver.memory.missed_wallet_syncs(), 0, "no sync missed");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_failed_wallet_lock_leaves_the_reconciliation_to_the_next_sync()
+-> Result<()> {
+    // A wallet that fails at the first try keeps the whole reconciliation for a later use of
+    // the wallet in the same run, the lost lock of a queued child included, rather than for the
+    // next restart.
+    let dir = tempfile::tempdir()?;
+    let mut trade = Trade::set_up(true)?;
+    let child_coin = trade
+        .buyer
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(30_000))?;
+    let deposit = deposit_of(&trade)?;
+    let d = committed(driven_in(trade.buyer, &deposit, dir.path())?).await?;
+    d.driver.engine.enqueue(&package_spending(child_coin))?;
+    let stray = stray_lock(&d.wallet)?;
+    let (driver, _, wallet) = restarted(d, dir.path());
+    wallet.lock_failures.store(1, Ordering::SeqCst);
+    driver.tick(&mut 0).await;
+    let after_first = (
+        driver.durable.reconcile_pending(),
+        driver.memory.missed_wallet_syncs(),
+        coin_locked(&wallet, stray),
+    );
+    driver.tick(&mut 0).await;
+    assert!(coin_locked(&wallet, child_coin), "locked again in this run");
+    assert!(!coin_locked(&wallet, stray), "released in this run");
+    assert_eq!(after_first, (true, 1, true), "the first sync left it all");
+    assert!(!driver.durable.reconcile_pending());
+    Ok(())
+}
+
+/// A buyer's daemon in `dir`, restarted with its trade's Redirect Tx due with a CPFP child from
+/// a wallet coin at the second sync, a block after the first, with the trade's id, the coin and
+/// the Redirect Tx.
+struct ChildDue {
+    driver: ChainDriver,
+    chain: Arc<chain::mock::MockChain>,
+    wallet: Arc<DriverWallet>,
+    trade_id: String,
+    coin: OutPoint,
+    redirect: Txid,
+}
+
+async fn restarted_with_a_child_due(
+    dir: &std::path::Path,
+    queued: impl FnOnce(OutPoint) -> Option<OutboxEntry>,
+) -> Result<ChildDue> {
+    let mut trade = Trade::set_up(true)?;
+    let coin = trade
+        .buyer
+        .wallet
+        .add_confirmed_coin(Amount::from_sat(50_000))?;
+    let (warning, redirect, _) = sellers_warning_and_buyers_redirect(&trade)?;
+    let deposit = deposit_of(&trade)?;
+    let d = committed(driven_in(trade.buyer, &deposit, dir)?).await?;
+    if let Some(entry) = queued(coin) {
+        d.driver.engine.enqueue(&entry)?;
+    }
+    d.chain.set_relay_floor(Some(times_fee_rate(3)));
+    d.chain.mine_with(vec![warning]);
+    d.chain.mine_with(vec![]);
+    let trade_id = d.trade_id.clone();
+    let (driver, chain, wallet) = restarted(d, dir);
+    Ok(ChildDue {
+        driver,
+        chain,
+        wallet,
+        trade_id,
+        coin,
+        redirect: redirect.compute_txid(),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_the_driver_and_the_sweep_in_either_order_keep_a_new_childs_coins_and_drop_a_stray_lock()
+-> Result<()> {
+    // Whichever of the two takes the wallet first, the coins of the child that the first sync
+    // builds stay locked and the stray lock goes.
+    for driver_first in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let ChildDue {
+            driver,
+            chain,
+            wallet,
+            trade_id,
+            ..
+        } = Box::pin(restarted_with_a_child_due(dir.path(), |_| None)).await?;
+        let stray = stray_lock(&wallet)?;
+        let sweep = sweep_of(&driver, &wallet);
+        if driver_first {
+            driver.tick(&mut 0).await;
+            chain.mine_with(vec![]);
+            driver.tick(&mut 0).await;
+            sweep.sweep_once().await;
+        } else {
+            sweep.sweep_once().await;
+            driver.tick(&mut 0).await;
+            chain.mine_with(vec![]);
+            driver.tick(&mut 0).await;
+        }
+        let (parent, child) = last_package(&chain).context(driver_first)?;
+        let parent_txid = parent.compute_txid();
+        let child_coins: BTreeSet<OutPoint> = child
+            .input
+            .iter()
+            .map(|input| input.previous_output)
+            .filter(|coin| coin.txid != parent_txid)
+            .collect();
+        let model = driver
+            .trade_models
+            .get_trade_model(&trade_id)
+            .context("loaded")?;
+        let mut expected: BTreeSet<OutPoint> = lock_model_of(&model)
+            .my_deposit_inputs()?
+            .into_iter()
+            .collect();
+        expected.extend(child_coins.iter().copied());
+        let locked: BTreeSet<OutPoint> = wallet
+            .wallet
+            .try_lock()
+            .context("the wallet is free")?
+            .list_locked_utxos()
+            .into_iter()
+            .collect();
+        assert!(!child_coins.is_empty(), "driver first: {driver_first}");
+        assert_eq!(
+            locked, expected,
+            "driver first: {driver_first}, stray {stray}"
+        );
+        assert!(!driver.durable.reconcile_pending());
+    }
+    Ok(())
+}
+
+fn lock_model_of(model: &Mutex<TradeModel>) -> std::sync::MutexGuard<'_, TradeModel> {
+    model.lock().expect("not poisoned")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_new_child_never_takes_a_coin_whose_lock_a_queued_child_lost()
+-> Result<()> {
+    // The only coin for a child is one that a queued CPFP child spends but whose lock was lost:
+    // the sync that first gets the wallet locks it again before it builds anything, so the
+    // Redirect Tx goes without a child rather than with one that double-spends the queued
+    // child's coin.
+    let dir = tempfile::tempdir()?;
+    let ChildDue {
+        driver,
+        chain,
+        wallet,
+        trade_id,
+        coin,
+        redirect,
+    } = Box::pin(restarted_with_a_child_due(dir.path(), |coin| {
+        Some(package_spending(coin))
+    }))
+    .await?;
+    assert!(!coin_locked(&wallet, coin), "the lock was lost");
+    driver.memory.set_wallet_wait(Duration::from_millis(200));
+    {
+        let _held = wallet.wallet.lock().await;
+        driver.tick(&mut 0).await;
+    }
+    assert!(
+        driver.durable.reconcile_pending(),
+        "left to the sync with the child"
+    );
+    chain.mine_with(vec![]);
+    driver.tick(&mut 0).await;
+    assert!(!driver.durable.reconcile_pending());
+    assert!(coin_locked(&wallet, coin), "locked again");
+    let spends_coin = |tx: &Transaction| tx.input.iter().any(|i| i.previous_output == coin);
+    let queued = driver.engine.queued_for(&trade_id);
+    assert!(
+        !queued
+            .iter()
+            .any(|e| e.submission.txs().into_iter().any(spends_coin)),
+        "{queued:?}"
+    );
+    let planted = package_spending(coin).submission;
+    let others = chain.submissions().into_iter().filter(|s| *s != planted);
+    assert!(
+        !others
+            .into_iter()
+            .any(|s| s.txs().into_iter().any(spends_coin))
+    );
+    assert_eq!(
+        sent_alone(&chain, redirect),
+        1,
+        "the Redirect Tx went out alone"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_reserve_released_before_the_reconciliation_is_not_held_again()
+-> Result<()> {
+    // The restart finds the hold of a cooperatively closed trade's reserve whose release is due:
+    // the first sync stores the release and ends the hold, and no later use of the wallet in
+    // the run, the setup sweep's included, takes it again. With a row that does not load, no
+    // sweep of stray locks follows the restored holds to end a hold taken again.
+    for another_row_unreadable in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let mut trade = Trade::set_up_with_reserves(true, 1)?;
+        trade.release_swap_partial_signature()?;
+        trade.close_cooperatively()?;
+        let deposit = deposit_of(&trade)?;
+        let d = driven_in(trade.buyer, &deposit, dir.path())?;
+        d.driver
+            .durable
+            .open(&d.driver.trade_models, &*d.wallet)
+            .await?;
+        d.driver.durable.commit(&lock_model(&d))?;
+        if another_row_unreadable {
+            let store = d.driver.durable.store().context("open")?;
+            store.commit(
+                &TradeRow {
+                    trade_id: "damaged",
+                    role: "SellerAsMaker",
+                    network: "regtest",
+                    state: "Deposit",
+                    error_state: None,
+                    state_seq: 1,
+                    status: RowStatus::Live,
+                    record: b"not a record",
+                },
+                None,
+            )?;
+        }
+        assert_eq!(reserve_holds(&d).len(), 1, "stored with its hold");
+        let (driver, _, wallet) = restarted(d, dir.path());
+        let holds = || {
+            let wallet = wallet.wallet.try_lock().expect("the wallet is free");
+            wallet.reserved_utxos()
+        };
+        let case = format!("another row unreadable: {another_row_unreadable}");
+        driver.tick(&mut 0).await;
+        assert_eq!(
+            driver.durable.unavailable_kind("damaged").is_some(),
+            another_row_unreadable,
+            "{case}"
+        );
+        assert_eq!(holds(), vec![], "ended at the first sync, {case}");
+        sweep_of(&driver, &wallet).sweep_once().await;
+        assert_eq!(holds(), vec![], "not held again by the sweep, {case}");
+        driver.tick(&mut 0).await;
+        assert_eq!(holds(), vec![], "nor later, {case}");
+    }
     Ok(())
 }

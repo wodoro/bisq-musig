@@ -5349,7 +5349,7 @@ fn reserve_hold_ended(dir: &Path, deposit: Txid) -> anyhow::Result<bool> {
             let log = std::fs::read_to_string(&path)?;
             if log
                 .lines()
-                .any(|line| line.contains("Redirect reserve released.") && line.contains(&txid))
+                .any(|line| line.contains(rpc::RESERVE_RELEASED_LOG) && line.contains(&txid))
             {
                 return Ok(true);
             }

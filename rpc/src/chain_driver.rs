@@ -2,7 +2,8 @@
 //! status of every tracked trade. Actions follow the status, not the one-off events, so one that
 //! fails (the wallet busy, say) is tried again at the next sync; each is idempotent. A sync sends
 //! every tx that needs no wallet first, then waits for the wallet at most once, for the wallet
-//! work of all its trades.
+//! work of all its trades. The trade store loads without the wallet, so the same holds for the
+//! first sync after a restart: its coin steps are wallet work of that sync.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -34,6 +35,7 @@ use crate::protocol::{
     PeerWarningTxResponse, ProtocolErrorKind, TradeModel, TradeModelMemoryStore,
     TradeModelStore as _,
 };
+use crate::trade_store::blocking;
 use crate::trade_wallet::TradeWallet;
 
 mod timeouts;
@@ -57,6 +59,11 @@ pub const STALE_AFTER_FAILED_SYNCS: u32 = 3;
 /// the sends that follow it: the end of what the sync committed, which no status shows. The
 /// regtest tests wait for it before they compare stored state or reorg a spend.
 pub const SYNC_END_LOG: &str = "Chain sync acted on.";
+
+/// The message logged when the wallet's hold of a released Redirect reserve ends, by the driver
+/// and, after a restart whose first sync stores the release before its wallet work, by the stray
+/// sweep of the trade store. The regtest test of the deposit timeout waits for it.
+pub const RESERVE_RELEASED_LOG: &str = "Redirect reserve released.";
 
 /// How long a sync waits for a busy wallet, once, for all its wallet work. A wait that runs out
 /// leaves the work to the next sync.
@@ -183,9 +190,9 @@ impl ChainDriver {
     /// the engine's stale alert until a sync succeeds.
     pub(crate) async fn tick(&self, failed_syncs: &mut u32) {
         // The stored trades are watched from the first tick after the wallet opens, also with
-        // no `Musig` call (RP-03).
+        // no `Musig` call (RP-03), and also while the wallet is held.
         if let Some(trade_wallet) = &self.trade_wallet {
-            if let Err(e) = self.durable.open(&self.trade_models, &**trade_wallet).await {
+            if let Err(e) = self.durable.load(&self.trade_models, &**trade_wallet).await {
                 debug!(error = %e, "The trade store is not open yet.");
             }
         }
@@ -358,22 +365,24 @@ impl ChainDriver {
         self.send(trade_id, next).await;
     }
 
-    /// Takes the wallet once for the wallet work of the sync: the coins of dropped children
-    /// first, so that a child built after can take them, then the steps of each trade in the
+    /// Takes the wallet once for the wallet work of the sync: the coin steps that a restart left
+    /// first, before any coin is selected, locked or released, then the coins of dropped
+    /// children, so that a child built after can take them, then the steps of each trade in the
     /// order they were found. It waits at most [`DRIVER_WALLET_WAIT`] for any wallet work,
-    /// housekeeping alone included, since only a waiter keeps its place in the wallet's queue
-    /// against a wallet held briefly at each sync; a wallet that stays busy or fails leaves every
-    /// step to the next sync. What the steps built goes out once the wallet is free again, as no
-    /// broadcast holds it (ADR-0005 D8).
+    /// housekeeping or the coin steps alone included, since only a waiter keeps its place in the
+    /// wallet's queue against a wallet held briefly at each sync; a wallet that stays busy or
+    /// fails leaves every step to the next sync. What the steps built goes out once the wallet is
+    /// free again, as no broadcast holds it (ADR-0005 D8).
     async fn wallet_phase(&self, dropped: BTreeSet<OutPoint>, work: Vec<(String, WalletWork)>) {
         let Some(trade_wallet) = &self.trade_wallet else {
             return;
         };
-        if dropped.is_empty() && work.is_empty() {
+        let reconcile = self.durable.reconcile_pending();
+        if dropped.is_empty() && work.is_empty() && !reconcile {
             return;
         }
         let wait = self.memory.lock().wallet_wait.unwrap_or(DRIVER_WALLET_WAIT);
-        let steps = work.len() + usize::from(!dropped.is_empty());
+        let steps = work.len() + usize::from(!dropped.is_empty()) + usize::from(reconcile);
         let started = Instant::now();
         let outgoing: Vec<Outgoing> = match time::timeout(wait, trade_wallet.lock()).await {
             Ok(Ok(mut wallet)) => {
@@ -384,6 +393,8 @@ impl ChainDriver {
                     debug!(steps, waited = ?started.elapsed(), "The wallet work of the sync runs.");
                 }
                 let holds = Instant::now();
+                // Its writes wait for the disk, and its coins have no bound.
+                blocking(|| self.durable.reconcile(&self.trade_models, &mut *wallet));
                 self.release_dropped_child_coins(&dropped, &mut *wallet);
                 let outgoing = work
                     .into_iter()
@@ -671,8 +682,8 @@ impl ChainDriver {
 
     /// Marks the trade's Redirect reserve released once INV-0003-11 lets it go, and never while a
     /// queued tx spends it, whichever trade its entry names. The mark is committed before the
-    /// wallet's hold ends, so a crash in between leaves a released record, whose hold the next
-    /// store open ends.
+    /// wallet's hold ends, so a crash in between leaves a released record, whose hold the stray
+    /// sweep ends at the first use of the wallet after the next load.
     fn settle_reserve(
         &self,
         model: &mut TradeModel,
@@ -735,8 +746,7 @@ impl ChainDriver {
         match wallet.release_utxos(trade_id) {
             Ok(coins) => {
                 for coin in coins {
-                    // The regtest test of the deposit timeout waits for this text.
-                    info!(trade_id, %coin, "Redirect reserve released.");
+                    info!(trade_id, %coin, "{RESERVE_RELEASED_LOG}");
                 }
                 self.memory
                     .lock()
@@ -1254,8 +1264,8 @@ impl ChainDriver {
         };
         next.entry.submission = Submission::Package { parent, child };
         // The entry first, as the obligation, then the locks. A lock that fails leaves its coin
-        // selectable by another spend, which would only cost the child, until the next open of
-        // the store locks it again.
+        // selectable by another spend, which would only cost the child, until the first use of
+        // the wallet after the next restart locks it again.
         if let Err(e) = self.engine.enqueue(&next.entry) {
             warn!(trade_id, error = %e, "The package is not queued; retrying.");
             next.entry.submission = Submission::Single(next.entry.submission.main_tx().clone());

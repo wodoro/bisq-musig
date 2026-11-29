@@ -66,7 +66,7 @@ use crate::replay::{Replay, StepRequest, StepStore};
 pub use crate::setups::{SETUP_SWEEP_PERIOD, SETUP_TTL, WallClock};
 use crate::setups::{SetupAbort, SetupStarts};
 use crate::trade_store::StoreOutbox;
-use crate::trade_wallet::{TradeWallet, WaitDeadline, lock_by};
+use crate::trade_wallet::{TradeWallet, WaitDeadline};
 use crate::wallet::{TxConfidence, WalletService};
 
 /// The `Musig` trade-protocol service. Its trades are funded from, signed by and paid out to
@@ -150,8 +150,9 @@ impl MusigImpl {
 
     /// Starts the task that aborts each setup still uncommitted `SETUP_TTL` after its `InitTrade`
     /// and releases its coins (ADR-0002 D2, ADR-0004 D5), and retries the pending releases of
-    /// aborted setups, every `period`. The task also opens the trade store, so the coins of the
-    /// setups that a restart aborted are released with no client call. Call it after
+    /// aborted setups, every `period`. The task also loads the trade store and, at its first use
+    /// of the wallet, runs the coin steps of the restart, so the coins of the setups that a
+    /// restart aborted are released with no client call. Call it after
     /// [`Self::with_trade_store`] and inside a Tokio runtime; without a trade wallet no task
     /// starts. The task runs until the runtime ends, so its handle ends only if it panicked.
     pub fn with_setup_expiry(self, period: Duration) -> (Self, Option<JoinHandle<()>>) {
@@ -348,22 +349,20 @@ impl MusigImpl {
         })
     }
 
-    /// Opens the trade store and reloads its trades, once the trade wallet is open. Not on the
-    /// blocking pool nor under the wallet lock, as the open waits for the wallet, for
-    /// [`WALLET_STEP_WAIT_LIMIT`] at most.
+    /// Loads the trade store and its trades, once the trade wallet is open. It waits for no
+    /// wallet, only for a load by another caller, for [`WALLET_STEP_WAIT_LIMIT`] at most.
     async fn trades_ready(&self) -> Result<()> {
         self.trades_ready_by(self.wait_limit.after(Instant::now()))
             .await
     }
 
     /// As [`Self::trades_ready`], for a call that waits for the wallet itself, until `deadline`.
-    /// An open that ends here is done by a later call, or by the tasks that wait without a bound.
     async fn trades_ready_by(&self, deadline: WaitDeadline) -> Result<()> {
         let Some(trade_wallet) = &self.trade_wallet else {
             return Ok(());
         };
-        let open = self.durable.open(&self.trade_models, &**trade_wallet);
-        timeout_at(deadline.at(), open)
+        let load = self.durable.load(&self.trade_models, &**trade_wallet);
+        timeout_at(deadline.at(), load)
             .await
             .map_err(|_| error::status(Reason::DaemonNotReady, "the trade store is not ready"))?
     }
@@ -423,6 +422,28 @@ impl MusigImpl {
             .await
     }
 
+    /// A wallet step of a client, `GetNonceShares` run by `handler` within the calls' wait limit,
+    /// for tests that check what a step finds in the wallet.
+    #[cfg(test)]
+    pub(crate) async fn wallet_step<F>(
+        &self,
+        request: NonceSharesRequest,
+        handler: F,
+    ) -> Result<Response<NonceSharesMessage>>
+    where
+        F: FnOnce(
+                NonceSharesRequest,
+                &mut TradeModel,
+                &mut dyn ProtocolWalletApi,
+            ) -> Result<NonceSharesMessage>
+            + Send
+            + 'static,
+    {
+        let deadline = self.wait_limit.after(Instant::now());
+        self.handle_musig_wallet_request(Request::new(request), deadline, handler)
+            .await
+    }
+
     /// As [`Self::handle_musig_wallet_request`], with the steps that `exempt` names served for a
     /// degraded trade as well (see [`refuse_if_degraded`]).
     async fn handle_musig_wallet_request_unless_exempt<Req, Res, F>(
@@ -444,13 +465,15 @@ impl MusigImpl {
             // for the wallet, which a sync may hold for long.
             let trade_model = self.trade_model(request.trade_id())?;
             let (steps, durable) = (Arc::clone(&self.steps), Arc::clone(&self.durable));
+            let models = Arc::clone(&self.trade_models);
             run_blocking(move || {
                 let trade_id = request.trade_id().to_owned();
                 refuse_if_quarantined(&trade_model)?;
                 if let Some(response) = steps.replayed(&trade_id, request.step())? {
                     return Ok(response);
                 }
-                let mut wallet = lock_by(&*trade_wallet, deadline, Some(&trade_id))?;
+                let mut wallet =
+                    durable.lock_reconciled(&models, &*trade_wallet, deadline, Some(&trade_id))?;
                 let mut trade_model = lock_trade_model(&trade_model)?;
                 refuse_if_aborted(&durable, &trade_id)?;
                 steps.run(&trade_id, request.step(), || {
@@ -1098,7 +1121,12 @@ impl musig_server::Musig for MusigImpl {
                     return Ok(response);
                 }
                 // TODO(RP-04): Nothing caps the number of trades.
-                let mut wallet = lock_by(&*trade_wallet, deadline, Some(&request.trade_id))?;
+                let mut wallet = durable.lock_reconciled(
+                    &trade_models,
+                    &*trade_wallet,
+                    deadline,
+                    Some(&request.trade_id),
+                )?;
                 // An abort, which takes the wallet lock too, may have ended the setup meanwhile
                 // and dropped its model and stored steps: its id is never set up again.
                 if let Some(refused) = durable.unavailable(&request.trade_id) {

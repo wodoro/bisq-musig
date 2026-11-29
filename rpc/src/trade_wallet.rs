@@ -38,8 +38,7 @@ pub trait TradeWallet: Send + Sync {
     /// block the worker thread they run on (Q-18). A broadcast does not hold it (RW-13).
     /// A client's call waits through [`lock_by`], which bounds the wait. A sync of the chain
     /// driver waits at most `DRIVER_WALLET_WAIT`, once, after it sent every tx that needs no
-    /// wallet; the open of the trade store in its tick still waits with no bound, until the
-    /// store is open.
+    /// wallet. The trade store loads without it.
     async fn lock(&self) -> anyhow::Result<TradeWalletGuard<'_>>;
 
     fn network(&self) -> Network;
@@ -71,7 +70,8 @@ pub trait TradeWallet: Send + Sync {
     fn tx_confidence_stream(&self, txid: Txid) -> BoxStream<'static, Option<TxConfidence>>;
 
     /// The key of the daemon's trade store, derived from the wallet's seed words (ADR-0004 D2).
-    /// Fails until the wallet is open; a wallet without seed words never gives one.
+    /// Fails until the wallet is open; a wallet without seed words never gives one. Kept while
+    /// the wallet is open, so it never waits for [`Self::lock`].
     async fn trade_store_key(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
         anyhow::bail!("this trade wallet has no trade store key")
     }

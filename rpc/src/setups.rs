@@ -29,7 +29,7 @@ use crate::pb::musigrpc::AbortTradeSetupResponse;
 use crate::protocol::{TradeModelMemoryStore, TradeModelStore as _};
 use crate::replay::StepStore;
 use crate::server::{WaitLimit, lock_trade_model, trade_not_found};
-use crate::trade_wallet::{TradeWallet, WaitDeadline, lock_by};
+use crate::trade_wallet::{TradeWallet, WaitDeadline};
 
 /// ADR-0002 D2: a setup that its own `SignDepositTx` has not committed this long after its
 /// `InitTrade` is aborted, and its coins released.
@@ -173,7 +173,9 @@ impl SetupAbort {
                 .unavailable(trade_id)
                 .unwrap_or_else(|| trade_not_found(trade_id)));
         }
-        let mut wallet = lock_by(&*self.wallet, deadline, Some(trade_id))?;
+        let mut wallet =
+            self.durable
+                .lock_reconciled(&self.models, &*self.wallet, deadline, Some(trade_id))?;
         // Looked up under the wallet lock, which every abort takes. Only a completed abort drops
         // the model: one still here with the abort mark is a setup whose abort write failed.
         let model = match self.models.get_trade_model(trade_id) {
@@ -233,9 +235,9 @@ impl SetupAbort {
     }
 
     /// Aborts every setup of this run whose `SETUP_TTL` ended at `now`, and retries the releases
-    /// that are not complete. It waits for the wallet, with one deadline for all it does, and
-    /// ends at the first wait that reaches it; the next sweep goes on. It blocks, so it runs on
-    /// the blocking pool.
+    /// that are not complete, after the coin steps of a restart if they are still pending. It
+    /// waits for the wallet, with one deadline for all it does, and ends at the first wait that
+    /// reaches it; the next sweep goes on. It blocks, so it runs on the blocking pool.
     pub(crate) fn sweep(&self, now: SystemTime) {
         let deadline = self.wait_limit.after(Instant::now());
         for trade_id in self.starts.expired(now) {
@@ -253,19 +255,23 @@ impl SetupAbort {
             }
         }
         // A wallet sync may hold the lock for long: an idle sweep does not wait for it.
-        if !self.durable.has_pending_releases() {
+        if !self.durable.has_pending_releases() && !self.durable.reconcile_pending() {
             return;
         }
-        match lock_by(&*self.wallet, deadline, None) {
+        match self
+            .durable
+            .lock_reconciled(&self.models, &*self.wallet, deadline, None)
+        {
             Ok(mut wallet) => self.durable.retry_releases(&mut *wallet, &self.models),
             Err(e) => debug!(error = %e.message(), "No release retried without the wallet."),
         }
     }
 
-    /// One sweep as musigd runs it: opens the trade store first if it is not open, which aborts
-    /// the setups of an earlier run and releases their coins, with no client call needed.
+    /// One sweep as musigd runs it: loads the trade store first if it is not loaded, which aborts
+    /// the setups of an earlier run, and its first use of the wallet releases their coins, with
+    /// no client call needed.
     pub(crate) async fn sweep_once(&self) {
-        if let Err(e) = self.durable.open(&self.models, &*self.wallet).await {
+        if let Err(e) = self.durable.load(&self.models, &*self.wallet).await {
             debug!(error = %e.message(), "No setup sweep while the trade store is closed.");
             return;
         }
@@ -304,7 +310,7 @@ mod tests {
     use chain::observe::BoxFuture;
     use tokio::sync::Notify;
     use tonic::Request;
-    use wallet::protocol_wallet_api::ProtocolWalletApi as _;
+    use wallet::protocol_wallet_api::ProtocolWalletApi;
 
     use super::*;
     use crate::chain_engine::ChainEngine;
@@ -318,7 +324,7 @@ mod tests {
         CustomPayoutPsbtRequest, DepositTxSignatureRequest, GetTradeStatusRequest,
         NonceSharesMessage, NonceSharesRequest, PartialSignaturesRequest, PubKeySharesRequest,
         PubKeySharesResponse, PublishDepositTxRequest, ReceiverAddressAndAmount, Role as RoleProto,
-        SwapTxSignatureRequest,
+        SubscribeTradeChainStatusRequest, SwapTxSignatureRequest,
     };
     use crate::protocol::TradeModel;
     use crate::protocol::trade_tests::{FEE_RATE, TestWallet, receivers};
@@ -741,7 +747,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_setup_lock_held_across_a_restart_is_released_although_another_record_does_not_load()
     -> Result<()> {
-        // The stray sweep at open releases nothing while a record does not load; the coins
+        // The stray sweep of a restart releases nothing while a record does not load; the coins
         // that the setup row lists are released all the same, as no other trade can hold them.
         let dir = tempfile::tempdir()?;
         let t = Traders::new(Some(dir.path()));
@@ -774,6 +780,9 @@ mod tests {
             status(&maker, "broken").await?,
             ("unloadable".into(), String::new())
         );
+        // The restart's first use of the wallet releases the coins: here the sweep's, with no
+        // client call.
+        maker.setup_abort()?.sweep_once().await;
         assert!(
             locked(&t.maker_wallet).await.is_empty(),
             "the setup's coin is free"
@@ -826,6 +835,9 @@ mod tests {
             status(&maker, "t1").await?,
             ("aborted".into(), String::new())
         );
+        // The restart's first use of the wallet releases the coins: here the sweep's, with no
+        // client call.
+        maker.setup_abort()?.sweep_once().await;
         assert!(
             locked(&t.maker_wallet).await.is_empty(),
             "the setup's coin is free"
@@ -867,6 +879,9 @@ mod tests {
             status(&maker, "t1").await?,
             ("aborted".into(), String::new())
         );
+        // The restart's first use of the wallet releases the coins: here the sweep's, with no
+        // client call.
+        maker.setup_abort()?.sweep_once().await;
         assert!(
             locked(&t.maker_wallet).await.is_empty(),
             "the setup's coin is free"
@@ -895,6 +910,9 @@ mod tests {
             status(&maker, "t1").await?,
             ("aborted".into(), String::new())
         );
+        // The restart's first use of the wallet releases the coins: here the sweep's, with no
+        // client call.
+        maker.setup_abort()?.sweep_once().await;
         assert!(locked(&t.maker_wallet).await.is_empty());
         let done = abort(&maker, "t1").await?;
         assert!(
@@ -1279,16 +1297,27 @@ mod tests {
         Ok(())
     }
 
+    /// `call`, failed if it does not end within the bound of a call that waits for nothing.
+    async fn at_once<T>(call: impl Future<Output = T>) -> Result<T> {
+        tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .map_err(|_| anyhow::anyhow!("the call waits"))
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_open_by_the_daemons_own_tasks_waits_for_the_wallet_past_the_limit_of_the_calls()
+    async fn the_daemons_own_tasks_load_the_store_while_the_wallet_is_held_and_then_release_a_restarted_setup()
     -> Result<()> {
-        // INV-0009-42: while client calls are refused, the sweep and the chain driver keep their
-        // place in the queue for the wallet, so the stored trades are loaded and watched.
+        // INV-0009-42: the sweep and the chain driver load and serve the stored trades with the
+        // wallet held, and each alone releases the coins of the setup that the restart aborted
+        // once the wallet is free, with no client call. Their waits keep the daemon's own limit
+        // (`WALLET_STEP_WAIT_LIMIT`), not a short one: the one sweep this test runs must outlast
+        // its hold, where musigd runs a sweep that gave up again at the next period.
         for by_the_driver in [false, true] {
             let dir = tempfile::tempdir()?;
             let t = Traders::new(Some(dir.path()));
             t.reserve("t1").await?;
-            assert!(!t.locked().await.is_empty());
+            let reserved = t.locked().await;
+            assert!(!reserved.is_empty());
             drop(t.maker);
 
             let chain = Arc::new(chain::mock::MockChain::new());
@@ -1296,10 +1325,8 @@ mod tests {
             let source = Arc::clone(&chain);
             let engine = ChainEngine::new(source as _, chain, Arc::clone(&outbox) as _, 0);
             let maker = MusigImpl::with_trade_wallet(Arc::clone(&t.maker_wallet) as _)
-                .with_trade_store(dir.path().to_path_buf(), outbox)
-                .with_wait_limit(SHORT_WAIT);
+                .with_trade_store(dir.path().to_path_buf(), outbox);
             let held = t.maker_wallet.test_wallet().await;
-            let calls = t.maker_wallet.lock_calls.load(Ordering::SeqCst);
             let (maker, opener) = if by_the_driver {
                 maker.with_chain_engine(Arc::new(engine), Duration::from_secs(3600))
             } else {
@@ -1307,41 +1334,46 @@ mod tests {
                 let sweep = tokio::spawn(async move { abort.sweep_once().await });
                 (maker, sweep)
             };
-            lock_calls_reach(&t.maker_wallet, calls + 1).await?;
-            let get_status = maker.get_trade_status(Request::new(GetTradeStatusRequest {
-                trade_id: "t1".to_owned(),
-            }));
+            let durable = maker.setup_abort()?.durable;
+            at_once(async {
+                while durable.store().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("not loaded, by the driver: {by_the_driver}"))?;
             assert_eq!(
-                refused(get_status).await?.message(),
-                "the trade store is not ready"
+                at_once(status(&maker, "t1")).await??,
+                ("aborted".into(), String::new())
+            );
+            assert!(durable.reconcile_pending());
+            assert_eq!(
+                held.list_locked_utxos().len(),
+                reserved.len(),
+                "nothing released yet"
             );
             drop(held);
 
-            // The open ends, and releases the coins of the setup, with no client call.
-            let ended = async {
-                while maker.setup_abort()?.durable.store().is_none() {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !locked(&t.maker_wallet).await.is_empty() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                Ok::<_, Status>(())
-            };
-            tokio::time::timeout(Duration::from_secs(10), ended)
-                .await
-                .map_err(|_| anyhow::anyhow!("not opened, by the driver: {by_the_driver}"))??;
-            assert!(locked(&t.maker_wallet).await.is_empty());
-            assert_eq!(
-                status(&maker, "t1").await?,
-                ("aborted".into(), String::new())
-            );
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("not released, by the driver: {by_the_driver}"))?;
+            assert!(!durable.reconcile_pending());
             opener.abort();
         }
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_open_that_waits_for_the_wallet_holds_no_call_past_the_limit_and_loads_once()
+    async fn a_wallet_held_after_a_restart_delays_no_call_that_needs_none_and_refuses_wallet_calls_at_the_limit()
     -> Result<()> {
-        // INV-0009-42 for the wait for the trade store. The open is cut after it loaded the
-        // trades and aborted the setup, where it waits for the wallet to release coins.
+        // INV-0009-42 after a restart: the store loads without the wallet, so a status read, a
+        // chain status stream and a call with no wallet are served at once, and a call that
+        // waits for the wallet is refused at its limit, as at any other time. The store loads
+        // once; the first use of the wallet then releases the restarted setup's coins.
         let dir = tempfile::tempdir()?;
         let t = Traders::new(Some(dir.path()));
         t.maker_wallet
@@ -1357,11 +1389,6 @@ mod tests {
         drop(t.maker);
 
         let maker = daemon(&t.maker_wallet, Some(dir.path())).with_wait_limit(SHORT_WAIT);
-        let get_status = || {
-            maker.get_trade_status(Request::new(GetTradeStatusRequest {
-                trade_id: "live".to_owned(),
-            }))
-        };
         let new_trade = || {
             maker.init_trade(Request::new(PubKeySharesRequest {
                 trade_id: "t2".to_owned(),
@@ -1372,38 +1399,245 @@ mod tests {
         let models = maker.setup_abort()?.models;
         let held = t.maker_wallet.test_wallet().await;
         assert_eq!(
-            refused(get_status()).await?.message(),
-            "the trade store is not ready"
+            at_once(status(&maker, "live")).await??,
+            ("live".into(), "Deposit".into())
         );
-        let loaded = models.get_trade_model("live").expect("loaded by the open");
+        let loaded = models.get_trade_model("live").expect("loaded");
+        assert_eq!(
+            at_once(status(&maker, "setup")).await??,
+            ("aborted".into(), String::new())
+        );
+        let stream =
+            maker.subscribe_trade_chain_status(Request::new(SubscribeTradeChainStatusRequest {
+                trade_id: "live".to_owned(),
+            }));
+        let no_engine = at_once(stream).await?.err().expect("no chain engine");
+        assert_eq!(reason(&no_engine), Reason::IllegalState, "{no_engine}");
+        let no_wallet = maker.get_partial_signatures(Request::new(PartialSignaturesRequest {
+            trade_id: "live".to_owned(),
+            ..PartialSignaturesRequest::default()
+        }));
+        if let Err(e) = at_once(no_wallet).await? {
+            assert_ne!(reason(&e), Reason::DaemonNotReady, "{e}");
+        }
         let step = Request::new(NonceSharesRequest {
             trade_id: "live".to_owned(),
             ..NonceSharesRequest::default()
         });
+        refused_as_busy(maker.get_nonce_shares(step)).await?;
+        refused_as_busy(new_trade()).await?;
+        refused_as_busy(abort(&maker, "setup")).await?;
+        assert!(maker.setup_abort()?.durable.reconcile_pending());
         assert_eq!(
-            refused(maker.get_nonce_shares(step)).await?.message(),
-            "the trade store is not ready"
+            held.list_locked_utxos().len(),
+            reserved.len(),
+            "nothing released yet"
         );
-        assert_eq!(
-            refused(new_trade()).await?.message(),
-            "the trade store is not ready"
-        );
-        let late = refused(abort(&maker, "setup")).await?;
-        assert_eq!(late.message(), "the trade store is not ready");
         drop(held);
 
-        assert_eq!(
-            status(&maker, "live").await?,
-            ("live".into(), "Deposit".into())
-        );
+        new_trade().await?;
         let again = models.get_trade_model("live").expect("still loaded");
         assert!(Arc::ptr_eq(&loaded, &again), "loaded once");
+        assert_eq!(locked(&t.maker_wallet).await, of_live);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_status_read_after_a_restart_waits_for_no_load_that_waits_for_the_wallet()
+    -> Result<()> {
+        // The sweep loads the store and then waits for the held wallet: its load holds up no
+        // other caller for longer than its disk work.
+        let dir = tempfile::tempdir()?;
+        let t = Traders::new(Some(dir.path()));
+        t.reserve("t1").await?;
+        drop(t.maker);
+        let maker = daemon(&t.maker_wallet, Some(dir.path())).with_wait_limit(SHORT_WAIT);
+        let held = t.maker_wallet.test_wallet().await;
+        let calls = t.maker_wallet.lock_calls.load(Ordering::SeqCst);
+        let abort = maker.setup_abort()?;
+        let sweep = tokio::spawn(async move { abort.sweep_once().await });
+        lock_calls_reach(&t.maker_wallet, calls + 1).await?;
         assert_eq!(
-            status(&maker, "setup").await?,
+            at_once(status(&maker, "t1")).await??,
             ("aborted".into(), String::new())
         );
-        assert_eq!(locked(&t.maker_wallet).await, of_live);
-        new_trade().await?;
+        drop(held);
+        sweep.await?;
+        Ok(())
+    }
+
+    /// A first use of the wallet after a restart.
+    #[derive(Clone, Copy, Debug)]
+    enum FirstUse {
+        NonceShares,
+        SignDepositTx,
+        InitTrade,
+        Abort,
+        SweepWithPendingReleases,
+        SweepWithNone,
+    }
+
+    /// A maker restarted over a store with a live trade, and with a setup that the restart
+    /// aborts if `with_setup`. Its wallet has a stray lock, as an aborted setup leaves it, and a
+    /// coin whose lock was lost although a queued CPFP child spends it. Returns the maker, its
+    /// wallet, the stray coin and the child's coin.
+    async fn restarted_with_coins_to_reconcile(
+        dir: &Path,
+        with_setup: bool,
+    ) -> Result<(MusigImpl, Arc<StoreWallet>, OutPoint, OutPoint)> {
+        let t = Traders::new(Some(dir));
+        t.maker_wallet
+            .test_wallet()
+            .await
+            .add_confirmed_coin(Amount::from_sat(1_000_000))?;
+        let sign = t.to_signing("live").await?;
+        t.maker.sign_deposit_tx(Request::new(sign)).await?;
+        if with_setup {
+            t.reserve("setup").await?;
+        }
+        drop(t.maker);
+        let (stray, child_coin) = {
+            let mut wallet = t.maker_wallet.test_wallet().await;
+            let stray = wallet.add_confirmed_coin(Amount::from_sat(20_000))?;
+            wallet.lock_utxo(stray)?;
+            (stray, wallet.add_confirmed_coin(Amount::from_sat(30_000))?)
+        };
+        let input = |previous_output| bdk_wallet::bitcoin::TxIn {
+            previous_output,
+            ..Default::default()
+        };
+        let tx = |input| bdk_wallet::bitcoin::Transaction {
+            version: bdk_wallet::bitcoin::transaction::Version::TWO,
+            lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
+            input,
+            output: vec![bdk_wallet::bitcoin::TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: bdk_wallet::bitcoin::ScriptBuf::new(),
+            }],
+        };
+        let parent = tx(vec![input(OutPoint::new(
+            bdk_wallet::bitcoin::Txid::from_byte_array([3; 32]),
+            7,
+        ))]);
+        let child = tx(vec![
+            input(OutPoint::new(parent.compute_txid(), 0)),
+            input(child_coin),
+        ]);
+        let store = Arc::new(TradeStore::open(dir, &STORE_KEY)?);
+        let outbox = StoreOutbox::default();
+        outbox.attach(Arc::clone(&store))?;
+        crate::chain_engine::Outbox::put(
+            &outbox,
+            crate::chain_engine::OutboxEntry {
+                trade_id: "another".to_owned(),
+                submission: chain::observe::Submission::Package { parent, child },
+                parent_fee_rate: None,
+                package_fee: None,
+            },
+        )?;
+        drop((outbox, store));
+        let maker = daemon(&t.maker_wallet, Some(dir));
+        Ok((maker, t.maker_wallet, stray, child_coin))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn first_uses_of_the_wallet_after_a_restart_reconcile_its_coins_first_and_once()
+    -> Result<()> {
+        // Each kind of call or task that takes the wallet may be its first user after a restart:
+        // each reconciles the coins before it does anything else, so a stray lock is gone and a
+        // lost lock of a queued child is taken again when it returns, and the next user finds
+        // nothing left to do.
+        for first in [
+            FirstUse::NonceShares,
+            FirstUse::SignDepositTx,
+            FirstUse::InitTrade,
+            FirstUse::Abort,
+            FirstUse::SweepWithPendingReleases,
+            FirstUse::SweepWithNone,
+        ] {
+            let dir = tempfile::tempdir()?;
+            let with_setup = !matches!(first, FirstUse::SweepWithNone);
+            let (maker, wallet, stray, child_coin) =
+                restarted_with_coins_to_reconcile(dir.path(), with_setup).await?;
+            assert_eq!(status(&maker, "live").await?.0, "live", "{first:?}");
+            let durable = maker.setup_abort()?.durable;
+            assert!(durable.reconcile_pending(), "{first:?}");
+            assert_eq!(durable.has_pending_releases(), with_setup, "{first:?}");
+            match first {
+                FirstUse::NonceShares => {
+                    let step = Request::new(NonceSharesRequest {
+                        trade_id: "live".to_owned(),
+                        ..NonceSharesRequest::default()
+                    });
+                    drop(maker.get_nonce_shares(step).await);
+                }
+                FirstUse::SignDepositTx => {
+                    let step = Request::new(DepositTxSignatureRequest {
+                        trade_id: "live".to_owned(),
+                        peers_partial_signatures: None,
+                    });
+                    drop(maker.sign_deposit_tx(step).await);
+                }
+                FirstUse::InitTrade => {
+                    init(&maker, "t2", RoleProto::SellerAsMaker).await?;
+                }
+                FirstUse::Abort => assert!(abort(&maker, "setup").await?.already_aborted),
+                FirstUse::SweepWithPendingReleases | FirstUse::SweepWithNone => {
+                    maker.setup_abort()?.sweep_once().await;
+                }
+            }
+            assert!(!durable.reconcile_pending(), "{first:?}");
+            assert!(!durable.has_pending_releases(), "{first:?}");
+            let mut test_wallet = wallet.test_wallet().await;
+            assert!(!test_wallet.is_utxo_locked(stray), "{first:?}");
+            assert!(test_wallet.is_utxo_locked(child_coin), "{first:?}");
+            test_wallet.lock_utxo(stray)?;
+            drop(test_wallet);
+            init(&maker, "again", RoleProto::SellerAsMaker).await?;
+            let test_wallet = wallet.test_wallet().await;
+            assert!(test_wallet.is_utxo_locked(stray), "once: {first:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wallet_step_after_a_restart_starts_on_reconciled_coins() -> Result<()> {
+        // Every wallet step of a client goes through one helper, the steps that fund a child from
+        // the wallet's coins (BumpFee, PublishWarningTx) too. A setup step cannot be the first
+        // user that selects a coin after a restart: the restart aborts every setup, and a new one
+        // starts with InitTrade, which reconciles. So the step itself must find the stray lock
+        // gone and the coin of the queued child locked again, not only the caller after it.
+        let dir = tempfile::tempdir()?;
+        let (maker, _wallet, stray, child_coin) =
+            restarted_with_coins_to_reconcile(dir.path(), false).await?;
+        assert_eq!(status(&maker, "live").await?.0, "live");
+        assert!(maker.setup_abort()?.durable.reconcile_pending());
+        let found = Arc::new(Mutex::new(None));
+        let request = NonceSharesRequest {
+            trade_id: "live".to_owned(),
+            ..NonceSharesRequest::default()
+        };
+        let step = {
+            let found = Arc::clone(&found);
+            move |_: NonceSharesRequest,
+                  _: &mut TradeModel,
+                  wallet: &mut dyn ProtocolWalletApi|
+                  -> tonic::Result<NonceSharesMessage> {
+                *found.lock().unwrap() = Some((
+                    wallet.is_utxo_locked(stray),
+                    wallet.is_utxo_locked(child_coin),
+                ));
+                Err(Status::aborted("only looked"))
+            }
+        };
+        // Refused, so that the step leaves nothing behind.
+        maker.wallet_step(request, step).await.unwrap_err();
+        let (stray_locked, child_coin_locked) = found.lock().unwrap().expect("the step ran");
+        assert!(!stray_locked, "the stray lock is gone before the step");
+        assert!(
+            child_coin_locked,
+            "the child's coin is locked before the step"
+        );
         Ok(())
     }
 
@@ -1783,6 +2017,9 @@ mod tests {
             status(&maker, "t1").await?,
             ("aborted".into(), String::new())
         );
+        // The restart's first use of the wallet releases the coins: here the sweep's, with no
+        // client call.
+        maker.setup_abort()?.sweep_once().await;
         assert!(locked(&t.maker_wallet).await.is_empty());
         Ok(())
     }

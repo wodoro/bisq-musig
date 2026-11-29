@@ -4311,10 +4311,10 @@ async fn a_reserve_that_cannot_be_read_leaves_the_child_to_wallet_coins_and_stay
         .wallet
         .add_confirmed_coin(Amount::from_sat(50_000))?;
     let reserve = trade.buyer.model.redirect_reserve()?.expect("a reserve");
-    let mut parts = trade.buyer.model.deposit_tx.builder.to_parts();
-    let half = parts.buyers_half_psbt.as_mut().expect("the buyer's half");
-    half.unsigned_tx.output[1].value += Amount::from_sat(5);
-    trade.buyer.model.deposit_tx.builder = DepositTxBuilder::from_parts(parts);
+    trade
+        .buyer
+        .model
+        .mismatch_buyers_redirect_reserve_for_test();
     assert!(trade.buyer.model.redirect_reserve().is_err(), "unreadable");
     assert!(trade.buyer.model.redirect_reserve_held());
     let (warning_tx, redirect_tx, _) = sellers_warning_and_buyers_redirect(&trade)?;

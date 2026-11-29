@@ -9,7 +9,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bdk_wallet::bitcoin::hashes::Hash as _;
-use bdk_wallet::bitcoin::hex::DisplayHex as _;
 use bdk_wallet::bitcoin::{Amount, FeeRate, Transaction, Txid, consensus};
 use bdk_wallet::rusqlite::{self, Connection, ErrorCode, OptionalExtension as _, params};
 use chain::ChainApiError;
@@ -23,6 +22,25 @@ use crate::pb::trade_store as pb;
 
 /// The store's file in the daemon's data directory.
 pub const STORE_FILE: &str = "musig_trades.db3";
+
+/// The statement that keys the connection with `key` as a raw key. It is built in one wiped
+/// buffer of its final size: `format!`, a hex string or `pragma_update` would each leave an
+/// unwiped heap copy of the key on our side (`SQLCipher` keeps its own).
+fn key_pragma(key: &[u8; 32]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const HEAD: &str = "PRAGMA key='x''";
+    const TAIL: &str = "'''";
+    let mut sql = Zeroizing::new(String::with_capacity(
+        HEAD.len() + 2 * key.len() + TAIL.len(),
+    ));
+    sql.push_str(HEAD);
+    for byte in key {
+        sql.push(char::from(HEX[usize::from(byte >> 4)]));
+        sql.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    sql.push_str(TAIL);
+    sql
+}
 
 /// The schema this build writes, in `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 1;
@@ -138,8 +156,7 @@ impl TradeStore {
     }
 
     fn with_connection(conn: Connection, key: &[u8; 32]) -> Result<Self> {
-        let key = Zeroizing::new(format!("x'{}'", key.to_lower_hex_string()));
-        conn.pragma_update(None, "key", key.as_str())?;
+        conn.execute_batch(&key_pragma(key))?;
         let checked = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
             r.get::<_, i64>(0)
         });
@@ -948,6 +965,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
+    use bdk_wallet::bitcoin::hex::DisplayHex as _;
     use bdk_wallet::bitcoin::{Amount, absolute, transaction};
 
     use super::*;
@@ -993,6 +1011,41 @@ mod tests {
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_store_keyed_by_a_pragma_update_opens_with_the_same_key() -> Result<()> {
+        // Stores on disk were keyed through `pragma_update` with the key as an `x'..'` string.
+        let dir = tempfile::tempdir()?;
+        let conn = Connection::open(dir.path().join(STORE_FILE))?;
+        conn.pragma_update(None, "key", format!("x'{}'", KEY.to_lower_hex_string()))?;
+        conn.execute_batch("CREATE TABLE keyed (x INTEGER)")?;
+        drop(conn);
+
+        let store = TradeStore::open(dir.path(), &KEY)?;
+        assert_eq!(store.trades()?.len(), 0);
+        let wrong = TradeStore::open(dir.path(), &[0xa5; 32]);
+        assert!(
+            matches!(wrong, Err(StoreError::WrongKey)),
+            "{:?}",
+            wrong.err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_key_pragma_holds_the_key_as_lower_case_hex_and_is_built_without_growing() {
+        let key: [u8; 32] = std::array::from_fn(|i| u8::try_from(i * 8 + 3).expect("small"));
+        let sql = key_pragma(&key);
+        assert_eq!(
+            sql.as_str(),
+            format!("PRAGMA key='x''{}'''", key.to_lower_hex_string())
+        );
+        assert_eq!(
+            sql.len(),
+            sql.capacity(),
+            "one allocation of the final size"
+        );
     }
 
     #[test]

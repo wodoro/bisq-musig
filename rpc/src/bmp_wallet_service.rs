@@ -366,6 +366,11 @@ pub struct BMPWalletServiceImpl<S> {
     send_wait_limit: Duration,
     /// Feeds [`BmpWalletService::wallet_events`]. Acquire after `wallet`.
     events: watch::Sender<WalletStateCell>,
+    /// The trade store key of the open wallet, or why it could not be derived; `None` while no
+    /// wallet is open. Derived when the wallet opens and kept until it closes, so that the trade
+    /// store opens without waiting for the wallet, which a sync may hold for long. Never held
+    /// across an await.
+    store_key: Mutex<Option<Result<Zeroizing<[u8; 32]>, String>>>,
 }
 
 /// The open wallet behind `guard`, or [`WalletNotOpen`] if `OpenOrCreateWallet` hasn't
@@ -398,6 +403,7 @@ impl<S> BMPWalletServiceImpl<S> {
             poll_period: DEFAULT_POLL_PERIOD,
             send_wait_limit: SEND_WAIT_LIMIT,
             events: watch::Sender::new((0, None)),
+            store_key: Mutex::new(None),
         }
     }
 
@@ -461,6 +467,9 @@ impl<S> BMPWalletServiceImpl<S> {
         self.refresh(&wallet);
         self.tip_height
             .store(wallet.latest_checkpoint().height(), Ordering::Release);
+        // Before the flag, so that whoever sees the wallet open finds the key. A key that cannot
+        // be derived stays a failure of the trade store, not a wallet that is not open.
+        *self.store_key() = Some(wallet.trade_store_key().map_err(|e| format!("{e:#}")));
         *guard = Some(wallet);
         self.open.store(true, Ordering::Release);
 
@@ -473,6 +482,12 @@ impl<S> BMPWalletServiceImpl<S> {
 }
 
 impl<S> BMPWalletServiceImpl<S> {
+    fn store_key(&self) -> MutexGuard<'_, Option<Result<Zeroizing<[u8; 32]>, String>>> {
+        self.store_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Brings the confidence map and the event stream up to date with `wallet`, after anything
     /// that may have changed it.
     fn refresh(&self, wallet: &BMPWallet) {
@@ -755,6 +770,8 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             Err(err @ WalletErrorKind::PasswordChangeUnresolved) => {
                 // The wallet closed its database and wrote nothing more. Dropping it lets the next
                 // `OpenOrCreateWallet` load the file with whichever salt its key is on.
+                // Assigned, not taken: a move would wipe only the moved copy of the key.
+                *self.store_key() = None;
                 *guard = None;
                 self.open.store(false, Ordering::Release);
                 self.end_events();
@@ -974,9 +991,13 @@ impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServic
             .map_err(|_| WalletNotOpen.into())
     }
 
+    /// The copy kept from the open of the wallet: it never waits for the wallet.
     async fn trade_store_key(&self) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-        let wallet = self.wallet.lock().await;
-        Ok(wallet.as_ref().ok_or(WalletNotOpen)?.trade_store_key()?)
+        match &*self.store_key() {
+            None => Err(WalletNotOpen.into()),
+            Some(Ok(key)) => Ok(Zeroizing::new(**key)),
+            Some(Err(reason)) => Err(anyhow::anyhow!("{reason}")),
+        }
     }
 
     fn network(&self) -> Network {
@@ -2440,6 +2461,10 @@ mod tests {
                 .expect("no trade wallet"),
         );
         not_open(TradeWallet::trade_store_key(&service).await.unwrap_err());
+        assert!(
+            service.store_key().is_none(),
+            "the kept trade store key is wiped with the wallet"
+        );
         assert_eq!(
             reason_and_outcome(&err),
             (Reason::StoreFailure, error::Outcome::MaybeApplied),
@@ -2456,7 +2481,7 @@ mod tests {
         assert_eq!(service.seed_words(PASSWORD).await.unwrap().len(), 24);
         drop(service.wallet_events().unwrap());
         drop(TradeWallet::lock(&service).await.unwrap());
-        TradeWallet::trade_store_key(&service).await.unwrap();
+        key_while_held(&service).await.unwrap();
         let staged = DBStorage::from(dir.path())
             .staged_salt_path(BMPWallet::DB_NAME)
             .unwrap();
@@ -2466,6 +2491,111 @@ mod tests {
             .await
             .unwrap();
         service.open_or_create_wallet(NEW_PASSWORD).await.unwrap();
+    }
+
+    /// The trade store key of `service`, read while the trade side holds the wallet.
+    async fn key_while_held(
+        service: &BMPWalletServiceImpl<NoopChainDataSource>,
+    ) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+        let _held = TradeWallet::lock(service).await?;
+        time::timeout(
+            Duration::from_secs(5),
+            TradeWallet::trade_store_key(service),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("the trade store key waits for the wallet"))?
+    }
+
+    /// The trade store key is kept from the open of the wallet on, so a sync that holds the
+    /// wallet keeps no restart from opening the trade store. It is the key of the seed words
+    /// after a create, a reopen and a restore alike.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_trade_store_key_is_read_without_waiting_for_the_wallet() {
+        let (dir, service) = open_service().await;
+        let created = key_while_held(&service).await.unwrap();
+        let words = service.seed_words(PASSWORD).await.unwrap();
+        drop(service);
+        let reopened =
+            BMPWalletServiceImpl::<NoopChainDataSource>::new(dir.path(), Network::Regtest);
+        not_open_key(&reopened).await;
+        reopened.open_or_create_wallet(PASSWORD).await.unwrap();
+        assert_eq!(*key_while_held(&reopened).await.unwrap(), *created);
+        let other_dir = tempdir().unwrap();
+        let restored =
+            BMPWalletServiceImpl::<NoopChainDataSource>::new(other_dir.path(), Network::Regtest);
+        restored.restore_wallet(&words, PASSWORD).await.unwrap();
+        assert_eq!(*key_while_held(&restored).await.unwrap(), *created);
+    }
+
+    /// The key is kept before the wallet counts as open, so a trade store load that follows the
+    /// open, by a client that saw the wallet open, never finds it locked. The open is stopped
+    /// at the key while the test holds the key's mutex: by then the wallet's state is out, and
+    /// the wallet must not count as open yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wallet_counts_as_open_only_once_its_trade_store_key_is_kept() {
+        let (dir, service) = open_service().await;
+        drop(service);
+        let service = Arc::new(BMPWalletServiceImpl::<NoopChainDataSource>::new(
+            dir.path(),
+            Network::Regtest,
+        ));
+        let installing = service.events.subscribe();
+        let held = service.store_key();
+        let opening = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.open_or_create_wallet(PASSWORD).await }
+        });
+        let until = Instant::now() + Duration::from_secs(30);
+        while !installing.has_changed().unwrap() {
+            assert!(Instant::now() < until, "the open never set the wallet up");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let open_early = (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            service.is_open()
+        });
+        drop(held);
+        assert!(
+            !open_early,
+            "the wallet counts as open before its key is kept"
+        );
+        time::timeout(Duration::from_secs(30), opening)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(service.is_open());
+        TradeWallet::trade_store_key(&*service).await.unwrap();
+    }
+
+    async fn not_open_key(service: &BMPWalletServiceImpl<NoopChainDataSource>) {
+        let refused = TradeWallet::trade_store_key(service).await.unwrap_err();
+        assert!(
+            refused.downcast_ref::<WalletNotOpen>().is_some(),
+            "{refused}"
+        );
+    }
+
+    /// Seed words that no longer parse give no trade store key: the trade store fails as at any
+    /// other read of the key, and is not taken for one whose wallet is not open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_trade_store_key_that_cannot_be_derived_is_a_store_failure() {
+        let (dir, service) = open_service().await;
+        drop(service);
+        wallet_file_connection(dir.path(), PASSWORD)
+            .execute_batch("UPDATE bmp_seeds SET seed = 'not seed words'")
+            .unwrap();
+        let service =
+            BMPWalletServiceImpl::<NoopChainDataSource>::new(dir.path(), Network::Regtest);
+        service.open_or_create_wallet(PASSWORD).await.unwrap();
+        let failed = key_while_held(&service).await.unwrap_err();
+        assert!(failed.downcast_ref::<WalletNotOpen>().is_none(), "{failed}");
+        let durable =
+            crate::durable_trades::DurableTrades::in_dir(dir.path().join("trades"), Arc::default());
+        let models = crate::protocol::TradeModelMemoryStore::default();
+        let refused = durable.open(&models, &service).await.unwrap_err();
+        let reason = error::detail(&refused).map(|detail| detail.reason());
+        assert_eq!(reason, Some(Reason::StoreFailure), "{refused}");
     }
 
     /// A change of unknown outcome ends an open event stream, so its subscriber learns of the

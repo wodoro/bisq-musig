@@ -545,6 +545,16 @@ impl TradeModel {
         self.deposit_clock = start;
     }
 
+    /// Makes the buyer's half deposit pay its Redirect reserve 5 sat more than the Deposit Tx
+    /// does, as a corrupt record would, so the buyer's reserve cannot be read.
+    #[cfg(test)]
+    pub(crate) fn mismatch_buyers_redirect_reserve_for_test(&mut self) {
+        let mut parts = self.deposit_tx.builder.to_parts();
+        let half = parts.buyers_half_psbt.as_mut().expect("the buyer's half");
+        half.unsigned_tx.output[1].value += Amount::from_sat(5);
+        self.deposit_tx.builder = DepositTxBuilder::from_parts(parts);
+    }
+
     /// Whether [`Self::start_deposit_clock`] would start the clock, so the step needs a tip.
     pub const fn deposit_clock_due(&self) -> bool {
         matches!(self.state, TradeState::Init)
