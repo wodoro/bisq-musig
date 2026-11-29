@@ -2,7 +2,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bdk_kyoto::ScanType;
 use bdk_kyoto::bip157::tokio;
 use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::{
@@ -13,6 +12,7 @@ use bdk_wallet::chain::{
     BlockId, CheckPoint, ConfirmationBlockTime, DescriptorExt as _, Indexer as _, TxUpdate,
 };
 use bdk_wallet::{KeychainKind, Update, Wallet};
+use chain::WalletScan;
 use secp::Scalar;
 
 use super::{RECENT_CHECKPOINTS, StaleSync, SyncApplied, watch_only_copy};
@@ -48,7 +48,7 @@ impl ScanPass for Passes {
     async fn scan_once(
         &self,
         _wallets: &[&mut Wallet],
-        _scans: Vec<ScanType>,
+        _scans: Vec<WalletScan>,
     ) -> Result<Vec<(usize, Update)>, ChainDataSourceError> {
         let pass = self.0.lock().unwrap().pop_front().expect("a pass per scan");
         pass.ok_or(ChainDataSourceError::Scanner(chain::SyncError::Stalled(

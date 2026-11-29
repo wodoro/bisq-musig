@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use bdk_kyoto::{HashCheckpoint, ScanType};
+use bdk_kyoto::HashCheckpoint;
 use bdk_wallet::bitcoin::Network;
 use bdk_wallet::chain::DescriptorExt as _;
 use bdk_wallet::miniscript::Descriptor;
 use bdk_wallet::{KeychainKind, PersistedWallet, Update, Wallet};
-use chain::CBFScanner;
+use chain::{CBFScanner, WalletScan};
 
 use crate::bmp_wallet::STOP_GAP;
 use crate::error::ChainDataSourceError;
@@ -37,11 +37,11 @@ pub trait ScanSource {
 /// One compact block filter pass over all wallets of a sync.
 #[trait_variant::make(Send)]
 pub(crate) trait ScanPass {
-    /// Scans `wallets`, each with its scan type, and returns the updates by wallet index.
+    /// Scans `wallets`, each from its start, and returns the updates by wallet index.
     async fn scan_once(
         &self,
         wallets: &[&mut Wallet],
-        scans: Vec<ScanType>,
+        scans: Vec<WalletScan>,
     ) -> Result<Vec<(usize, Update)>, ChainDataSourceError>;
 }
 
@@ -61,8 +61,9 @@ const GAP: u32 = STOP_GAP as u32;
 /// checks each header after a checkpoint against its own difficulty bits, and the bits against
 /// the retarget rule only from the first retarget whose period starts above the checkpoint: from
 /// the floor 709631, headers 709632 to 711647 are checked against their own bits only, and the
-/// retarget rule applies from 711648 (`compute_next_work_required` in bip157 0.6.3
-/// `chain/graph.rs`).
+/// retarget rule applies from 711648, whose epoch starts at 709632, the first header the scan
+/// holds (`compute_next_work_required` in bip157 0.9.0 `chain/graph.rs`, which finds the epoch's
+/// start among the parent's ancestors).
 pub fn taproot_floor(network: Network) -> Option<HashCheckpoint> {
     (network == Network::Bitcoin).then(HashCheckpoint::taproot_activation)
 }
@@ -211,18 +212,16 @@ impl Recovery {
         }
     }
 
-    /// A recovery scan watches the first `used_script_index` scripts past the revealed ones, as
-    /// a sync does for its lookahead (`peek_scripts` in `bdk_kyoto`), so a wallet that only
-    /// starts at its floor is scanned like a sync, from the floor.
-    fn scans(&self, wallets: &[&mut Wallet]) -> Vec<ScanType> {
+    /// A recovery scan watches the revealed scripts plus the lookahead, as a sync does, so a
+    /// wallet that only starts at its floor is scanned like a sync, from the floor.
+    fn scans(&self, wallets: &[&mut Wallet]) -> Vec<WalletScan> {
         wallets
             .iter()
             .zip(self.recovering.iter().zip(&self.floors))
             .map(|(w, (recovering, &floor))| {
                 let start = recovering.or_else(|| floor_of(w, floor));
-                start.map_or(ScanType::Sync, |checkpoint| ScanType::Recovery {
-                    used_script_index: w.spk_index().lookahead(),
-                    checkpoint,
+                start.map_or(WalletScan::FromCheckpoint, |checkpoint| {
+                    WalletScan::Recovery { checkpoint }
                 })
             })
             .collect()
@@ -308,18 +307,18 @@ impl ScanPass for CBFScanner {
     async fn scan_once(
         &self,
         wallets: &[&mut Wallet],
-        scans: Vec<ScanType>,
+        scans: Vec<WalletScan>,
     ) -> Result<Vec<(usize, Update)>, ChainDataSourceError> {
         scan_once(self, wallets, scans).await
     }
 }
 
-/// One compact block filter scan of all `wallets`, each with its scan type. Returns the
-/// updates by wallet index.
+/// One compact block filter scan of all `wallets`, each from its start. Returns the updates by
+/// wallet index.
 async fn scan_once(
     scanner: &CBFScanner,
     wallets: &[&mut Wallet],
-    scans: Vec<ScanType>,
+    scans: Vec<WalletScan>,
 ) -> Result<Vec<(usize, Update)>, ChainDataSourceError> {
     let network = wallets[0].network();
     let wallet_iter = wallets
@@ -354,7 +353,7 @@ async fn scan_once(
 mod tests {
     use std::sync::Arc;
 
-    use bdk_kyoto::{HashCheckpoint, ScanType};
+    use bdk_kyoto::HashCheckpoint;
     use bdk_wallet::bitcoin::hashes::Hash as _;
     use bdk_wallet::bitcoin::{
         Amount, BlockHash, Network, OutPoint, Transaction, TxIn, TxOut, Txid, absolute, transaction,
@@ -365,6 +364,7 @@ mod tests {
         get_test_wpkh_and_change_desc,
     };
     use bdk_wallet::{KeychainKind, Update, Wallet};
+    use chain::WalletScan;
 
     use super::{GAP, Recovery, taproot_floor};
     use crate::bmp_wallet::RESTORE_LOOKAHEAD;
@@ -418,7 +418,7 @@ mod tests {
     }
 
     fn is_recovery(recovery: &Recovery, wallets: &[&mut Wallet], index: usize) -> bool {
-        matches!(recovery.scans(wallets)[index], ScanType::Recovery { .. })
+        matches!(recovery.scans(wallets)[index], WalletScan::Recovery { .. })
     }
 
     /// A pass that finds a used index near its edge is repeated, and until then only reveals
@@ -554,18 +554,15 @@ mod tests {
         HashCheckpoint::new(100, BlockHash::from_byte_array([7; 32]))
     }
 
-    /// The used script index and the start of a recovery scan, none for a sync.
+    /// The start of a recovery scan, none for a scan from the wallet's own checkpoint.
     fn scan_start(
         recovery: &Recovery,
         wallets: &[&mut Wallet],
         index: usize,
-    ) -> Option<(u32, HashCheckpoint)> {
+    ) -> Option<HashCheckpoint> {
         match recovery.scans(wallets)[index] {
-            ScanType::Recovery {
-                used_script_index,
-                checkpoint,
-            } => Some((used_script_index, checkpoint)),
-            ScanType::Sync => None,
+            WalletScan::Recovery { checkpoint } => Some(checkpoint),
+            _ => None,
         }
     }
 
@@ -589,36 +586,32 @@ mod tests {
         }
     }
 
-    /// A restore starts at the floor instead of genesis, with its restore lookahead, and so does
-    /// its repeat.
+    /// A restore starts at the floor instead of genesis, and so does its repeat.
     #[test]
     fn a_restore_scans_from_the_floor_also_when_repeated() {
         let mut wallet = restored_wallet();
         let mut wallets = vec![&mut wallet];
         let mut recovery = Recovery::start(&wallets, |_| Some(floor()));
-        assert_eq!(
-            scan_start(&recovery, &wallets, 0),
-            Some((RESTORE_LOOKAHEAD, floor()))
-        );
+        assert_eq!(scan_start(&recovery, &wallets, 0), Some(floor()));
         let pass = pass_finding(wallets[0], KeychainKind::External, &[RESTORE_LOOKAHEAD - 1]);
         assert!(!recovery.apply(&mut wallets, vec![(0, pass)]).unwrap());
         assert_eq!(
             scan_start(&recovery, &wallets, 0),
-            Some((RESTORE_LOOKAHEAD, floor())),
+            Some(floor()),
             "the repeat"
         );
     }
 
-    /// A new wallet at genesis is scanned once from the floor, with its lookahead as a sync
-    /// watches it, and is no recovery. Once its chain left genesis it syncs from its own
-    /// checkpoint, in the same sync and in the next one, as after a reopen.
+    /// A new wallet at genesis is scanned once from the floor, and is no recovery. Once its chain
+    /// left genesis it syncs from its own checkpoint, in the same sync and in the next one, as
+    /// after a reopen.
     #[test]
     fn a_new_wallet_at_genesis_scans_once_from_the_floor_then_from_its_checkpoint() {
         let mut wallet = wallet_with_lookahead(GAP);
         let mut wallets = vec![&mut wallet];
         let mut recovery = Recovery::start(&wallets, |_| Some(floor()));
         assert_eq!(recovery.recovering, [None]);
-        assert_eq!(scan_start(&recovery, &wallets, 0), Some((GAP, floor())));
+        assert_eq!(scan_start(&recovery, &wallets, 0), Some(floor()));
         let pass = pass_finding(wallets[0], KeychainKind::External, &[GAP - 1]);
         assert!(recovery.apply(&mut wallets, vec![(0, pass)]).unwrap());
         assert_eq!(scan_start(&recovery, &wallets, 0), None);
@@ -639,7 +632,7 @@ mod tests {
                 .unwrap();
             let wallets = vec![&mut wallet];
             let recovery = Recovery::start(&wallets, |_| Some(floor()));
-            let start = scan_start(&recovery, &wallets, 0).map(|(_, start)| start.height);
+            let start = scan_start(&recovery, &wallets, 0).map(|start| start.height);
             assert_eq!(
                 start,
                 (lookahead > GAP).then_some(0),
@@ -662,11 +655,7 @@ mod tests {
         let recovery =
             Recovery::start(&wallets, |network| (network == Network::Signet).then(floor));
         assert_eq!(scan_start(&recovery, &wallets, 0), None, "regtest");
-        assert_eq!(
-            scan_start(&recovery, &wallets, 1),
-            Some((GAP, floor())),
-            "signet"
-        );
+        assert_eq!(scan_start(&recovery, &wallets, 1), Some(floor()), "signet");
     }
 
     /// An imported key, a wallet with a single taproot descriptor, starts at the floor while at
@@ -680,14 +669,13 @@ mod tests {
             .network(Network::Regtest)
             .create_wallet_no_persist()
             .unwrap();
-        let lookahead = imported.spk_index().lookahead();
         let wallets = vec![&mut main, &mut imported];
         let recovery = Recovery::start(&wallets, |_| Some(floor()));
         assert_eq!(recovery.recovering, [None, None]);
         assert_eq!(scan_start(&recovery, &wallets, 0), None, "main");
         assert_eq!(
             scan_start(&recovery, &wallets, 1),
-            Some((lookahead, floor())),
+            Some(floor()),
             "imported"
         );
     }

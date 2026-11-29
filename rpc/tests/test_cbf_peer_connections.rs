@@ -1,12 +1,15 @@
 //! The connections of the wallet's compact block filter syncs to their peer (H2): a sync leaves
-//! no connection, task or thread behind, whatever way it ends.
+//! no connection, task or thread behind, whatever way it ends. And a race only a proxy can
+//! stage: a block reorganized out while a sync waits for it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
-use bdk_wallet::bitcoin::{BlockHash, Network};
+use bdk_wallet::KeychainKind;
+use bdk_wallet::bitcoin::hashes::Hash as _;
+use bdk_wallet::bitcoin::{Amount, BlockHash, Network};
 use chain::cbf::{CbfChain, CbfConfig, RESTART_PAUSE};
 use chain::observe::ChainSource as _;
 use chain::{CBFScanner, PEER_RESPONSE_TIMEOUT, SyncError};
@@ -132,9 +135,9 @@ async fn a_wallet_sync_leaves_no_connection_to_its_peer_open() -> Result<()> {
 }
 
 /// A TCP proxy between a compact block filter node and the regtest node that a test can freeze,
-/// cut or slow down, also on a command of the node's, which it reads from the plaintext (v1) P2P
-/// framing. A connection that does not start with the regtest magic, such as a BIP324 one, is
-/// passed through as bytes.
+/// cut, slow down or make drop a message, also on a command of the node's, which it reads from the
+/// plaintext (v1) P2P framing. A connection that does not start with the regtest magic, such as a
+/// BIP324 one, is passed through as bytes.
 mod proxy {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -169,6 +172,10 @@ mod proxy {
         fired: Option<Instant>,
         /// How long each message of this command from the peer is held.
         delay: Option<(String, Duration)>,
+        /// A command whose next message from the node with these bytes in it is dropped.
+        drop: Option<(String, Vec<u8>)>,
+        /// The message dropped for `drop`, header and payload.
+        dropped: Option<Vec<u8>>,
     }
 
     struct Control {
@@ -191,6 +198,24 @@ mod proxy {
                     rules.fired = Some(Instant::now());
                 }
             }
+        }
+
+        /// Whether this message from the node is dropped, kept for the test if it is.
+        fn drops(&self, command: &str, message: &[u8]) -> bool {
+            let mut rules = self.rules();
+            let Some((dropped, bytes)) = &rules.drop else {
+                return false;
+            };
+            if dropped != command
+                || !message
+                    .windows(bytes.len().max(1))
+                    .any(|w| w.starts_with(bytes))
+            {
+                return false;
+            }
+            rules.drop = None;
+            rules.dropped = Some(message.to_vec());
+            true
         }
 
         fn delay_of(&self, command: &str) -> Option<Duration> {
@@ -256,7 +281,18 @@ mod proxy {
             self.control.rules().delay = Some((command.to_owned(), by));
         }
 
-        /// Open, with no trigger and no delay.
+        /// Drops the next message of `command` from the node that holds `bytes`, without closing
+        /// anything.
+        pub fn drop_next_with(&self, command: &str, bytes: &[u8]) {
+            self.control.rules().drop = Some((command.to_owned(), bytes.to_vec()));
+        }
+
+        /// The message dropped for [`Self::drop_next_with`], header and payload.
+        pub fn dropped(&self) -> Option<Vec<u8>> {
+            self.control.rules().dropped.clone()
+        }
+
+        /// Open, with no trigger, no delay and no drop.
         pub fn reset(&self) {
             *self.control.rules() = Rules::default();
             self.set(Mode::Open);
@@ -327,6 +363,9 @@ mod proxy {
             let (command, bytes) = next_message(&mut from, &mut framed).await?;
             if let (true, Some(command)) = (from_node, &command) {
                 control.on_node_command(command);
+                if control.drops(command, &bytes) {
+                    continue;
+                }
             }
             // A frozen proxy holds the message; a cut one ends the relay in `relay`.
             mode.wait_for(|m| *m == Mode::Open)
@@ -412,6 +451,136 @@ fn outcome<T>(
         Ok(Err(e)) => format!("failed: {e}"),
         Err(_) => "did not end".to_owned(),
     }
+}
+
+/// A payment whose block is reorganized out while a sync waits for it, and mined again in the
+/// new branch, is shown unconfirmed or in the new block after that sync, and in the new block
+/// after the next. The proxy drops the sync's request for the paying block, which the peer then
+/// never sees, and the chain is reorganized long before the node asks again, so the node drops
+/// the request on the reorganization while it still runs: the sync skips the block and succeeds.
+/// It may already hold the node's word that its filters are synced, sent before the
+/// reorganization; it then ends without the new block, which the next sync, starting 7
+/// checkpoints back, matches. A sync that fails fails the test: one whose request the
+/// reorganization left in place would wait for it until `bip157`'s response timer drops the
+/// peer. Only the request for the paying block is dropped, as a filter can also match an earlier
+/// block by chance, and a dropped request for that block, which no reorganization removes, left
+/// the sync waiting until that timer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_reorganized_while_its_block_is_fetched_is_shown_in_its_new_block() -> Result<()>
+{
+    reorganized_while_its_block_is_fetched(false).await
+}
+
+/// As above, with the peer held past `bip157`'s response timer for the dropped request, which a
+/// reorganization does not clear: the node drops its only peer and halts, the sync fails without
+/// an update, and the next sync shows the payment in the new block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_held_past_the_timer_of_a_reorganized_request_fails_and_the_next_one_repairs()
+-> Result<()> {
+    reorganized_while_its_block_is_fetched(true).await
+}
+
+async fn reorganized_while_its_block_is_fetched(held_past_the_timer: bool) -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    let (proxy, scanner) = proxied(&env).await?;
+    let (_dir, mut wallet) = new_wallet()?;
+    let address = wallet.peek_address(KeychainKind::External, 0).address;
+    let amount = Amount::from_sat(100_000);
+    let txid = env.fund_address(&address, amount)?;
+    let [old] = env.mine_blocks(1)?[..] else {
+        anyhow::bail!("one block mined");
+    };
+    let height = u32::try_from(env.block_count()?)?;
+    proxy.drop_next_with("getdata", &old.to_byte_array());
+
+    // The RPC calls block this task, so the sync future is not polled while they run; the node
+    // runs on its own runtime and the frozen proxy holds its messages, so nothing waits on it.
+    let reorganize = async {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (request, dropped) = loop {
+            if let Some(request) = proxy.dropped() {
+                break (request, Instant::now());
+            }
+            ensure!(Instant::now() < deadline, "the sync asked for no block");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        // Well before the node asks again for the block, after its response timeout and 1 s.
+        // Frozen until the node's filter index has the new branch: a filter request for a block
+        // the index lacks is left unanswered, and the node would drop the peer at its timeout.
+        proxy.set(Mode::Frozen);
+        env.bitcoin_core_rpc_client()?.invalidate_block(&old)?;
+        // Two blocks, so that the new branch has more work; the first mines the payment again.
+        let branch = env.mine_blocks(2)?;
+        env.wait_for_filter_index()?;
+        if held_past_the_timer {
+            let past = dropped + PEER_RESPONSE_TIMEOUT + Duration::from_secs(2);
+            tokio::time::sleep_until(past.into()).await;
+        }
+        eprintln!(
+            "the proxy opened {:?} after the dropped request",
+            dropped.elapsed()
+        );
+        proxy.set(Mode::Open);
+        Ok::<_, anyhow::Error>((request, branch, dropped))
+    };
+    let started = Instant::now();
+    let sync = async { (wallet.sync_all(&scanner).await, Instant::now()) };
+    let ((synced, ended), reorganized) = tokio::join!(sync, reorganize);
+    let (request, branch, dropped) = reorganized?;
+
+    // A getdata of one inventory: a count of 1, a type of 4 bytes, the block hash.
+    ensure!(
+        request.get(24) == Some(&1) && request.get(29..61) == Some(&old.to_byte_array()[..]),
+        "the dropped request was not for the payment's block alone"
+    );
+    if held_past_the_timer {
+        let error = synced
+            .err()
+            .context("the sync succeeded with its peer held past the timer")?;
+        // `bdk_kyoto`'s update error has one variant: the node halted.
+        let halted = matches!(
+            &error,
+            WalletErrorKind::ChainDataSource(ChainDataSourceError::Scanner(SyncError::Updates(_)))
+        );
+        let at_the_timer = ended.duration_since(started) >= PEER_RESPONSE_TIMEOUT
+            && ended.duration_since(dropped) < PEER_RESPONSE_TIMEOUT + Duration::from_secs(5);
+        ensure!(
+            halted && at_the_timer,
+            "the sync failed {:?} after the dropped request, not with its node halted at the \
+             response timer: {error}",
+            ended.duration_since(dropped)
+        );
+    } else {
+        synced.context("the sync of the reorganization")?;
+    }
+
+    let shown_in = |wallet: &BMPWallet| {
+        let confirmed = wallet
+            .list_transactions()
+            .into_iter()
+            .any(|tx| tx.tx_id == txid && tx.block_height == Some(height));
+        confirmed
+            .then(|| wallet.latest_checkpoint().get(height))
+            .flatten()
+            .map(|cp| cp.hash())
+    };
+    let first = shown_in(&wallet);
+    eprintln!("after the sync of the reorganization the payment is in {first:?}");
+    ensure!(
+        first.is_none() || first == branch.first().copied(),
+        "after the sync of the reorganization the payment is shown in {first:?}"
+    );
+
+    wallet.sync_all(&scanner).await.context("the next sync")?;
+    ensure!(
+        shown_in(&wallet) == branch.first().copied(),
+        "the payment is not shown in the new branch's block at {height}"
+    );
+    ensure!(wallet.latest_checkpoint().hash() == env.best_block_hash()?);
+    ensure!(wallet.full_balance().confirmed == amount);
+    no_relayed_connections(&proxy).await
 }
 
 /// T3 (c): the peer closes the connection in the middle of a sync. Before H2 the wallet's node

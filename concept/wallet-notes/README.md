@@ -11,6 +11,7 @@ Code citations hold at the commit named in the note; a note that names none is c
 | [bundled-bitcoind.md](bundled-bitcoind.md) | A bundled pruned bitcoind, and the pruned-node refusal of `--chain-watch` (RW-29) | Decided by the effort 2026-11-21, awaiting maintainer ratification |
 | [pre-fix-seeds.md](pre-fix-seeds.md) | Wallets created before the BIP39 seed fix (RW-30) | Decided by the effort 2026-11-21 (option A), awaiting maintainer ratification |
 | [chain-backend.md](chain-backend.md) | CBF or Electrum for the wallet, the scan floor, Windows builds, CBF test stability, the BDK sign deprecation (RW-33) | Decided by the effort 2026-11-21, awaiting maintainer ratification |
+| [cbf-dependency-audit.md](cbf-dependency-audit.md) | Audit of the compact block filter crates for the move to `bdk_kyoto` 0.19.0 and `bip157` 0.9.0 | Audit by the effort 2026-11-29; the lock change waits for the user |
 | [legacy-wallet-service.md](legacy-wallet-service.md) | The legacy `walletrpc.Wallet` service (RW-16), pointing at ADR-0009 | Proposed, needs maintainer ratification |
 | [crate-layout.md](crate-layout.md) | Moving wallet logic out of `rpc` (RW-15, plan) | Proposed, needs maintainer ratification |
 | [wallet-api-tracking.md](wallet-api-tracking.md) | Account per sub-issue of #180 (RD-12, RW-14) | Account, no decision |

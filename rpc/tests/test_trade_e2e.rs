@@ -2119,16 +2119,22 @@ async fn a_cbf_wallet_down_while_101_blocks_are_mined_syncs_them_after_a_restart
     let daemon = t.start(&env, Side::Seller).await?;
     wait_for_free_balance(daemon, FUNDING * 2).await?;
     // The halt the report names would heal at the next poll and still pass the wait above: no
-    // sync of the run may have ended in it.
+    // sync of the run may have ended in it. A node that halts after its last filter fails the
+    // sync as one that did not end on the shutdown instead, so that text fails the test too.
     for file in std::fs::read_dir(t.dirs[Side::Seller as usize].path())? {
         let path = file?.path();
         if path.extension().is_some_and(|e| e == "log") {
             let log = std::fs::read_to_string(&path)?;
-            ensure!(
-                !log.contains("stopped before producing updates"),
-                "{} has the RW-17 halt",
-                path.display()
-            );
+            for halt in [
+                "stopped before producing updates",
+                "did not end on the shutdown",
+            ] {
+                ensure!(
+                    !log.contains(halt),
+                    "{} has a halted sync: {halt}",
+                    path.display()
+                );
+            }
         }
     }
     Ok(())

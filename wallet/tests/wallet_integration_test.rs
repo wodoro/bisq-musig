@@ -277,6 +277,33 @@ async fn test_cbf_main_wallet() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A wallet paid in blocks mined before its first sync finds every payment: its first scan
+/// starts at genesis, not at the tip it first sees.
+#[tokio::test]
+async fn a_wallet_paid_in_blocks_mined_before_its_first_sync_finds_the_funds() -> anyhow::Result<()>
+{
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    let mut wallet = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let first = wallet.peek_address(KeychainKind::External, 0).address;
+    let second = wallet.peek_address(KeychainKind::External, 1).address;
+    env.fund_address(&first, Amount::from_sat(100_000))?;
+    env.mine_blocks(10)?;
+    env.fund_address(&second, Amount::from_sat(50_000))?;
+    env.mine_blocks(1)?;
+    assert_eq!(wallet.latest_checkpoint().height(), 0, "never synced");
+
+    wallet.sync_all(&cbf(&env)).await?;
+
+    assert_eq!(wallet.balance(), Amount::from_sat(150_000));
+    assert!(at_node_tip(&wallet, &env)?);
+    Ok(())
+}
+
 /// A wallet restored from its seed words finds the funds of the original over compact block
 /// filters: on addresses past the normal lookahead, and on one past the restore lookahead, which
 /// the repeated scan reaches because a used address sits near the edge of the first one.
@@ -1116,10 +1143,10 @@ async fn a_split_sync_finds_a_spend_with_no_change() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A sync scan watches the scripts below the last revealed index plus the lookahead: of two
-/// payments, to the last index it watches and to the next one, it finds the first only. They
-/// are in separate blocks, as a block fetched for one watched script is matched against every
-/// script the wallet's index derived, which reach one further.
+/// A sync scan watches the revealed scripts plus the lookahead, and reaches further only with
+/// the blocks it applies: of two payments, to the index just past its reach in one block and to
+/// the last index it watches in the next block, it finds the second only, as the block that
+/// brings the first index into reach comes after the block that paid it.
 #[tokio::test]
 async fn a_split_sync_watches_the_lookahead_past_the_revealed_index() -> anyhow::Result<()> {
     let mut env = TestEnv::new()?;
@@ -1133,9 +1160,9 @@ async fn a_split_sync_watches_the_lookahead_past_the_revealed_index() -> anyhow:
     let _ = wallet
         .reveal_addresses_to(KeychainKind::External, revealed)
         .count();
-    let last_watched = revealed + wallet.spk_index().lookahead() - 1;
+    let last_watched = revealed + wallet.spk_index().lookahead();
     let amount = Amount::from_sat(100_000);
-    for index in [last_watched, last_watched + 1] {
+    for index in [last_watched + 1, last_watched] {
         let address = wallet.peek_address(KeychainKind::External, index).address;
         env.fund_address(&address, amount)?;
         env.mine_blocks(1)?;
@@ -1146,6 +1173,39 @@ async fn a_split_sync_watches_the_lookahead_past_the_revealed_index() -> anyhow:
     assert_eq!(
         wallet.derivation_index(KeychainKind::External),
         Some(last_watched)
+    );
+    Ok(())
+}
+
+/// The same payments in the other order: the block paying the last watched index comes first,
+/// and applying it brings the next index into reach before the block that pays that index, so
+/// the scan finds both.
+#[tokio::test]
+async fn a_split_sync_reaches_further_with_each_block_it_applies() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let mut wallet = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let revealed = 5;
+    let _ = wallet
+        .reveal_addresses_to(KeychainKind::External, revealed)
+        .count();
+    let last_watched = revealed + wallet.spk_index().lookahead();
+    let amount = Amount::from_sat(100_000);
+    for index in [last_watched, last_watched + 1] {
+        let address = wallet.peek_address(KeychainKind::External, index).address;
+        env.fund_address(&address, amount)?;
+        env.mine_blocks(1)?;
+    }
+
+    split_sync(&mut wallet, &cbf(&env), "edge").await?;
+    assert_eq!(wallet.balance(), amount * 2);
+    assert_eq!(
+        wallet.derivation_index(KeychainKind::External),
+        Some(last_watched + 1)
     );
     Ok(())
 }

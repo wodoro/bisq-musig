@@ -34,8 +34,9 @@ pub struct ScannedSync {
 struct Prepared {
     id: DescriptorId,
     tip: BlockId,
-    /// Per derived keychain, the first index the scan does not watch: it watches the indices
-    /// below the last revealed one plus the lookahead (`peek_scripts` in `bdk_kyoto`).
+    /// Per derived keychain, the last revealed index plus the lookahead. The scan watches every
+    /// index below it, and once an index is revealed this one too, so treating it as the first
+    /// index the scan does not watch only makes the check stricter.
     edges: BTreeMap<KeychainKind, u32>,
     /// The lowest height above genesis that the copy kept, when it left older checkpoints of
     /// the wallet out.
@@ -111,7 +112,7 @@ fn descriptor_id(wallet: &Wallet) -> DescriptorId {
 
 /// The most recent checkpoints above genesis that a copy keeps. A wallet that synced from
 /// genesis holds a checkpoint per block, so copying them all would make the copy grow with the
-/// chain. `bdk_kyoto` 0.17 starts the one scan of all wallets at the lowest of their starts, and
+/// chain. `bdk_kyoto` starts the one scan of all wallets at the lowest of their starts, and
 /// a wallet's start is its 8th checkpoint from the tip, 7 below it, for a reorg
 /// (`walk_back_max_reorg`, its private `IMPOSSIBLE_REORG_DEPTH` of 7). A scan thus stays inside
 /// these checkpoints only while every wallet in it is near its tip: a wallet that is behind,

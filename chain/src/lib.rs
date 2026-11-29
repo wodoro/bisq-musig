@@ -3,16 +3,16 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use bdk_kyoto::bip157::error::{ClientError, NodeError};
 // Through bip157's re-export, as the runtime and `time` features are bip157's: this crate's
-// own `tokio` declares none, and declaring them would change `Cargo.toml`. To revisit with the
-// dependency upgrade (MM08), which also removes the need for `NodeRuntime`.
+// own `tokio` declares none, and declaring them would change `Cargo.toml`.
 use bdk_kyoto::bip157::tokio::runtime::{self, Handle, Runtime};
 use bdk_kyoto::bip157::tokio::sync::Notify;
-use bdk_kyoto::bip157::tokio::task::JoinHandle;
+use bdk_kyoto::bip157::tokio::task::{JoinError, JoinHandle};
 use bdk_kyoto::bip157::tokio::time;
 use bdk_kyoto::bip157::{Builder, Network};
 use bdk_kyoto::{
-    BuilderExt as _, Info, Receiver, ScanType, TrustedPeer, UnboundedReceiver, Update, Warning,
+    BuilderExt as _, HashCheckpoint, Info, Receiver, SyncConfig, TrustedPeer, Update, Warning,
 };
 use bdk_wallet::Wallet;
 use bdk_wallet::bitcoin::{Transaction, Txid};
@@ -39,6 +39,22 @@ pub enum SyncError {
     Runtime(std::io::Error),
     #[error("compact-filter client made no progress for {} s", .0.as_secs())]
     Stalled(Duration),
+    #[error("compact-filter node did not end on the shutdown after the sync: {0}")]
+    NotShutDown(#[from] NotShutDown),
+}
+
+/// Why the node of a sync did not end on the shutdown sent after its updates.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum NotShutDown {
+    #[error("node gone: {0}")]
+    Gone(#[source] ClientError),
+    #[error("node stopped: {0}")]
+    Stopped(#[source] NodeError),
+    #[error("node task failed: {0}")]
+    Task(#[source] JoinError),
+    #[error("node still running after {} s", .0.as_secs())]
+    StillRunning(Duration),
 }
 
 /// How long a peer has to answer a request of a `bip157` node, the wallet's and the chain
@@ -50,19 +66,19 @@ pub enum SyncError {
 pub const PEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The maximum connection time of a `bip157` node, the wallet's or the chain engine's: none.
-/// Both nodes dial the named peers only, and `bip157` 0.6.3 pops a named peer when it dials it
-/// and never dials it again in the same node (`network/peer_map.rs` `next_peer`), so its default
+/// Both nodes dial the named peers only, and `bip157` pops a named peer when it dials it and
+/// never dials it again in the same node (`network/peer_map.rs` `next_peer`), so its default
 /// of two hours would end a wallet sync after two hours per named peer, a restore's scan among
 /// them, and stop the engine's node every two hours, which then syncs again from its checkpoint.
 ///
 /// This does not keep a connection for as long as the peer answers. A node in `FiltersSynced`
-/// that has had no `headers` message for 30 minutes disconnects every peer (`node.rs:359-365`,
-/// `THIRTY_MINS` in `network/mod.rs`, not configurable in 0.6.3) and, with no named peer left,
-/// stops with `NoReachablePeers`: the engine's node after a block gap of over 30 minutes, or
-/// after 30 idle minutes on regtest, and a long wallet scan whose filters are synced over 30
-/// minutes after its last `headers` message, which then fails fetching its blocks unless a named
-/// peer is left. A known limit until the `bip157` 0.9 upgrade (MM08), read from the source, not
-/// reproduced.
+/// whose tip has not changed for 30 minutes, counted from its start or its last new block,
+/// disconnects every peer (`advance_state` in `node.rs`, `THIRTY_MINS` in `network/mod.rs`, not
+/// configurable in 0.9.0) and, with no named peer left, stops with `NoReachablePeers`: the
+/// engine's node after a block gap of over 30 minutes, or after 30 idle minutes on regtest, and
+/// a long wallet scan whose filters are synced over 30 minutes after its last new block, which
+/// then fails fetching its blocks unless a named peer is left. A known limit, read from the
+/// source, not reproduced.
 ///
 /// Without a limit, a peer task that outlives its node keeps its connection until the peer closes
 /// it, so only the shutdown of the node's [`NodeRuntime`] ends it.
@@ -78,10 +94,10 @@ pub const SYNC_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A Tokio runtime of its own for one `bip157` node, which is shut down when this is dropped.
 ///
-/// `bip157` 0.6.3 detaches the task of each peer, and a peer task outlives its node: once the
-/// node is gone, it spins on the closed channel with its connection still open
-/// (`network/peer.rs:184`, fixed upstream in 0.8.0). Shutting the runtime down drops every task
-/// the node spawned, and so closes their connections (H2).
+/// `bip157` detaches the task of each peer and sends its peers no `Disconnect` when it shuts
+/// down: a peer task ends only once it sees its node's channel closed (since 0.8.0; before, it
+/// spun on the closed channel with its connection open). Shutting the runtime down drops every
+/// task the node spawned at once, and so closes their connections whatever `bip157` does.
 pub(crate) struct NodeRuntime {
     handle: Handle,
     runtime: Option<Runtime>,
@@ -284,6 +300,18 @@ impl InitialDials {
     }
 }
 
+/// Where the scan of one wallet in [`CBFScanner::sync_cbf`] starts. Either way it watches the
+/// wallet's revealed scripts plus its lookahead, and the scripts that each matched block reveals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WalletScan {
+    /// From the wallet's own chain, 7 checkpoints below its tip in case of a reorganization.
+    FromCheckpoint,
+    /// From `checkpoint`, for a wallet with no history to start from: a restore, or a wallet that
+    /// starts at a scan floor.
+    Recovery { checkpoint: HashCheckpoint },
+}
+
 pub struct CBFScanner {
     pub peers: Vec<TrustedPeer>,
     stall_timeout: Duration,
@@ -336,7 +364,7 @@ impl CBFScanner {
     /// a healthy daemon, which starts a node at every wallet sync, logs no warning for them.
     pub(crate) async fn traces(
         mut info_subscriber: Receiver<Info>,
-        mut warning_subscriber: UnboundedReceiver<Warning>,
+        mut warning_subscriber: Receiver<Warning>,
         progress: Option<Arc<Notify>>,
         warnings: Arc<Mutex<WarningThrottles>>,
     ) {
@@ -354,9 +382,11 @@ impl CBFScanner {
                     if let Some(progress) = &progress {
                         progress.notify_one();
                     }
+                    // Each filter is reported too, so of the progress only the new heights of
+                    // the chain are logged, besides the blocks.
                     match info {
-                        Info::Progress(p) => {
-                            tracing::info!("chain height: {}, filter download progress: {}%", p.chain_height(), p.percentage_complete());
+                        Info::NewChainHeight(height) => {
+                            tracing::info!("chain height: {height}");
                         },
                         Info::BlockReceived(b) => {
                             tracing::info!("downloaded block: {b}");
@@ -392,33 +422,48 @@ impl CBFScanner {
     pub async fn sync_cbf(
         &self,
         network: Network,
-        wallets: Vec<(&Wallet, ScanType)>,
+        wallets: Vec<(&Wallet, WalletScan)>,
     ) -> Result<BTreeMap<DescriptorId, Update>, SyncError> {
         // Only the peers the user named, as for the chain engine's node: no DNS seeds and no
         // peers they gossip, which would learn the wallet's filter and block requests. A peer
         // that drops then ends the sync at once, instead of a redial every 10 ms from the
         // address book; the next poll tries again.
-        let client = Builder::new(network)
+        let mut builder = Builder::new(network)
             .add_peers(self.peers.iter().cloned())
             .whitelist_only()
             .response_timeout(PEER_RESPONSE_TIMEOUT)
             .maximum_connection_time(self.max_connection_time)
-            .build_with_wallets(wallets)?;
+            .wallets();
+        // Never the headers-only sync of a new wallet that `bdk_kyoto` offers: it checks no
+        // filter up to the tip, so a wallet paid before its first sync, or a restore, would
+        // miss funds.
+        for (wallet, scan) in wallets {
+            builder = match scan {
+                WalletScan::FromCheckpoint => {
+                    builder.add(wallet, SyncConfig::sync_from_last_checkpoint().build())
+                }
+                WalletScan::Recovery { checkpoint } => {
+                    builder.add(wallet, SyncConfig::wallet_recovery_sync(checkpoint).build())
+                }
+            };
+        }
+        let client = builder.build()?;
 
         let (client, logging, mut update_subscriber) = client.subscribe();
         let (client, node) = client.managed_start();
         let requester = client.requester();
-        // TODO(MM08): a thread of its own per sync until `bip157` 0.8 or later ends a node's peer
-        //  tasks, and a new connection per sync until a long-lived node feeds the wallet
-        //  (ADR-0005 Q3 (iii)).
+        // A thread of its own per sync (see `NodeRuntime`). TODO: a new connection per sync
+        //  until a long-lived node feeds the wallet.
         let runtime = NodeRuntime::new("cbf-wallet-sync").map_err(SyncError::Runtime)?;
         let progress = Arc::new(Notify::new());
-        runtime.spawn(async {
-            // At debug: the sync then fails with "the node halted execution", which the caller
-            // logs, throttled, while a peer stays down.
-            if let Err(e) = node.run().await {
+        let node = runtime.spawn(async {
+            let end = node.run().await;
+            // At debug: the sync then fails, and the caller logs it, throttled, while a peer
+            // stays down.
+            if let Err(e) = &end {
                 tracing::debug!("The node of a wallet sync stopped: {e}");
             }
+            end
         });
         // Not on the node's runtime, which is dropped as soon as the sync ends: the forwarder
         // still logs the warnings queued before the node stopped, and ends once it has.
@@ -431,18 +476,40 @@ impl CBFScanner {
         // Updates are grouped with the `DescriptorId` of the public, external descriptor.
         let updates =
             unless_stalled(update_subscriber.updates(), &progress, self.stall_timeout).await;
-        // Shut the client down on every path, so that a failed sync leaves no node running.
+        // Shut the client down on every path, so that a failed sync leaves no node running. On
+        // every return, and on a path that drops this future, the runtime goes, and with it the
+        // node's peer tasks and connections.
         let shutdown = requester.shutdown();
-        // Also on a path that drops this future: the runtime goes with it, and with the
-        // runtime the node's peer tasks and connections.
-        drop(runtime);
-        let updates = updates??.collect::<BTreeMap<_, _>>();
-        // Fails only when the node had stopped already, as when its peer drops right after the
-        // last batch; the updates are complete then, and the runtime's drop ended the node.
-        if let Err(e) = shutdown {
-            tracing::debug!("The node of a finished wallet sync had stopped already: {e}");
-        }
-        Ok(updates)
+        let updates = keep_if_shut_down(updates??, shutdown, node, NODE_SHUTDOWN_WAIT).await?;
+        Ok(updates.collect())
+    }
+}
+
+/// How long a sync waits for its node to end on the shutdown. A running node takes it at the
+/// next turn of its loop, which awaits no peer while the node has its one peer.
+const NODE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// `updates` once `node` has ended on the `shutdown` sent after them, within `wait`.
+///
+/// `bdk_kyoto` skips a matched block as reorganized out when the node drops its request while it
+/// still takes messages, and a node that stops on its own, as when its only peer drops, drops its
+/// block requests just before it stops taking messages. Only a node that ended on this shutdown
+/// cannot have stopped before the updates were complete. This rests on `bip157` 0.9.0 internals,
+/// to check again at every upgrade of it: `Node::run` returns `Ok` only on the shutdown; `Node`
+/// drops its `block_queue` before its `client_recv`; `Requester::is_running` is a send on the
+/// channel of `client_recv`.
+async fn keep_if_shut_down<T>(
+    updates: T,
+    shutdown: Result<(), ClientError>,
+    node: JoinHandle<Result<(), NodeError>>,
+    wait: Duration,
+) -> Result<T, NotShutDown> {
+    shutdown.map_err(NotShutDown::Gone)?;
+    match time::timeout(wait, node).await {
+        Ok(Ok(Ok(()))) => Ok(updates),
+        Ok(Ok(Err(e))) => Err(NotShutDown::Stopped(e)),
+        Ok(Err(e)) => Err(NotShutDown::Task(e)),
+        Err(_) => Err(NotShutDown::StillRunning(wait)),
     }
 }
 
@@ -452,7 +519,7 @@ async fn unless_stalled<T>(
     progress: &Notify,
     stall: Duration,
 ) -> Result<T, SyncError> {
-    // Pinned once and polled by reference: `UpdateSubscriber::updates` is not cancel safe.
+    // Pinned once and polled by reference, so that a notification never restarts the work.
     let mut work = std::pin::pin!(work);
     loop {
         select! {
@@ -504,9 +571,9 @@ mod tests {
         let scanner = CBFScanner::new(vec![]);
         for _ in 0..3 {
             let (info, info_subscriber) = mpsc::channel(1);
-            let (warn, warning_subscriber) = mpsc::unbounded_channel();
+            let (warn, warning_subscriber) = mpsc::channel(2);
             for _initial_then_lost in 0..2 {
-                warn.send(Warning::NeedConnections {
+                warn.try_send(Warning::NeedConnections {
                     connected: 0,
                     required: 1,
                 })
@@ -558,10 +625,10 @@ mod tests {
 
         const WARNINGS: u64 = 8;
         let (info, info_subscriber) = mpsc::channel(1);
-        let (warn, warning_subscriber) = mpsc::unbounded_channel();
+        let (warn, warning_subscriber) = mpsc::channel(8);
         drop(info);
         for _ in 0..WARNINGS {
-            warn.send(Warning::CouldNotConnect).unwrap();
+            warn.try_send(Warning::CouldNotConnect).unwrap();
         }
         drop(warn);
         let throttles = Arc::<Mutex<WarningThrottles>>::default();
@@ -574,6 +641,51 @@ mod tests {
         .await;
         let throttles = throttles.lock().unwrap();
         assert_eq!(throttles.could_not_connect.held_back, WARNINGS - 1);
+    }
+
+    /// Updates are kept only from a node that ended on the shutdown sent after them: one that
+    /// stopped on its own may have dropped a block request that `bdk_kyoto` then skipped.
+    #[tokio::test]
+    async fn a_sync_counts_only_if_its_node_ended_on_the_shutdown() {
+        const WAIT: Duration = Duration::from_millis(200);
+        let ended = |end: Result<(), NodeError>| tokio::spawn(async move { end });
+
+        let aborted = tokio::spawn(std::future::pending());
+        aborted.abort();
+
+        assert_eq!(
+            keep_if_shut_down(7, Ok(()), ended(Ok(())), WAIT).await.ok(),
+            Some(7)
+        );
+        let stopped = keep_if_shut_down(7, Ok(()), ended(Err(NodeError::NoReachablePeers)), WAIT);
+        assert!(
+            matches!(stopped.await, Err(NotShutDown::Stopped(_))),
+            "stopped"
+        );
+        let gone = keep_if_shut_down(7, Err(ClientError::SendError), ended(Ok(())), WAIT);
+        assert!(matches!(gone.await, Err(NotShutDown::Gone(_))), "gone");
+        let running = keep_if_shut_down(7, Ok(()), tokio::spawn(std::future::pending()), WAIT);
+        assert!(
+            matches!(running.await, Err(NotShutDown::StillRunning(w)) if w == WAIT),
+            "still running"
+        );
+        let failed = keep_if_shut_down(7, Ok(()), aborted, WAIT);
+        assert!(matches!(failed.await, Err(NotShutDown::Task(_))), "aborted");
+    }
+
+    #[test]
+    fn a_node_not_shut_down_reports_the_text_the_restart_test_scans_for() {
+        // rpc/tests/test_trade_e2e.rs also fails on this text in a daemon log: with a local
+        // peer that never drops, every node ends on the shutdown.
+        let causes = [
+            NotShutDown::Gone(ClientError::SendError),
+            NotShutDown::Stopped(NodeError::NoReachablePeers),
+            NotShutDown::StillRunning(NODE_SHUTDOWN_WAIT),
+        ];
+        for cause in causes {
+            let error = SyncError::from(cause).to_string();
+            assert!(error.contains("did not end on the shutdown"), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -602,6 +714,82 @@ mod tests {
         let start = Instant::now();
         assert_eq!(unless_stalled(work, &progress, STALL).await.ok(), Some(7));
         assert!(start.elapsed() > STALL * 3);
+    }
+
+    /// The node sends its infos with `try_send` into a channel of 32, so an info is dropped
+    /// while the channel is full. A sync whose node keeps reporting progress still never stalls:
+    /// the forwarder drains the channel and notifies on each info it gets.
+    #[tokio::test]
+    async fn infos_dropped_by_a_full_channel_never_stall_a_sync_that_makes_progress() {
+        use bdk_kyoto::bip157::tokio::sync::mpsc;
+
+        let (info, info_subscriber) = mpsc::channel(1);
+        let (warn, warning_subscriber) = mpsc::channel::<Warning>(1);
+        info.try_send(Info::FilterAdded(0)).unwrap();
+        assert!(info.try_send(Info::FilterAdded(1)).is_err(), "full");
+        let progress = Arc::new(Notify::new());
+        tokio::spawn(CBFScanner::traces(
+            info_subscriber,
+            warning_subscriber,
+            Some(Arc::clone(&progress)),
+            Arc::default(),
+        ));
+        let node = async move {
+            for height in 2..12 {
+                time::sleep(STALL / 3).await;
+                // Two at once into a channel of one, drained during the sleep: the second is
+                // dropped, as nothing runs between the sends on this test's single thread.
+                assert!(info.try_send(Info::FilterAdded(height)).is_ok(), "drained");
+                assert!(info.try_send(Info::FilterAdded(height)).is_err(), "dropped");
+            }
+            drop(warn);
+            7
+        };
+        let start = Instant::now();
+        assert_eq!(unless_stalled(node, &progress, STALL).await.ok(), Some(7));
+        assert!(start.elapsed() > STALL * 3);
+    }
+
+    /// A headers-only sync of a new wallet, which `bdk_kyoto` offers, checks no filter up to
+    /// the tip, so a wallet paid before its first sync, or a restore, would miss funds for
+    /// good. No source, test or example of the crates that sync wallets may call it.
+    #[test]
+    fn no_wallet_sync_skips_the_filters_of_the_blocks_before_its_tip() {
+        fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        // Split, so that this file does not match. A call or a path, not a name that starts
+        // with the same words.
+        let banned = [
+            concat!("new_wallet", "_sync("),
+            concat!("::new_wallet", "_sync"),
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for krate in ["chain", "wallet", "rpc"] {
+            for dir in ["src", "tests", "examples"] {
+                let dir = root.join(krate).join(dir);
+                if dir.is_dir() {
+                    sources(&dir, &mut files);
+                }
+            }
+        }
+        assert!(files.len() > 40, "{} sources found", files.len());
+        let users: Vec<_> = files
+            .iter()
+            .filter(|f| {
+                let source = std::fs::read_to_string(f).unwrap();
+                banned.iter().any(|b| source.contains(b))
+            })
+            .collect();
+        assert!(users.is_empty(), "{banned:?} used in {users:?}");
     }
 
     #[test]

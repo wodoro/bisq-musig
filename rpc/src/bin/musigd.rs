@@ -186,7 +186,7 @@ enum ChainBackend {
 }
 
 /// Whether a compact block filter node can download every header and filter from genesis at
-/// each start. `bip157` 0.6.3 keeps no headers on disk, so on any other network than regtest
+/// each start. `bip157` keeps no headers on disk, so on any other network than regtest
 /// trade calls would wait for that download (RW-02 follow-up: a recent checkpoint or persisted
 /// headers, after which this goes).
 const fn genesis_sync_is_cheap(network: Network) -> bool {

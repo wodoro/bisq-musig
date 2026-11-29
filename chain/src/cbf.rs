@@ -18,8 +18,9 @@
 //! - No package relay request: a package goes out as the child's announcement, and a peer asks for
 //!   the parent as an orphan's missing input (Bitcoin Core 28+ takes the pair as a 1p1c package).
 //!   The relay floor is the peers' highest `feefilter`.
-//! - No persisted headers in `bip157` 0.6.3: every start downloads the headers and filters from the
-//!   checkpoint again, which is why musigd runs this backend by default on regtest only.
+//! - No persisted headers in `bip157` (none since 0.7.0): every start downloads the headers and
+//!   filters from the checkpoint again, which is why musigd runs this backend by default on regtest
+//!   only.
 //! - One peer may withhold a block or hide a spend from its filters: a quorum is asked on mainnet
 //!   only, and the DEGRADED status of disagreeing peers is not built (mainnet gate, INV-0005-20,
 //!   INV-0005-25). `bip157` asks for one block at a time, so a withheld block also holds up the
@@ -39,7 +40,7 @@ use bdk_kyoto::bip157::chain::{BlockHeaderChanges, ChainState};
 // below need no Tokio feature of this crate's own.
 use bdk_kyoto::bip157::tokio::{sync::watch, time};
 use bdk_kyoto::bip157::{
-    self, Builder, Event, HashCheckpoint, Package, Requester, TrustedPeer, UnboundedReceiver,
+    self, Builder, Event, EventReceiver, HashCheckpoint, Package, Requester, TrustedPeer,
 };
 use bdk_wallet::bitcoin::bip158::BlockFilter;
 use bdk_wallet::bitcoin::block::Header;
@@ -887,11 +888,7 @@ fn is_start_due(running: bool, since_start: Duration) -> bool {
 }
 
 /// Feeds the cache from the node's events until the node stops.
-async fn follow(
-    mut events: UnboundedReceiver<Event>,
-    cache: Arc<Mutex<FilterCache>>,
-    generation: u64,
-) {
+async fn follow(mut events: EventReceiver, cache: Arc<Mutex<FilterCache>>, generation: u64) {
     while let Some(event) = events.recv().await {
         let mut cache = lock(&cache);
         match event {
