@@ -390,6 +390,9 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         W::PasswordNotChanged | W::PasswordChangeUnresolved => Reason::StoreFailure,
         // An earlier change left its staged salt or closed the wallet; this one changed nothing.
         W::PasswordChangeUnfinished => Reason::IllegalState,
+        // A restore whose recovery scan is not applied yet: the same request goes through once it
+        // is, without anything the client must change.
+        W::Recovering => Reason::DaemonNotReady,
         W::Miniscript(_)
         | W::KeyDerivation(_)
         | W::DuplicateKey
@@ -963,6 +966,7 @@ mod tests {
             (P::Wallet(W::MismatchedDescriptor), Reason::InternalError),
             (P::Wallet(W::NoWallet), Reason::InternalError),
             (P::Wallet(W::SeedDescriptorMismatch), Reason::IllegalState),
+            (P::Wallet(W::Recovering), Reason::DaemonNotReady),
             (P::Wallet(W::generic(io())), Reason::InternalError),
             (
                 P::Wallet(W::Conversion(ConversionError::MultiKey)),

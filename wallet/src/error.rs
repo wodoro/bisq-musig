@@ -12,9 +12,13 @@ pub enum ChainDataSourceError {
     #[error("chain scanner error: {0}")]
     Scanner(#[from] chain::SyncError),
     #[error("chain scanner returned an update for unknown descriptor {descriptor:?}")]
-    UnknownDescriptor { descriptor: bdk_wallet::chain::DescriptorId },
+    UnknownDescriptor {
+        descriptor: bdk_wallet::chain::DescriptorId,
+    },
     #[error("chain scanner returned an update for missing wallet index {index}")]
     MissingWallet { index: usize },
+    #[error("chain scanner returned the updates of {scanned} wallets for {prepared}")]
+    WalletCount { prepared: usize, scanned: usize },
     #[error("failed to apply chain update: {0}")]
     ApplyUpdate(#[from] bdk_wallet::chain::local_chain::CannotConnectError),
     #[error("full scan failed: {0}")]
@@ -77,6 +81,14 @@ pub enum WalletErrorKind {
          of the daemon if it is still open) before changing the password"
     )]
     PasswordChangeUnfinished,
+    /// A restored wallet whose recovery scan has not been applied yet: it would hand out
+    /// addresses the original wallet may have used, and has seen neither its coins nor their
+    /// spends.
+    #[error(
+        "the wallet is still scanning the chain for the history of its seed words; try again \
+         once the scan has finished"
+    )]
+    Recovering,
     #[error("UTXO is spent or invalid")]
     InvalidUTXO,
     ExtractTx(#[from] Box<ExtractTxError>),

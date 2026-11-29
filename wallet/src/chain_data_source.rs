@@ -19,6 +19,32 @@ pub trait ChainDataSource {
     ) -> Result<(), ChainDataSourceError>;
 }
 
+/// A chain source that scans watch-only copies of the wallets, so that the scan runs without
+/// access to the wallets themselves (see [`BMPWallet::prepare_sync`]).
+///
+/// [`BMPWallet::prepare_sync`]: crate::bmp_wallet::BMPWallet::prepare_sync
+#[trait_variant::make(Send)]
+pub trait ScanSource {
+    /// Scans `wallets` as [`ChainDataSource::sync`] syncs them. Returns, per wallet in order, the
+    /// updates the scan applied to it, those of the passes finished before a failure included,
+    /// and how the scan ended.
+    async fn scan(
+        &self,
+        wallets: Vec<&mut Wallet>,
+    ) -> (Vec<Vec<Update>>, Result<(), ChainDataSourceError>);
+}
+
+/// One compact block filter pass over all wallets of a sync.
+#[trait_variant::make(Send)]
+pub(crate) trait ScanPass {
+    /// Scans `wallets`, each with its scan type, and returns the updates by wallet index.
+    async fn scan_once(
+        &self,
+        wallets: &[&mut Wallet],
+        scans: Vec<ScanType>,
+    ) -> Result<Vec<(usize, Update)>, ChainDataSourceError>;
+}
+
 #[expect(clippy::cast_possible_truncation, reason = "STOP_GAP is 50")]
 const GAP: u32 = STOP_GAP as u32;
 
@@ -66,6 +92,15 @@ impl ChainDataSource for CBFScanner {
     }
 }
 
+impl ScanSource for CBFScanner {
+    async fn scan(
+        &self,
+        wallets: Vec<&mut Wallet>,
+    ) -> (Vec<Vec<Update>>, Result<(), ChainDataSourceError>) {
+        scan_recorded(self, wallets, taproot_floor).await
+    }
+}
+
 /// A [`CBFScanner`] whose wallets at genesis start after `floor` instead of the network's
 /// [`taproot_floor`], so that a test can place the floor on regtest.
 ///
@@ -93,6 +128,16 @@ impl ChainDataSource for FlooredScanner {
     }
 }
 
+impl ScanSource for FlooredScanner {
+    async fn scan(
+        &self,
+        wallets: Vec<&mut Wallet>,
+    ) -> (Vec<Vec<Update>>, Result<(), ChainDataSourceError>) {
+        let floor = self.floor;
+        scan_recorded(&self.scanner, wallets, |_| Some(floor)).await
+    }
+}
+
 fn unpersisted<P: BMPWalletPersister>(wallets: Vec<&mut PersistedWallet<P>>) -> Vec<&mut Wallet> {
     wallets.into_iter().map(|w| &mut **w).collect()
 }
@@ -100,14 +145,34 @@ fn unpersisted<P: BMPWalletPersister>(wallets: Vec<&mut PersistedWallet<P>>) -> 
 /// The sync of [`CBFScanner`], with all-taproot wallets at genesis starting after the `floor` of
 /// their network.
 async fn sync_from(
-    scanner: &CBFScanner,
+    scanner: &impl ScanPass,
     mut wallets: Vec<&mut Wallet>,
     floor: impl Fn(Network) -> Option<HashCheckpoint>,
 ) -> Result<(), ChainDataSourceError> {
     let mut recovery = Recovery::start(&wallets, floor);
+    run_passes(scanner, &mut wallets, &mut recovery).await
+}
+
+/// [`sync_from`], which also returns the updates it applied to each wallet, in order.
+pub(crate) async fn scan_recorded(
+    scanner: &impl ScanPass,
+    mut wallets: Vec<&mut Wallet>,
+    floor: impl Fn(Network) -> Option<HashCheckpoint>,
+) -> (Vec<Vec<Update>>, Result<(), ChainDataSourceError>) {
+    let mut recovery = Recovery::start(&wallets, floor);
+    recovery.applied = Some(vec![Vec::new(); wallets.len()]);
+    let result = run_passes(scanner, &mut wallets, &mut recovery).await;
+    (recovery.applied.unwrap_or_default(), result)
+}
+
+async fn run_passes(
+    scanner: &impl ScanPass,
+    wallets: &mut [&mut Wallet],
+    recovery: &mut Recovery,
+) -> Result<(), ChainDataSourceError> {
     loop {
-        let updates = scan_once(scanner, &wallets, recovery.scans(&wallets)).await?;
-        if recovery.apply(&mut wallets, updates)? {
+        let updates = scanner.scan_once(wallets, recovery.scans(wallets)).await?;
+        if recovery.apply(wallets, updates)? {
             return Ok(());
         }
     }
@@ -122,6 +187,8 @@ struct Recovery {
     floors: Vec<Option<HashCheckpoint>>,
     /// The start of each restored wallet that still needs a pass: its floor, else genesis.
     recovering: Vec<Option<HashCheckpoint>>,
+    /// If recorded, the updates applied to each wallet, in order.
+    applied: Option<Vec<Vec<Update>>>,
 }
 
 impl Recovery {
@@ -131,14 +198,17 @@ impl Recovery {
             .iter()
             .zip(&floors)
             .map(|(w, &floor)| {
-                let tip = w.latest_checkpoint();
-                // Only a restore has a lookahead beyond `STOP_GAP` (`RESTORE_LOOKAHEAD`).
-                (tip.height() == 0 && w.spk_index().lookahead() > GAP).then(|| {
-                    floor_of(w, floor).unwrap_or_else(|| HashCheckpoint::new(0, tip.hash()))
+                is_recovering(w).then(|| {
+                    let genesis = w.latest_checkpoint().hash();
+                    floor_of(w, floor).unwrap_or_else(|| HashCheckpoint::new(0, genesis))
                 })
             })
             .collect();
-        Self { floors, recovering }
+        Self {
+            floors,
+            recovering,
+            applied: None,
+        }
     }
 
     /// A recovery scan watches the first `used_script_index` scripts past the revealed ones, as
@@ -170,16 +240,24 @@ impl Recovery {
                 .get_mut(index)
                 .ok_or(ChainDataSourceError::MissingWallet { index })?;
             has_update[index] = true;
-            if self.recovering[index].is_some() && needs_another_pass(wallet, &update) {
+            let update = if self.recovering[index].is_some() && needs_another_pass(wallet, &update)
+            {
                 // The next pass watches past what this one found. Until the last pass, the
-                // chain stays at genesis, so that the recovery resumes if a pass fails.
-                wallet.apply_update(Update {
+                // chain stays at genesis, so that the recovery resumes if a pass fails, and the
+                // wallet counts as recovering (`is_recovering`, the restore gate).
+                Update {
                     last_active_indices: update.last_active_indices,
                     ..Update::default()
-                })?;
+                }
             } else {
-                wallet.apply_update(update)?;
                 self.recovering[index] = None;
+                update
+            };
+            // Recorded only once applied, so that an update the scan failed on is never replayed.
+            let recorded = self.applied.is_some().then(|| update.clone());
+            wallet.apply_update(update)?;
+            if let Some((update, applied)) = recorded.zip(self.applied.as_mut()) {
+                applied[index].push(update);
             }
         }
         for (genesis, has_update) in self.recovering.iter_mut().zip(has_update) {
@@ -189,6 +267,14 @@ impl Recovery {
         }
         Ok(self.recovering.iter().all(Option::is_none))
     }
+}
+
+/// Whether `wallet` is a restore whose recovery has not finished: only a restore has a lookahead
+/// beyond `STOP_GAP` (`RESTORE_LOOKAHEAD`, which a new wallet reopened before its first sync gets
+/// too), and its chain stays at genesis until the last pass of its recovery. The recovery loop
+/// and the restore gate (`BMPWallet::is_recovering`) both decide by it.
+pub(crate) fn is_recovering(wallet: &Wallet) -> bool {
+    wallet.latest_checkpoint().height() == 0 && wallet.spk_index().lookahead() > GAP
 }
 
 /// `floor` for a wallet still at genesis whose descriptors are all taproot. A wallet with
@@ -216,6 +302,16 @@ fn needs_another_pass(wallet: &Wallet, update: &Update) -> bool {
             used.saturating_add(GAP) >= edge
         })
     })
+}
+
+impl ScanPass for CBFScanner {
+    async fn scan_once(
+        &self,
+        wallets: &[&mut Wallet],
+        scans: Vec<ScanType>,
+    ) -> Result<Vec<(usize, Update)>, ChainDataSourceError> {
+        scan_once(self, wallets, scans).await
+    }
 }
 
 /// One compact block filter scan of all `wallets`, each with its scan type. Returns the
@@ -263,7 +359,7 @@ mod tests {
     use bdk_wallet::bitcoin::{
         Amount, BlockHash, Network, OutPoint, Transaction, TxIn, TxOut, Txid, absolute, transaction,
     };
-    use bdk_wallet::chain::{BlockId, ConfirmationBlockTime, TxUpdate};
+    use bdk_wallet::chain::{BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate};
     use bdk_wallet::test_utils::{
         get_test_tr_single_sig, get_test_tr_single_sig_xprv_and_change_desc,
         get_test_wpkh_and_change_desc,
@@ -417,6 +513,41 @@ mod tests {
         assert!(!is_recovery(&recovery, &wallets, 1));
         assert_eq!(wallets[1].balance().total(), Amount::ONE_BTC);
         assert_eq!(wallets[0].balance().total(), Amount::ZERO);
+    }
+
+    /// A recorded recovery keeps only the updates that applied: one whose chain does not connect
+    /// fails the pass and is not recorded, so it is never replayed on the wallet.
+    #[test]
+    fn a_recorded_recovery_keeps_only_the_updates_that_applied() {
+        let mut wallet = wallet_with_lookahead(GAP);
+        let block = |height, byte| BlockId {
+            height,
+            hash: BlockHash::from_byte_array([byte; 32]),
+        };
+        let synced = wallet
+            .latest_checkpoint()
+            .insert(block(1, 1))
+            .insert(block(2, 2));
+        wallet
+            .apply_update(Update {
+                chain: Some(synced),
+                ..Update::default()
+            })
+            .unwrap();
+        let mut wallets = vec![&mut wallet];
+        let mut recovery = Recovery::start(&wallets, |_| None);
+        recovery.applied = Some(vec![Vec::new()]);
+        // Another block 2, with nothing below it to agree on.
+        let unconnected = Update {
+            chain: Some(CheckPoint::new(block(2, 8))),
+            ..Update::default()
+        };
+        assert!(
+            recovery
+                .apply(&mut wallets, vec![(0, unconnected)])
+                .is_err()
+        );
+        assert_eq!(recovery.applied.map(|a| a[0].len()), Some(0));
     }
 
     fn floor() -> HashCheckpoint {

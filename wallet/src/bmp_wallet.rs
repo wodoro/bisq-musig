@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 use std::vec;
 
@@ -212,6 +213,15 @@ pub struct BMPWallet {
     /// plaintext password — or the key itself — in memory: the derived key only exists
     /// transiently, for `PRAGMA key`/`rekey`, and is zeroized right after use.
     key_verifier: [u8; 32],
+    /// Unique to this open wallet in the process, so that a sync prepared on it is never
+    /// applied to another one, such as the restore of the same seed words after a close.
+    instance: u64,
+}
+
+/// A new [`BMPWallet::instance`].
+fn next_instance() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// The hardened path `m/1299534695'/c'/0'` (`MuSg`, c = 0 on mainnet and 1 elsewhere) of the
@@ -764,6 +774,7 @@ impl BMPWallet {
             coin_reservations,
             salt,
             key_verifier: key_verifier(&key),
+            instance: next_instance(),
         }
         .lock_reserved_coins()
     }
@@ -1414,6 +1425,17 @@ impl BMPWallet {
         Ok(())
     }
 
+    /// Keeps the imported coins' `TxOut`s in the main graph, so that fee calculation can inspect
+    /// transactions spending them. Their ownership, chain position and balance category remain
+    /// in the imported wallets.
+    fn copy_imported_txouts(&mut self) {
+        for imported in &self.imported_wallets {
+            for utxo in imported.wallet.list_unspent() {
+                self.wallet.insert_txout(utxo.outpoint, utxo.txout);
+            }
+        }
+    }
+
     /// The HD wallet's graph, then each imported wallet's. They can hold different histories,
     /// since each records only transactions relevant to itself.
     fn graph_wallets(&self) -> Vec<&Wallet> {
@@ -1813,6 +1835,7 @@ impl BMPWallet {
             coin_reservations,
             salt,
             key_verifier: key_verifier(&key),
+            instance: next_instance(),
         }
         .lock_reserved_coins()
     }
@@ -2092,16 +2115,7 @@ impl WalletApi for BMPWallet {
             );
             s.sync(wallets).await?;
         }
-
-        // Keep the imported TxOuts in the main graph so fee calculation can inspect transactions
-        // spending them. Their ownership, chain position, and balance category remain in the
-        // imported wallets above.
-        for imported in &self.imported_wallets {
-            for utxo in imported.wallet.list_unspent() {
-                self.wallet.insert_txout(utxo.outpoint, utxo.txout);
-            }
-        }
-
+        self.copy_imported_txouts();
         self.persist()?;
         Ok(())
     }
@@ -2401,3 +2415,7 @@ pub(crate) mod rekey_faults {
 
 #[cfg(test)]
 mod rekey_tests;
+
+mod split_sync;
+
+pub use split_sync::{ScannedSync, StaleSync, SyncApplied, SyncScan};

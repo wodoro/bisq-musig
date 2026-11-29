@@ -1,11 +1,14 @@
 use std::fs;
 use std::str::FromStr as _;
+use std::time::Instant;
 
 use base64::Engine as _;
 use bdk_kyoto::bip157::tokio;
 use bdk_kyoto::{FeeRate, HashCheckpoint, TrustedPeer};
-use bdk_wallet::bitcoin::{Address, Amount, Network};
+use bdk_wallet::bitcoin::{Address, Amount, Network, XOnlyPublicKey};
 use bdk_wallet::error::CreateTxError::OutputBelowDustLimit;
+use bdk_wallet::miniscript::Descriptor;
+use bdk_wallet::miniscript::descriptor::TapTree;
 use bdk_wallet::psbt::PsbtUtils as _;
 use bdk_wallet::{KeychainKind, SignOptions};
 use chain::CBFScanner;
@@ -15,7 +18,7 @@ use secp::Scalar;
 use tempfile::{TempDir, tempdir};
 use testenv::TestEnv;
 use wallet::bmp_wallet::*;
-use wallet::chain_data_source::FlooredScanner;
+use wallet::chain_data_source::{ChainDataSource, FlooredScanner, ScanSource};
 use wallet::error::WalletErrorKind;
 use wallet::password::Password;
 use wallet::persisted::DBStorage;
@@ -933,5 +936,420 @@ async fn a_reclaim_spends_locked_hd_and_imported_coins_back_to_the_wallet() -> a
         tx.compute_txid(),
         "the reclaim's change is the wallet's"
     );
+    Ok(())
+}
+
+/// Syncs `wallet` in three steps, as a caller that holds the wallet only to prepare the scan and
+/// to apply it would, and prints how long each step took: the wallet is needed for the first and
+/// the last only.
+async fn split_sync(
+    wallet: &mut BMPWallet,
+    source: &(impl ScanSource + Sync),
+    label: &str,
+) -> anyhow::Result<()> {
+    let start = Instant::now();
+    let scan = wallet.prepare_sync()?;
+    let prepare = start.elapsed();
+    let start = Instant::now();
+    let scanned = scan.scan(source).await;
+    let scan = start.elapsed();
+    let start = Instant::now();
+    let applied = wallet.apply_sync(scanned)?;
+    let apply = start.elapsed();
+    eprintln!(
+        "split sync {label}: prepare_ms={} scan_ms={} apply_ms={} held_ms={}",
+        prepare.as_millis(),
+        scan.as_millis(),
+        apply.as_millis(),
+        (prepare + apply).as_millis()
+    );
+    anyhow::ensure!(applied == SyncApplied::Applied, "{applied:?}");
+    Ok(())
+}
+
+/// [`WalletApi::sync_all`], which holds the wallet throughout, timed like [`split_sync`].
+async fn timed_sync_all(
+    wallet: &mut BMPWallet,
+    source: &(impl ChainDataSource + Sync),
+    label: &str,
+) -> anyhow::Result<()> {
+    let start = Instant::now();
+    wallet.sync_all(source).await?;
+    eprintln!("sync_all {label}: held_ms={}", start.elapsed().as_millis());
+    Ok(())
+}
+
+fn cbf(env: &TestEnv) -> CBFScanner {
+    CBFScanner::new(vec![TrustedPeer::from_socket_addr(
+        env.p2p_socket_addr().unwrap(),
+    )])
+}
+
+/// Over compact block filters, a sync in three steps finds what a sync in one finds: a wallet
+/// of each, paid the same in the same blocks, ends with the same balance, tip and revealed
+/// index, after a first sync from genesis and after a second one with news.
+#[tokio::test]
+async fn a_split_sync_finds_what_a_sync_finds() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let mut whole = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let mut split = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let amount = Amount::from_sat(100_000);
+    for round in 0..2_u32 {
+        for index in 0..3 {
+            for wallet in [&whole, &split] {
+                let address = wallet
+                    .peek_address(KeychainKind::External, index + 3 * round)
+                    .address;
+                env.fund_address(&address, amount)?;
+            }
+            env.mine_blocks(1)?;
+        }
+        let source = cbf(&env);
+        timed_sync_all(&mut whole, &source, &format!("round {round}")).await?;
+        split_sync(&mut split, &source, &format!("round {round}")).await?;
+        assert_eq!(split.balance(), whole.balance(), "round {round}");
+        assert_eq!(split.balance(), amount * u64::from(3 * (round + 1)));
+        assert_eq!(
+            split.latest_checkpoint().block_id(),
+            whole.latest_checkpoint().block_id()
+        );
+        assert_eq!(
+            split.derivation_index(KeychainKind::External),
+            whole.derivation_index(KeychainKind::External)
+        );
+    }
+    Ok(())
+}
+
+/// A restore synced in three steps finds the funds of the original as a restore synced in one
+/// does, through the repeated recovery pass, and is recovering until the scan is applied.
+#[tokio::test]
+async fn a_split_restore_finds_the_funds_of_the_original() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let original = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let words = original.get_seed_phrase(&test_password())?;
+    let used = [3, 75, RESTORE_LOOKAHEAD - 10, RESTORE_LOOKAHEAD + 30];
+    let amount = Amount::from_sat(100_000);
+    for index in used {
+        let address = original.peek_address(KeychainKind::External, index).address;
+        env.fund_address(&address, amount)?;
+    }
+    env.mine_blocks(2)?;
+    drop(original);
+
+    let restore = |env: &mut TestEnv| {
+        BMPWallet::restore(
+            env.new_temp_path().into(),
+            &words,
+            &test_password(),
+            Network::Regtest,
+        )
+    };
+    let mut whole = restore(&mut env)?;
+    let mut split = restore(&mut env)?;
+    let source = cbf(&env);
+    timed_sync_all(&mut whole, &source, "restore").await?;
+    assert!(split.is_recovering());
+    split_sync(&mut split, &source, "restore").await?;
+    assert!(!split.is_recovering());
+
+    assert_eq!(split.balance(), amount * 4);
+    assert_eq!(split.balance(), whole.balance());
+    assert_eq!(
+        split.derivation_index(KeychainKind::External),
+        Some(RESTORE_LOOKAHEAD + 30)
+    );
+    Ok(())
+}
+
+/// A spend that pays nothing back to the wallet is found by a scan of the watch-only copy,
+/// which knows the wallet's coins. The coin is funded more blocks before the copy's tip than a
+/// sync walks back for a reorg, so the scan does not see the funding again.
+#[tokio::test]
+async fn a_split_sync_finds_a_spend_with_no_change() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let mut wallet = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let address = wallet.next_unused_address(KeychainKind::External);
+    env.fund_address(&address, Amount::from_sat(100_000))?;
+    env.mine_blocks(20)?;
+    split_sync(&mut wallet, &cbf(&env), "funded").await?;
+    assert_eq!(wallet.balance(), Amount::from_sat(100_000));
+
+    let other = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let foreign = other.peek_address(KeychainKind::External, 0).address;
+    let mut builder = wallet.build_tx();
+    builder
+        .drain_wallet()
+        .drain_to(foreign.script_pubkey())
+        .fee_rate(FeeRate::from_sat_per_vb_u32(2));
+    let mut psbt = builder.finish()?;
+    wallet.sign(&mut psbt, SignOptions::default())?;
+    env.broadcast(&psbt.extract_tx()?)?;
+    env.mine_blocks(1)?;
+
+    split_sync(&mut wallet, &cbf(&env), "spent").await?;
+    assert_eq!(wallet.balance(), Amount::ZERO);
+    assert_eq!(wallet.list_unspent().count(), 0);
+    Ok(())
+}
+
+/// A sync scan watches the scripts below the last revealed index plus the lookahead: of two
+/// payments, to the last index it watches and to the next one, it finds the first only. They
+/// are in separate blocks, as a block fetched for one watched script is matched against every
+/// script the wallet's index derived, which reach one further.
+#[tokio::test]
+async fn a_split_sync_watches_the_lookahead_past_the_revealed_index() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let mut wallet = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let revealed = 5;
+    let _ = wallet
+        .reveal_addresses_to(KeychainKind::External, revealed)
+        .count();
+    let last_watched = revealed + wallet.spk_index().lookahead() - 1;
+    let amount = Amount::from_sat(100_000);
+    for index in [last_watched, last_watched + 1] {
+        let address = wallet.peek_address(KeychainKind::External, index).address;
+        env.fund_address(&address, amount)?;
+        env.mine_blocks(1)?;
+    }
+
+    split_sync(&mut wallet, &cbf(&env), "edge").await?;
+    assert_eq!(wallet.balance(), amount);
+    assert_eq!(
+        wallet.derivation_index(KeychainKind::External),
+        Some(last_watched)
+    );
+    Ok(())
+}
+
+/// The single-leaf tap tree of a trade payout, `and_v(v:pk(a),pk(b))`.
+fn payout_tap_tree() -> TapTree<XOnlyPublicKey> {
+    let xonly = |secret: Scalar| {
+        XOnlyPublicKey::from_slice(&secret.base_point_mul().serialize_xonly()).unwrap()
+    };
+    let (a, b) = (xonly(new_private_key()), xonly(new_private_key()));
+    let Descriptor::Tr(tr) = format!("tr({a},and_v(v:pk({a}),pk({b})))")
+        .parse::<Descriptor<XOnlyPublicKey>>()
+        .unwrap()
+    else {
+        unreachable!("a tr descriptor")
+    };
+    tr.tap_tree().clone().unwrap()
+}
+
+/// Trade payouts land on imported keys, with and without a tap tree, which a scan reads from
+/// copies built apart from the wallet's. A sync in three steps finds their payments as a sync
+/// in one does.
+#[tokio::test]
+async fn a_split_sync_finds_payments_to_imported_keys() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let keys = [
+        ImportedKey::new(new_private_key(), None)?,
+        ImportedKey::new(new_private_key(), Some(payout_tap_tree()))?,
+    ];
+    let mut whole = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let mut split = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    for wallet in [&mut whole, &mut split] {
+        for key in &keys {
+            wallet.import_private_key(key.secret(), key.tap_tree().cloned())?;
+        }
+    }
+    let amounts = [Amount::from_sat(40_000), Amount::from_sat(70_000)];
+    for (key, amount) in keys.iter().zip(amounts) {
+        let address = Address::from_script(&key.script_pubkey(), Network::Regtest)?;
+        env.fund_address(&address, amount)?;
+    }
+    env.mine_blocks(1)?;
+
+    let source = cbf(&env);
+    timed_sync_all(&mut whole, &source, "imported").await?;
+    split_sync(&mut split, &source, "imported").await?;
+    assert_eq!(split.imported_balance().total(), amounts[0] + amounts[1]);
+    assert_eq!(split.imported_balance(), whole.imported_balance());
+    assert_eq!(
+        split.latest_checkpoint().block_id(),
+        whole.latest_checkpoint().block_id()
+    );
+    Ok(())
+}
+
+/// A spend of an imported key's coin that pays nothing back to the wallet (another wallet that
+/// holds the key sweeps it) is found by a scan of the key's copy, which knows the coin. The
+/// coin is funded more blocks before the copy's tip than a sync walks back for a reorg, so the
+/// scan does not see the funding again.
+#[tokio::test]
+async fn a_split_sync_finds_a_spend_of_an_imported_coin_with_no_change() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let secret = new_private_key();
+    let mut wallet = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let mut other = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    for holder in [&mut wallet, &mut other] {
+        holder.import_private_key(secret, None)?;
+    }
+    let amount = Amount::from_sat(100_000);
+    env.fund_from_prv_key(&secret, amount)?;
+    env.mine_blocks(20)?;
+    split_sync(&mut wallet, &cbf(&env), "imported funded").await?;
+    assert_eq!(wallet.imported_balance().total(), amount);
+
+    other.sync_all(&cbf(&env)).await?;
+    let mut psbt = other.drain_imported_balance(FeeRate::from_sat_per_vb_u32(2))?;
+    other.sign(&mut psbt, SignOptions::default())?;
+    let sweep = psbt.extract_tx()?;
+    assert_eq!(sweep.output.len(), 1);
+    assert!(!wallet.is_mine(sweep.output[0].script_pubkey.clone()));
+    env.broadcast(&sweep)?;
+    env.mine_blocks(1)?;
+
+    split_sync(&mut wallet, &cbf(&env), "imported spent").await?;
+    assert_eq!(wallet.imported_balance().total(), Amount::ZERO);
+    assert_eq!(wallet.balance(), Amount::ZERO);
+    Ok(())
+}
+
+/// Syncs `whole` in one step and `split` in three from the same peer, checks that they agree on
+/// the tip and the balance, and returns the confirmed balance.
+async fn sync_alike(
+    env: &TestEnv,
+    whole: &mut BMPWallet,
+    split: &mut BMPWallet,
+    label: &str,
+) -> anyhow::Result<Amount> {
+    let source = cbf(env);
+    timed_sync_all(whole, &source, label).await?;
+    split_sync(split, &source, label).await?;
+    assert_eq!(
+        split.latest_checkpoint().block_id(),
+        whole.latest_checkpoint().block_id(),
+        "{label}"
+    );
+    assert_eq!(split.full_balance(), whole.full_balance(), "{label}");
+    Ok(split.full_balance().confirmed)
+}
+
+/// A reorg that replaces the block of a payment and the two above it, scanned from the copy's
+/// recent checkpoints, moves the wallet as a sync of the whole wallet does: the same tip and
+/// balance, with the payment no longer confirmed, and confirmed again once a block of the new
+/// branch holds it.
+#[tokio::test]
+async fn a_split_sync_follows_a_reorg_as_a_sync_does() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(30)?;
+    let mut whole = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let mut split = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let amount = Amount::from_sat(100_000);
+    for wallet in [&whole, &split] {
+        let address = wallet.peek_address(KeychainKind::External, 0).address;
+        env.fund_address(&address, amount)?;
+    }
+    let fork = env.best_block_hash()?;
+    env.mine_blocks(3)?;
+    let paid = sync_alike(&env, &mut whole, &mut split, "paid").await?;
+    assert_eq!(paid, amount);
+
+    env.reorg_onto_empty_blocks(fork, 4)?;
+    let reorged = sync_alike(&env, &mut whole, &mut split, "reorg").await?;
+    assert_eq!(reorged, Amount::ZERO, "the payment's block is gone");
+
+    env.mine_blocks(1)?;
+    let mined = sync_alike(&env, &mut whole, &mut split, "mined").await?;
+    assert_eq!(mined, amount, "the new branch holds the payment");
+    Ok(())
+}
+
+/// A trade's payout key is imported into a wallet that has synced for long: the key's wallet is
+/// at genesis, while the copy of the main wallet keeps its recent checkpoints only. The one scan
+/// of both starts at the lower of the two and so reads far below the main copy's checkpoints,
+/// and a sync in three steps still finds the payout and the wallet's own payment as a sync in
+/// one does.
+#[tokio::test]
+async fn a_split_sync_finds_a_payout_to_a_key_imported_after_many_syncs() -> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(32)?;
+    let mut whole = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    let mut split = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    sync_alike(&env, &mut whole, &mut split, "long").await?;
+    // More checkpoints than the copy keeps, so that the copy leaves the older ones out.
+    assert!(split.latest_checkpoint().iter().count() > 30);
+
+    let secret = new_private_key();
+    for wallet in [&mut whole, &mut split] {
+        wallet.import_private_key(secret, None)?;
+    }
+    let payout = Amount::from_sat(60_000);
+    let own = Amount::from_sat(30_000);
+    env.fund_from_prv_key(&secret, payout)?;
+    for wallet in [&whole, &split] {
+        let address = wallet.peek_address(KeychainKind::External, 0).address;
+        env.fund_address(&address, own)?;
+    }
+    env.mine_blocks(1)?;
+
+    sync_alike(&env, &mut whole, &mut split, "imported late").await?;
+    assert_eq!(split.imported_balance().total(), payout);
+    assert_eq!(split.imported_balance(), whole.imported_balance());
+    assert_eq!(split.full_balance().confirmed, payout + own);
     Ok(())
 }
