@@ -419,7 +419,12 @@ impl BMPWallet {
     /// tied to a payment. The position in the turn survives a restart (RW-04), so a restarted
     /// wallet does not show the first unused address to every new payer, and it is kept, not
     /// reset, when a new address is revealed in between.
+    ///
+    /// # Errors
+    /// [`WalletErrorKind::Recovering`] while a restore recovers, as it would hand out index 0;
+    /// a failure to save the revealed index or the position in the turn.
     pub fn next_address(&mut self, key_chain: KeychainKind) -> Result<AddressInfo> {
+        self.ensure_not_recovering()?;
         let unused = self
             .list_unused_addresses_since_last_used(key_chain)
             .collect::<Vec<_>>();
@@ -459,8 +464,10 @@ impl BMPWallet {
     /// Reserves an external address for a trade (ADR-0003 D4 (a)): an unused one a trade
     /// released, or else a new index. The revealed index is persisted first, then the
     /// reservation, so the address leaves the wallet only once both are saved. A crash in
-    /// between leaves an unreserved unused address, which is harmless.
+    /// between leaves an unreserved unused address, which is harmless. Refused while a restore
+    /// recovers ([`WalletErrorKind::Recovering`]).
     fn reserve_address(&mut self) -> Result<AddressInfo> {
+        self.ensure_not_recovering()?;
         let released = self
             .address_reservations
             .iter()
@@ -1379,6 +1386,8 @@ impl BMPWallet {
         amount: Amount,
         fee_rate: FeeRate,
     ) -> Result<Transaction> {
+        // `build_tx` cannot refuse, so its selecting callers do.
+        self.ensure_not_recovering()?;
         let mut builder = self.build_tx();
         builder
             .fee_rate(fee_rate)
@@ -1878,6 +1887,7 @@ impl ProtocolWalletApi for BMPWallet {
         recipients: Vec<(ScriptBuf, Amount)>,
         fee_rate: FeeRate,
     ) -> Result<Psbt> {
+        self.ensure_not_recovering()?;
         let mut builder = self.build_tx();
         builder.exclude_unconfirmed();
         finish_standard_psbt(builder, recipients, fee_rate)

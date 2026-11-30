@@ -16,7 +16,7 @@ use bdk_wallet::bitcoin::key::Secp256k1;
 use bdk_wallet::bitcoin::secp256k1::All;
 use bdk_wallet::bitcoin::{Address, Amount, BlockHash, Network, Transaction, Txid};
 use bdk_wallet::chain::spk_client::{FullScanRequest, FullScanResponse};
-use bdk_wallet::{PersistedWallet, serde_json};
+use bdk_wallet::{PersistedWallet, Update, Wallet, serde_json};
 use bmp_tracing::tracing;
 use chain::{ChainApi, ChainApiError, ChainScanner, FullScanError};
 use electrsd::corepc_node::Node;
@@ -29,7 +29,7 @@ use sha2::Sha256;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use typed_arena::Arena;
-use wallet::chain_data_source::ChainDataSource;
+use wallet::chain_data_source::{ChainDataSource, ScanSource};
 use wallet::error::ChainDataSourceError;
 use wallet::persisted::BMPWalletPersister;
 
@@ -1011,15 +1011,56 @@ impl ChainDataSource for Testchain {
         persister: Vec<&mut PersistedWallet<impl BMPWalletPersister>>,
     ) -> std::result::Result<(), ChainDataSourceError> {
         for wallet in persister {
-            let tx_nodes = wallet.tx_graph().full_txs().map(|tx_node| tx_node.tx);
-            self.populate_tx_cache(tx_nodes);
-            let request = wallet.start_full_scan();
-
-            let updates = self.full_scan(request, ELECTRUM_STOP_GAP, ELECTRUM_BATCH_SIZE, false)?;
-
-            wallet.apply_update(updates)?;
+            let update = self.scan_one(wallet)?;
+            wallet.apply_update(update)?;
         }
         Ok(())
+    }
+}
+
+impl Testchain {
+    /// A full scan of `wallet`, not applied.
+    fn scan_one(&self, wallet: &Wallet) -> std::result::Result<Update, ChainDataSourceError> {
+        let tx_nodes = wallet.tx_graph().full_txs().map(|tx_node| tx_node.tx);
+        self.populate_tx_cache(tx_nodes);
+        let request = wallet.start_full_scan();
+        Ok(self
+            .full_scan(request, ELECTRUM_STOP_GAP, ELECTRUM_BATCH_SIZE, false)?
+            .into())
+    }
+}
+
+/// The same full scans over the copies of a split sync, each update applied to its copy and
+/// returned.
+impl ScanSource for Testchain {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the ScanSource trait requires an async method"
+    )]
+    async fn scan(
+        &self,
+        wallets: Vec<&mut Wallet>,
+    ) -> (
+        Vec<Vec<Update>>,
+        std::result::Result<(), ChainDataSourceError>,
+    ) {
+        let count = wallets.len();
+        let mut applied = Vec::with_capacity(count);
+        for wallet in wallets {
+            let scanned = self.scan_one(wallet).and_then(|update| {
+                wallet.apply_update(update.clone())?;
+                Ok(update)
+            });
+            match scanned {
+                Ok(update) => applied.push(vec![update]),
+                Err(e) => {
+                    // A result per wallet, so that the failure, not a short result, is reported.
+                    applied.resize_with(count, Vec::new);
+                    return (applied, Err(e));
+                }
+            }
+        }
+        (applied, Ok(()))
     }
 }
 

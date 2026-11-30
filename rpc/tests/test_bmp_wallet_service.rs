@@ -14,12 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use bdk_wallet::PersistedWallet;
 use bdk_wallet::bitcoin::Network;
+use bdk_wallet::{PersistedWallet, Update, Wallet};
 use chain::CBFScanner;
 use rpc::bmp_wallet_service::{
     BMPWalletServiceImpl, BmpWalletImpl, BmpWalletServer, BmpWalletService as _,
 };
+use rpc::error::{Outcome, Reason};
 use rpc::pb::bmp_wallet::wallet_client::WalletClient;
 use rpc::pb::bmp_wallet::{
     ChangePasswordRequest, GetBalanceRequest, GetSeedWordsRequest, GetUnusedAddressRequest,
@@ -31,7 +32,7 @@ use tokio::task::JoinHandle;
 use tonic::Code;
 use tonic::transport::Channel;
 use tonic::transport::server::TcpIncoming;
-use wallet::chain_data_source::ChainDataSource;
+use wallet::chain_data_source::{ChainDataSource, ScanSource};
 use wallet::error::ChainDataSourceError;
 use wallet::persisted::BMPWalletPersister;
 
@@ -330,12 +331,6 @@ async fn restore_wallet_over_grpc() -> anyhow::Result<()> {
     let mut original = WalletServiceFixture::start(original_dir.path()).await?;
     original.open(PASSWORD).await?;
     let words = original.seed_words(PASSWORD).await?;
-    let first_address = original
-        .client
-        .get_unused_address(GetUnusedAddressRequest {})
-        .await?
-        .into_inner()
-        .address;
 
     let dir = tempfile::tempdir()?;
     let mut fixture = WalletServiceFixture::start(dir.path()).await?;
@@ -362,14 +357,30 @@ async fn restore_wallet_over_grpc() -> anyhow::Result<()> {
         "the client must be told that imported keys are missing"
     );
     assert_eq!(fixture.status().await?, (true, Some(true), Some(true)));
+    // The restore's first address is not compared over gRPC: with no chain data source nothing
+    // recovers it, and `GetWalletAddresses` lists only revealed addresses, of which it has none.
+    // The seed words read back here, and the service tests compare the first address after a
+    // sync (`restore_wallet_recreates_the_wallet_of_the_seed_words`).
     assert_eq!(fixture.seed_words(NEW_PASSWORD).await?, words);
-    let restored_address = fixture
+    // A restore hands out no address until its recovery scan has run, which never happens
+    // without a chain data source: index 0 may be an address the original wallet used. No retry
+    // helps, so the refusal is permanent and names the way out.
+    let refused = fixture
         .client
         .get_unused_address(GetUnusedAddressRequest {})
-        .await?
-        .into_inner()
-        .address;
-    assert_eq!(restored_address, first_address);
+        .await
+        .expect_err("a restore that has not recovered");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    let detail = rpc::error::detail(&refused).context("an error detail")?;
+    assert_eq!(
+        (detail.reason(), detail.outcome()),
+        (Reason::IllegalState, Outcome::NotAppliedPermanent),
+        "{refused}"
+    );
+    assert!(
+        refused.message().contains("--wallet-peer"),
+        "the client is told why: {refused}"
+    );
 
     let again = fixture
         .client
@@ -443,7 +454,7 @@ async fn addresses_travel_as_address_infos_over_grpc() -> anyhow::Result<()> {
 }
 
 /// A chain data source that sees no chain at all: it only counts how often a wallet was synced
-/// against it.
+/// or scanned against it.
 #[derive(Clone, Default)]
 struct CountingChainSource(Arc<AtomicUsize>);
 
@@ -464,6 +475,20 @@ impl ChainDataSource for CountingChainSource {
     ) -> Result<(), ChainDataSourceError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+impl ScanSource for CountingChainSource {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the ScanSource trait requires an async method"
+    )]
+    async fn scan(
+        &self,
+        wallets: Vec<&mut Wallet>,
+    ) -> (Vec<Vec<Update>>, Result<(), ChainDataSourceError>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        (wallets.iter().map(|_| Vec::new()).collect(), Ok(()))
     }
 }
 
@@ -512,8 +537,8 @@ async fn background_sync_needs_only_the_chain_data_source() -> anyhow::Result<()
     Ok(())
 }
 
-/// A chain data source whose every other sync fails, starting with the first, as when a peer
-/// drops out mid-scan.
+/// A chain data source whose every other sync or scan fails, starting with the first, as when a
+/// peer drops out mid-scan.
 #[derive(Clone, Default)]
 struct FlakyChainSource(Arc<AtomicUsize>);
 
@@ -530,6 +555,26 @@ impl ChainDataSource for FlakyChainSource {
             return Err(ChainDataSourceError::MissingWallet { index: 0 });
         }
         Ok(())
+    }
+}
+
+impl ScanSource for FlakyChainSource {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the ScanSource trait requires an async method"
+    )]
+    async fn scan(
+        &self,
+        wallets: Vec<&mut Wallet>,
+    ) -> (Vec<Vec<Update>>, Result<(), ChainDataSourceError>) {
+        let nothing = wallets.iter().map(|_| Vec::new()).collect();
+        if self.0.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+            return (
+                nothing,
+                Err(ChainDataSourceError::MissingWallet { index: 0 }),
+            );
+        }
+        (nothing, Ok(()))
     }
 }
 
@@ -567,7 +612,7 @@ async fn background_sync_survives_failed_syncs() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A chain data source that fails on one configured sync and succeeds on all others.
+/// A chain data source that fails on one configured sync or scan and succeeds on all others.
 #[derive(Clone)]
 struct FailingChainSource {
     calls: Arc<AtomicUsize>,
@@ -605,6 +650,26 @@ impl ChainDataSource for FailingChainSource {
             return Err(ChainDataSourceError::MissingWallet { index: 0 });
         }
         Ok(())
+    }
+}
+
+impl ScanSource for FailingChainSource {
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the ScanSource trait requires an async method"
+    )]
+    async fn scan(
+        &self,
+        wallets: Vec<&mut Wallet>,
+    ) -> (Vec<Vec<Update>>, Result<(), ChainDataSourceError>) {
+        let nothing = wallets.iter().map(|_| Vec::new()).collect();
+        if self.fails_now() {
+            return (
+                nothing,
+                Err(ChainDataSourceError::MissingWallet { index: 0 }),
+            );
+        }
+        (nothing, Ok(()))
     }
 }
 

@@ -34,9 +34,9 @@ pub struct ScannedSync {
 struct Prepared {
     id: DescriptorId,
     tip: BlockId,
-    /// Per derived keychain, the last revealed index plus the lookahead. The scan watches every
-    /// index below it, and once an index is revealed this one too, so treating it as the first
-    /// index the scan does not watch only makes the check stricter.
+    /// Per derived keychain, the last revealed index plus the copy's lookahead. The scan watches
+    /// every index below it, and once an index is revealed this one too, so treating it as the
+    /// first index the scan does not watch only makes the check stricter.
     edges: BTreeMap<KeychainKind, u32>,
     /// The lowest height above genesis that the copy kept, when it left older checkpoints of
     /// the wallet out.
@@ -69,14 +69,16 @@ pub enum StaleSync {
 }
 
 impl Prepared {
-    fn of(wallet: &Wallet, floor: Option<u32>) -> Self {
+    /// `copy` is the copy of `wallet` that the scan watches with, whose lookahead sets the edge.
+    fn of(wallet: &Wallet, copy: &Wallet, floor: Option<u32>) -> Self {
         let index = wallet.spk_index();
+        let lookahead = copy.spk_index().lookahead();
         let edges = wallet
             .keychains()
             .filter(|(_, descriptor)| descriptor.has_wildcard())
             .map(|(kind, _)| {
                 let revealed = index.last_revealed_index(kind).unwrap_or(0);
-                (kind, revealed.saturating_add(index.lookahead()))
+                (kind, revealed.saturating_add(lookahead))
             })
             .collect();
         Self {
@@ -124,12 +126,38 @@ fn descriptor_id(wallet: &Wallet) -> DescriptorId {
 /// `bdk_kyoto` is upgraded and when that warning shows.
 const RECENT_CHECKPOINTS: usize = 16;
 
-/// A watch-only wallet with what a scan reads of `wallet`: its descriptors, network, lookahead,
-/// revealed indices and recent checkpoints, as `bdk_kyoto` copies them, and the outputs its
-/// index holds, without which a spend that pays nothing back to the wallet would not be relevant
-/// to the scan. An update scanned from the copy's sparser chain still connects to the wallet's,
-/// as both agree on the recent checkpoints. Also returns the lowest height above genesis the copy
-/// kept, when it left older checkpoints of the wallet out.
+/// The scripts past the last revealed index that a copy above genesis watches at least, more than
+/// the wallet's own lookahead. A scan is stale once an index at or past its edge is revealed
+/// during it, and each trade setup a counterparty starts and aborts reserves up to six external
+/// addresses (a seller with a Redirect reserve: the trade key, four addresses and the reserve's),
+/// so the margin makes a stale scan take about 40 aborted setups instead of about 8.
+/// The copy derives every script it watches, so the margin costs held time on every sync: in one
+/// measurement of the prepare alone, about 190 ms in a debug build (51 ms at a lookahead of 50,
+/// 243 ms at 250) and 23 ms in a release build (5 ms and 28 ms). It applies on every sync, not
+/// only after a stale result: a copy that widened only then would let about 8 aborted setups
+/// make the first scan of each sync stale.
+const SCAN_LOOKAHEAD: u32 = 250;
+
+/// The lookahead of the copy of `wallet`. At genesis it stays the wallet's own, as the recovery
+/// loop tells a restore by its lookahead (`chain_data_source::is_recovering`), and a copy must be
+/// recovering exactly when its wallet is. A first scan from genesis needs no margin: trades wait
+/// for the first sync, and the receive address cycles through `STOP_GAP` unused ones.
+fn scan_lookahead(wallet: &Wallet) -> u32 {
+    let own = wallet.spk_index().lookahead();
+    if wallet.latest_checkpoint().height() == 0 {
+        own
+    } else {
+        own.max(SCAN_LOOKAHEAD)
+    }
+}
+
+/// A watch-only wallet with what a scan reads of `wallet`: its descriptors, network, revealed
+/// indices and recent checkpoints, as `bdk_kyoto` copies them, a lookahead of at least
+/// [`SCAN_LOOKAHEAD`] above genesis, and the outputs its index holds, without which a spend that
+/// pays nothing back to the wallet would not be relevant to the scan. An update scanned from the
+/// copy's sparser chain still connects to the wallet's, as both agree on the recent checkpoints.
+/// Also returns the lowest height above genesis the copy kept, when it left older checkpoints of
+/// the wallet out.
 fn watch_only_copy(wallet: &Wallet) -> Result<(Wallet, Option<u32>)> {
     let external = wallet.public_descriptor(KeychainKind::External).clone();
     let internal = wallet
@@ -143,7 +171,7 @@ fn watch_only_copy(wallet: &Wallet) -> Result<(Wallet, Option<u32>)> {
     let index = wallet.spk_index();
     let mut copy = params
         .network(wallet.network())
-        .lookahead(index.lookahead())
+        .lookahead(scan_lookahead(wallet))
         .create_wallet_no_persist()?;
     let mut recent: Vec<BlockId> = wallet
         .latest_checkpoint()
@@ -239,7 +267,7 @@ impl BMPWallet {
         let mut copies = Vec::with_capacity(wallets.len());
         for wallet in wallets {
             let (copy, floor) = watch_only_copy(wallet)?;
-            prepared.push(Prepared::of(wallet, floor));
+            prepared.push(Prepared::of(wallet, &copy, floor));
             copies.push(copy);
         }
         Ok(SyncScan {
@@ -323,15 +351,22 @@ impl BMPWallet {
     ///
     /// It is derived from the main wallet, not recorded: it holds while the recovery keeps the
     /// chain at genesis, which it does until its last pass, and the recovery loop decides by the
-    /// same predicate. Imported keys are not covered. It protects only the uses that call
-    /// [`Self::ensure_not_recovering`]: once a restore's scan runs without the wallet, every use
-    /// that reveals an address or selects coins must call it.
+    /// same predicate. Imported keys are not covered. A wallet that never syncs, as without a
+    /// chain data source, counts as recovering from its first reload on, as it is then loaded with
+    /// the restore lookahead.
+    ///
+    /// It protects the uses that call [`Self::ensure_not_recovering`]: [`Self::next_address`]
+    /// and the reservation of a trade's address or key refuse inside the wallet, and the callers
+    /// of `build_tx` that select coins for a payment or a trade's funding refuse before they
+    /// build. A defensive step is never refused: a CPFP child and a reclaim select their own
+    /// coins and reveal their change through `bdk_wallet` directly, and access to the
+    /// `PersistedWallet` through `DerefMut` bypasses the gate.
     pub fn is_recovering(&self) -> bool {
         chain_data_source::is_recovering(&self.wallet)
     }
 
     /// Refuses while [`Self::is_recovering`], for every use that hands out an address or
-    /// selects coins.
+    /// selects coins, defensive steps excepted (see [`Self::is_recovering`]).
     ///
     /// # Errors
     /// [`WalletErrorKind::Recovering`] while the wallet is recovering.

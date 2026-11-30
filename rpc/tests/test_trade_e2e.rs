@@ -58,7 +58,7 @@ use tonic::codegen::InterceptedService;
 use tonic::transport::Channel;
 use tonic::{Code, Streaming};
 use wallet::bmp_wallet::{BMPWallet, WalletApi as _};
-use wallet::chain_data_source::ChainDataSource;
+use wallet::chain_data_source::{ChainDataSource, ScanSource};
 use wallet::password::Password;
 use wallet::persisted::DBStorage;
 use wallet::protocol_wallet_api::ProtocolWalletApi as _;
@@ -381,7 +381,7 @@ impl Drop for Musigd {
 impl Daemon {
     async fn start<S>(wallet_service: Arc<BMPWalletServiceImpl<S>>) -> anyhow::Result<Self>
     where
-        S: ChainDataSource + Send + Sync + 'static,
+        S: ChainDataSource + ScanSource + Send + Sync + 'static,
     {
         Self::start_with(wallet_service, None).await
     }
@@ -392,7 +392,7 @@ impl Daemon {
         engine: Option<Arc<ChainEngine>>,
     ) -> anyhow::Result<Self>
     where
-        S: ChainDataSource + Send + Sync + 'static,
+        S: ChainDataSource + ScanSource + Send + Sync + 'static,
     {
         let sync = Arc::clone(&wallet_service).spawn_connection();
         let network = wallet_service.network();
@@ -521,7 +521,7 @@ impl Daemon {
         engine: Option<Arc<ChainEngine>>,
     ) -> anyhow::Result<Self>
     where
-        S: ChainDataSource + Send + Sync + 'static,
+        S: ChainDataSource + ScanSource + Send + Sync + 'static,
     {
         let broadcaster = BitcoinCoreChainApi::new(Arc::new(env.bitcoin_core_rpc_client()?));
         let service = BMPWalletServiceImpl::new(wallet_dir, Network::Regtest)
@@ -2089,6 +2089,111 @@ async fn a_cbf_wallet_follows_a_batch_of_101_blocks() -> anyhow::Result<()> {
     env.fund_address(&address, FUNDING)?;
     env.mine_blocks(101)?;
     wait_for("the payment in the batch to confirm", || {
+        let mut wallet = daemon.wallet.clone();
+        async move {
+            let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();
+            Ok((b.confirmed == 2 * FUNDING.to_sat()).then_some(()))
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+/// A compact block filter scanner whose scans wait to start while the test holds them, as behind
+/// a slow peer. The sync that holds the wallet for its whole run is not held.
+#[derive(Clone)]
+struct HeldScanner {
+    scanner: Arc<CBFScanner>,
+    held: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl HeldScanner {
+    fn new(scanner: CBFScanner) -> Self {
+        Self {
+            scanner: Arc::new(scanner),
+            held: Arc::new(tokio::sync::watch::Sender::new(false)),
+        }
+    }
+
+    fn hold(&self) {
+        self.held.send_replace(true);
+    }
+
+    fn release(&self) {
+        self.held.send_replace(false);
+    }
+
+    /// Whether a scan waits for the hold to end.
+    fn waited_on(&self) -> bool {
+        *self.held.borrow() && self.held.receiver_count() > 0
+    }
+}
+
+impl ChainDataSource for HeldScanner {
+    async fn sync(
+        &self,
+        wallets: Vec<&mut bdk_wallet::PersistedWallet<impl wallet::persisted::BMPWalletPersister>>,
+    ) -> Result<(), wallet::error::ChainDataSourceError> {
+        self.scanner.sync(wallets).await
+    }
+}
+
+impl ScanSource for HeldScanner {
+    async fn scan(
+        &self,
+        wallets: Vec<&mut bdk_wallet::Wallet>,
+    ) -> (
+        Vec<Vec<bdk_wallet::Update>>,
+        Result<(), wallet::error::ChainDataSourceError>,
+    ) {
+        let mut held = self.held.subscribe();
+        // The sender lives as long as `self`, so the wait cannot fail.
+        let _ = held.wait_for(|held| !held).await;
+        drop(held);
+        self.scanner.scan(wallets).await
+    }
+}
+
+/// While the wallet's scan waits, as behind a slow peer, wallet calls and a trade step go
+/// through: the scan holds no wallet. Once the scan goes on, it finds a payment mined meanwhile.
+/// Before the scan ran without the wallet, each call waited for the whole sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wallet_calls_and_a_trade_step_go_through_while_a_cbf_wallet_scan_waits()
+-> anyhow::Result<()> {
+    let _watchdog = watchdog();
+    let mut env = TestEnv::node_only()?;
+    let dir = tempfile::tempdir()?;
+    let peer = env.p2p_socket_addr().context("bitcoind has no P2P port")?;
+    let source = HeldScanner::new(CBFScanner::from_hostnames(&[peer.to_string()])?);
+    let mut daemon = Daemon::start_on(&env, source.clone(), dir.path(), None).await?;
+    daemon.open_wallet().await?;
+    let address = daemon.new_address().await?;
+    env.fund_address(&address, FUNDING)?;
+    env.mine_block()?;
+    wait_for_free_balance(&mut daemon, FUNDING).await?;
+
+    source.hold();
+    wait_for("a scan to wait for the hold", || {
+        let waited_on = source.waited_on();
+        async move { Ok(waited_on.then_some(())) }
+    })
+    .await?;
+    let calls = async {
+        let address = daemon.new_address().await?;
+        daemon.balance().await?;
+        daemon
+            .musig
+            .init_trade(init_request(SETUP_ID, Role::SellerAsMaker))
+            .await?;
+        anyhow::Ok(address)
+    };
+    let address = tokio::time::timeout(Duration::from_secs(5), calls)
+        .await
+        .context("a call waited for the scan")??;
+    env.fund_address(&address, FUNDING)?;
+    env.mine_block()?;
+    source.release();
+    wait_for("the payment mined during the scan to confirm", || {
         let mut wallet = daemon.wallet.clone();
         async move {
             let b = wallet.get_balance(GetBalanceRequest {}).await?.into_inner();

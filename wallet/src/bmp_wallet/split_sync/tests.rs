@@ -15,10 +15,12 @@ use bdk_wallet::{KeychainKind, Update, Wallet};
 use chain::WalletScan;
 use secp::Scalar;
 
-use super::{RECENT_CHECKPOINTS, StaleSync, SyncApplied, watch_only_copy};
+use super::{RECENT_CHECKPOINTS, SCAN_LOOKAHEAD, StaleSync, SyncApplied, watch_only_copy};
 use crate::bmp_wallet::{BMPWallet, ImportedKey, LOOKAHEAD, RESTORE_LOOKAHEAD, WalletApi as _};
-use crate::chain_data_source::{ScanPass, ScanSource, scan_recorded};
+use crate::chain_data_source::{ScanPass, ScanSource, is_recovering, scan_recorded};
+use crate::cpfp::{CpfpError, CpfpFunding, CpfpRequest};
 use crate::error::{ChainDataSourceError, Result, WalletErrorKind};
+use crate::protocol_wallet_api::ProtocolWalletApi as _;
 use crate::test_utils::{MemDbHandle, capture_log, test_password};
 
 const EXTERNAL: KeychainKind = KeychainKind::External;
@@ -209,7 +211,9 @@ async fn a_watch_only_copy_holds_what_a_scan_reads_of_the_wallet() -> anyhow::Re
     assert_eq!(id(&copy), id(&wallet));
     assert_eq!(copy.network(), wallet.network());
     let index = (copy.spk_index(), wallet.spk_index());
-    assert_eq!(index.0.lookahead(), index.1.lookahead());
+    // Wider than the wallet's own, above genesis: see
+    // `a_copy_above_genesis_watches_a_margin_past_the_wallets_lookahead`.
+    assert_eq!(index.0.lookahead(), SCAN_LOOKAHEAD);
     assert_eq!(
         index.0.last_revealed_indices(),
         index.1.last_revealed_indices()
@@ -653,6 +657,77 @@ async fn an_address_revealed_during_the_scan_past_its_watch_makes_the_scan_stale
     Ok(())
 }
 
+/// Above genesis the copy watches `SCAN_LOOKAHEAD` scripts past the last revealed index, more
+/// than the wallet's own lookahead, so that it takes that many reveals during one scan (a
+/// counterparty that starts and aborts trade setups reserves addresses) to make the scan stale.
+/// A payment it finds past the wallet's own lookahead applies, and reveals its index.
+#[tokio::test]
+async fn a_copy_above_genesis_watches_a_margin_past_the_wallets_lookahead() -> anyhow::Result<()> {
+    const INTERNAL: KeychainKind = KeychainKind::Internal;
+    const STALE: SyncApplied = SyncApplied::Stale(StaleSync::RevealedPastScan);
+    const BEFORE: u32 = 5;
+    const { assert!(SCAN_LOOKAHEAD > LOOKAHEAD) };
+    for (keychain, revealed, expected) in [
+        (EXTERNAL, BEFORE + SCAN_LOOKAHEAD - 1, SyncApplied::Applied),
+        (EXTERNAL, BEFORE + SCAN_LOOKAHEAD, STALE),
+        (INTERNAL, BEFORE + SCAN_LOOKAHEAD - 1, SyncApplied::Applied),
+        (INTERNAL, BEFORE + SCAN_LOOKAHEAD, STALE),
+    ] {
+        let case = format!("{keychain:?} {revealed} during");
+        let (_mem, mut wallet, _) = funded_wallet().await?;
+        for kind in [EXTERNAL, INTERNAL] {
+            let _ = wallet.wallet.reveal_addresses_to(kind, BEFORE).count();
+        }
+        let scan = wallet.prepare_sync()?;
+        let _ = wallet
+            .wallet
+            .reveal_addresses_to(keychain, revealed)
+            .count();
+
+        let update = confirming(&wallet, block(2, 2), &[], &[]);
+        let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
+        assert_eq!(wallet.apply_sync(scanned)?, expected, "{case}");
+    }
+
+    let (_mem, mut wallet, _) = funded_wallet().await?;
+    let _ = wallet.wallet.reveal_addresses_to(EXTERNAL, BEFORE).count();
+    let past_own = BEFORE + LOOKAHEAD + 10;
+    let payment = paying(funding(2), &[address(&wallet, past_own)]);
+    let update = confirming(&wallet, block(2, 2), &[&payment], &[(EXTERNAL, past_own)]);
+    let applied = sync_with(&mut wallet, Passes::one(vec![(0, update)])).await?;
+    assert_eq!(applied, SyncApplied::Applied);
+    assert_eq!(wallet.derivation_index(EXTERNAL), Some(past_own));
+    assert_eq!(wallet.balance(), Amount::ONE_BTC * 2);
+    Ok(())
+}
+
+/// The recovery loop decides by `is_recovering`, which reads the lookahead, so the margin of a
+/// copy must not make a copy recovering whose wallet is not: at genesis a copy keeps its
+/// wallet's lookahead.
+#[tokio::test]
+async fn a_copy_is_recovering_exactly_when_its_wallet_is() -> anyhow::Result<()> {
+    let (mem, new) = new_wallet()?;
+    let (_restored_mem, restored) = restored_wallet()?;
+    let reopened = reopen(&mem)?;
+    let (_funded_mem, funded, _) = funded_wallet().await?;
+    let (_recovered_mem, mut recovered) = restored_wallet()?;
+    let update = confirming(&recovered, block(1, 1), &[], &[]);
+    let applied = sync_with(&mut recovered, Passes::one(vec![(0, update)])).await?;
+    assert_eq!(applied, SyncApplied::Applied);
+    for (case, wallet, expected) in [
+        ("new", &new, false),
+        ("restored", &restored, true),
+        ("new, reopened before its first sync", &reopened, true),
+        ("synced", &funded, false),
+        ("restored, recovered", &recovered, false),
+    ] {
+        let (copy, _) = watch_only_copy(wallet)?;
+        assert_eq!(wallet.is_recovering(), expected, "{case}");
+        assert_eq!(is_recovering(&copy), expected, "{case}: the copy");
+    }
+    Ok(())
+}
+
 /// A scan prepared on a wallet that was closed meanwhile (as after a password change of unknown
 /// outcome) never applies to the wallet opened next, even one of the same seed words: there it
 /// would move a restore's chain off genesis and end its recovery before it ran.
@@ -831,6 +906,124 @@ async fn a_restore_is_recovering_until_its_recovery_scan_is_applied() -> anyhow:
 
     let (_mem, new) = new_wallet()?;
     assert!(!new.is_recovering());
+    Ok(())
+}
+
+/// While a restore recovers, every use that hands out an address or selects coins refuses with
+/// `Recovering`, inside the wallet, so that a caller that forgets to check fails closed: the
+/// receive and change addresses, a trade's reserved address and key, a trade's funding, a payment
+/// and the drain of imported coins. None of them reveals an index or reserves one. Once the
+/// recovery scan is applied, they work.
+#[tokio::test]
+async fn a_recovering_wallet_hands_out_no_address_and_selects_no_coin() -> anyhow::Result<()> {
+    let (_mem, mut restored) = restored_wallet()?;
+    let somewhere = restored.peek_address(EXTERNAL, 900).address;
+    let refusals: [(&str, Result<()>); 7] = [
+        ("receive address", restored.get_new_address().map(drop)),
+        ("change address", restored.get_change_address().map(drop)),
+        ("trade address", restored.new_address().map(drop)),
+        ("trade key", restored.new_internal_key().map(drop)),
+        (
+            "trade funding",
+            restored
+                .create_psbt(
+                    vec![(somewhere.script_pubkey(), Amount::from_sat(10_000))],
+                    bdk_wallet::bitcoin::FeeRate::from_sat_per_vb_u32(2),
+                )
+                .map(drop),
+        ),
+        (
+            "payment",
+            restored
+                .send_to_address(
+                    &somewhere,
+                    Amount::from_sat(10_000),
+                    bdk_wallet::bitcoin::FeeRate::from_sat_per_vb_u32(2),
+                )
+                .map(drop),
+        ),
+        (
+            "drain of imported coins",
+            restored
+                .drain_imported_balance(bdk_wallet::bitcoin::FeeRate::from_sat_per_vb_u32(2))
+                .map(drop),
+        ),
+    ];
+    for (case, refused) in refusals {
+        assert!(
+            matches!(refused, Err(WalletErrorKind::Recovering)),
+            "{case}: {refused:?}"
+        );
+    }
+    assert_eq!(restored.derivation_index(EXTERNAL), None);
+    assert_eq!(restored.derivation_index(KeychainKind::Internal), None);
+    assert_eq!(restored.reserved_addresses(), []);
+
+    let update = confirming(&restored, block(1, 1), &[], &[]);
+    let applied = sync_with(&mut restored, Passes::one(vec![(0, update)])).await?;
+    assert_eq!(applied, SyncApplied::Applied);
+    assert_eq!(restored.get_new_address()?.index, 0);
+    restored.new_address()?;
+    Ok(())
+}
+
+/// A defensive step is never refused, also while a restore recovers. A Swap Tx child funded by
+/// the parent's own output alone is built, with internal index 0 as its change: the accepted cost
+/// is reuse of that one change address, as a later restore must still find the change. An anchor
+/// child, which needs a confirmed coin besides the anchor, fails at coin selection before it
+/// reveals anything.
+#[tokio::test]
+async fn a_recovering_wallet_builds_a_swap_tx_child_and_reveals_nothing_for_an_anchor_child()
+-> anyhow::Result<()> {
+    const INTERNAL: KeychainKind = KeychainKind::Internal;
+    let (_mem, mut restored) = restored_wallet()?;
+    assert!(restored.is_recovering());
+    let parent_paying = |script: ScriptBuf, value: u64| {
+        spending(
+            funding(7),
+            &[
+                (foreign(), Amount::from_sat(50_000)),
+                (script, Amount::from_sat(value)),
+            ],
+        )
+    };
+    let request = |parent| CpfpRequest {
+        parent,
+        own_vout: 1,
+        parent_fee: Amount::from_sat(250),
+        target: bdk_wallet::bitcoin::FeeRate::from_sat_per_kwu(2_500),
+        funding: CpfpFunding::WalletCoins,
+        max_package_fee: Amount::MAX_MONEY,
+        replaces: None,
+    };
+
+    let anchor = parent_paying(address(&restored, 3), 330);
+    let refused = restored.build_cpfp_child(&request(&anchor));
+    assert!(
+        matches!(
+            refused,
+            Err(WalletErrorKind::Cpfp(CpfpError::Unfunded { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        restored.derivation_index(INTERNAL),
+        None,
+        "nothing revealed"
+    );
+
+    let swap = parent_paying(address(&restored, 2), 100_000);
+    let child = restored.build_cpfp_child(&request(&swap))?;
+    let change = restored.peek_address(INTERNAL, 0).script_pubkey();
+    assert_eq!(
+        child
+            .output
+            .iter()
+            .map(|o| &o.script_pubkey)
+            .collect::<Vec<_>>(),
+        [&change]
+    );
+    assert_eq!(restored.derivation_index(INTERNAL), Some(0));
     Ok(())
 }
 

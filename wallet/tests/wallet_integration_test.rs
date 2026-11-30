@@ -1143,10 +1143,10 @@ async fn a_split_sync_finds_a_spend_with_no_change() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A sync scan watches the revealed scripts plus the lookahead, and reaches further only with
-/// the blocks it applies: of two payments, to the index just past its reach in one block and to
-/// the last index it watches in the next block, it finds the second only, as the block that
-/// brings the first index into reach comes after the block that paid it.
+/// A sync scan of a wallet at genesis watches the revealed scripts plus the wallet's lookahead,
+/// and reaches further only with the blocks it applies: of two payments, to the index just past its
+/// reach in one block and to the last index it watches in the next block, it finds the second only,
+/// as the block that brings the first index into reach comes after the block that paid it.
 #[tokio::test]
 async fn a_split_sync_watches_the_lookahead_past_the_revealed_index() -> anyhow::Result<()> {
     let mut env = TestEnv::new()?;
@@ -1173,6 +1173,42 @@ async fn a_split_sync_watches_the_lookahead_past_the_revealed_index() -> anyhow:
     assert_eq!(
         wallet.derivation_index(KeychainKind::External),
         Some(last_watched)
+    );
+    Ok(())
+}
+
+/// Above genesis a sync scan watches more than the wallet's own lookahead past the revealed
+/// index, so that addresses revealed during a long scan rarely make it stale: a payment just past
+/// what a held sync watches is found by the split sync, and reveals its index.
+#[tokio::test]
+async fn a_split_sync_above_genesis_finds_a_payment_past_the_wallets_lookahead()
+-> anyhow::Result<()> {
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let mut wallet = BMPWallet::new(
+        env.new_temp_path().into(),
+        &test_password(),
+        Network::Regtest,
+    )?;
+    split_sync(&mut wallet, &cbf(&env), "to the tip").await?;
+    anyhow::ensure!(wallet.latest_checkpoint().height() > 0, "above genesis");
+    let revealed = 5;
+    let _ = wallet
+        .reveal_addresses_to(KeychainKind::External, revealed)
+        .count();
+    let past_own = revealed + wallet.spk_index().lookahead() + 10;
+    let amount = Amount::from_sat(100_000);
+    let address = wallet
+        .peek_address(KeychainKind::External, past_own)
+        .address;
+    env.fund_address(&address, amount)?;
+    env.mine_blocks(1)?;
+
+    split_sync(&mut wallet, &cbf(&env), "past the lookahead").await?;
+    assert_eq!(wallet.balance(), amount);
+    assert_eq!(
+        wallet.derivation_index(KeychainKind::External),
+        Some(past_own)
     );
     Ok(())
 }

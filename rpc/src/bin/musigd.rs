@@ -83,11 +83,13 @@ struct Cli {
     #[arg(long, default_value = "regtest")]
     wallet_network: Network,
 
-    /// Peer (host:port) for compact-block-filter syncing of the BMP wallet. Repeatable. With no
-    /// peer given the wallet does not sync, but every non-chain operation still works. A sync
-    /// dials these peers only and fails once it has lost all of them, and the next poll starts
-    /// it over; name two or more for a wallet restore, whose scan may take hours. A second peer
-    /// is a failover only, not a cross-check: the sync trusts whichever peer serves it.
+    /// Peer (host:port) for compact-block-filter syncing of the BMP wallet. Repeatable. Needed
+    /// with --wallet-dir on every network but regtest. With no peer the wallet does not sync: it
+    /// sees no funds, and a wallet that has not synced hands out no address and makes no payment
+    /// after a restart, nor a restored one at all. A sync dials these peers only and fails once
+    /// it has lost all of them, and the next poll starts it over; name two or more for a wallet
+    /// restore, whose scan may take hours. A second peer is a failover only, not a cross-check:
+    /// the sync trusts whichever peer serves it.
     #[arg(long = "wallet-peer")]
     wallet_peers: Vec<String>,
 
@@ -172,6 +174,21 @@ fn check_node(wallet: Network, node: NodeChain) -> Result<(), Failure> {
              every block from the oldest open trade's start height, so it needs an unpruned node \
              (prune=0)",
         ));
+    }
+    Ok(())
+}
+
+/// Without a `--wallet-peer` the BMP wallet has no chain data source, so it never syncs: it sees
+/// no funds, and a wallet that has not synced yet, reloaded at a restart or restored, hands out no
+/// address and makes no payment for good. Only regtest, a developer's network, runs so, with a
+/// warning.
+fn check_wallet_source(has_wallet: bool, has_peers: bool, network: Network) -> Result<(), Failure> {
+    if has_wallet && !has_peers && !matches!(network, Network::Regtest) {
+        return Err(Failure::config(format!(
+            "--wallet-dir on {network} needs a --wallet-peer: without one the wallet never syncs, \
+             sees no funds, and after a restart or a restore hands out no address and makes no \
+             payment (--chain-watch watches the trades only)"
+        )));
     }
     Ok(())
 }
@@ -394,6 +411,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
         );
     }
     let peers = CBFScanner::from_hostnames(&cli.wallet_peers).map_err(Failure::config)?;
+    check_wallet_source(
+        cli.wallet_dir.is_some(),
+        !peers.peers.is_empty(),
+        cli.wallet_network,
+    )?;
 
     lifecycle::block_on_bounded(
         serve(cli, &data_dir, owner, auth, peers),
@@ -545,7 +567,11 @@ fn bmp_wallet(
         }
 
         if peers.peers.is_empty() {
-            warn!("No --wallet-peer given: the BMP wallet will not sync with the chain.");
+            warn!(
+                "No --wallet-peer given: the BMP wallet will not sync with the chain, so a wallet \
+                 that has not synced hands out no address and makes no payment after a restart, \
+                 nor a restored one at all. Start musigd with --wallet-peer to sync it."
+            );
         } else {
             info!(
                 peer_count = peers.peers.len(),
@@ -730,6 +756,19 @@ mod tests {
                 .contains("on signet, the wallet on regtest"),
             "{other}"
         );
+    }
+
+    #[test]
+    fn a_wallet_without_a_peer_is_a_config_error_off_regtest() {
+        use Network::{Bitcoin, Regtest, Signet, Testnet, Testnet4};
+        for network in [Signet, Testnet, Testnet4, Bitcoin] {
+            let failure = check_wallet_source(true, false, network).expect_err("no peer");
+            assert_eq!(failure.exit_code(), exit_code::CONFIG);
+            assert!(failure.to_string().contains("--wallet-peer"), "{failure}");
+            assert!(check_wallet_source(true, true, network).is_ok());
+            assert!(check_wallet_source(false, false, network).is_ok());
+        }
+        assert!(check_wallet_source(true, false, Regtest).is_ok());
     }
 
     #[test]

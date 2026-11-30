@@ -247,6 +247,37 @@ fn musigd_refuses_partial_credentials_and_unknown_options_with_exit_78() {
     }
 }
 
+/// Off regtest a wallet without a `--wallet-peer` never syncs, so musigd does not start, with
+/// `--chain-watch` too: the node then watches the trades, not the wallet.
+#[test]
+fn musigd_refuses_a_wallet_without_a_peer_off_regtest_with_exit_78() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet_dir = dir.path().join("wallet");
+    let wallet_dir = wallet_dir.to_str().unwrap();
+    for extra in [&[][..], &["--chain-watch"]] {
+        let args = [
+            &["--wallet-dir", wallet_dir, "--wallet-network", "signet"][..],
+            extra,
+        ]
+        .concat();
+        let mut command = musigd(&dir.path().join("data"), &args);
+        command.stderr(Stdio::piped());
+        let mut child = Running(command.spawn().unwrap());
+        let status = wait_for_exit(&mut child.0, START_TIMEOUT).expect("exits");
+        assert_eq!(status.code(), Some(exit_code::CONFIG.into()), "{args:?}");
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(stderr.contains("--wallet-peer"), "{args:?}: {stderr}");
+        assert!(!dir.path().join("data").join(COOKIE_FILE).exists());
+    }
+}
+
 /// INV-0009-26 in managed mode: bisq2 is the daemon's parent and passes its own pid. Killing the
 /// parent with SIGKILL reparents the daemon, which then exits cleanly within 5 s.
 #[cfg(unix)]

@@ -93,7 +93,7 @@ RPC, which carries the wallet password. Before that, `IsWalletReady` tells a cli
 wallet database exists in the directory (`exists`) and whether it has been opened (`open`), so it can tell whether
 `OpenOrCreateWallet` would open its wallet or create a new, empty one. The wallet syncs over Compact Block Filters
 from the peers given with `--wallet-peer <host:port>` (repeatable), re-syncing every `--wallet-poll-secs` seconds;
-with no peer it does not sync, but all non-chain operations still work. `--wallet-network` selects the network (default `regtest`). Transactions are
+a `--wallet-peer` is required with `--wallet-dir` on every network but regtest (musigd exits with 78 without one). With no peer, on regtest, the wallet does not sync: it sees no funds, and a wallet that has not synced hands out no address and makes no payment after a restart, nor a restored one at all (`ILLEGAL_STATE`, naming `--wallet-peer`). `--wallet-network` selects the network (default `regtest`). Transactions are
 broadcast via the Bitcoin Core RPC connection above; on regtest with a `--wallet-peer` and no `--chain-watch`, a tx the node did not judge (it is down, still starting up, or refuses the credentials) goes to the peers instead.
 
 #### Chain engine

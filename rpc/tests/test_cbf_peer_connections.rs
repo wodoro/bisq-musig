@@ -746,13 +746,17 @@ async fn a_wallet_sync_whose_peer_stops_answering_fails_and_the_next_one_succeed
     no_inbound_peers(&env).await
 }
 
-/// T3 (b), the wallet lock: a sync whose peer stopped answering holds the wallet lock, so a call
-/// that needs the wallet, as the chain driver's tick and trade calls do, waits for it; but no
-/// longer than the sync's stall timeout, after which the sync fails and releases the lock. A
-/// sync that keeps making progress holds it for as long as it runs (ADR-0005 Open point 13).
+/// T3 (b), the wallet: a sync whose peer stopped answering holds the wallet only to copy what its
+/// scan reads and to apply what it found, not during the scan, so a call that needs the wallet, as
+/// the chain driver's tick and trade calls do, does not wait for the stalled scan. The scan still
+/// ends at its stall timeout: the next sync dials the peer again before `bip157`'s response
+/// timeout could have ended it, and once the peer answers again a sync finds a payment mined
+/// while it was frozen. Before the scan ran without the wallet, the call waited for the stall.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_waits_for_a_stalled_sync_only_up_to_its_stall_timeout() -> Result<()> {
+async fn a_call_takes_the_wallet_during_a_stalled_scan_which_ends_at_its_stall_timeout()
+-> Result<()> {
     const STALL: Duration = Duration::from_secs(3);
+    const POLL_PERIOD: Duration = Duration::from_millis(200);
     let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::node_only()?;
     env.mine_blocks(101)?;
@@ -761,7 +765,7 @@ async fn a_call_waits_for_a_stalled_sync_only_up_to_its_stall_timeout() -> Resul
     let service = Arc::new(
         BMPWalletServiceImpl::new(dir.path(), Network::Regtest)
             .with_chain_data_source(scanner.with_stall_timeout(STALL))
-            .with_poll_period(Duration::from_millis(200)),
+            .with_poll_period(POLL_PERIOD),
     );
     service.open_or_create_wallet("Regtest-Passw0rd").await?;
     let sync = Arc::clone(&service).spawn_connection();
@@ -770,9 +774,13 @@ async fn a_call_waits_for_a_stalled_sync_only_up_to_its_stall_timeout() -> Resul
         ensure!(Instant::now() < deadline, "the first sync did not end");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let address = service.unused_address().await?.address;
 
-    // A new block, so that the next sync asks for its filter header and the proxy freezes.
+    // A payment in a new block, so that the next sync asks for its filter header and the proxy
+    // freezes, the connection open, and holds every new one until it is reset.
     proxy.on_command("getcfheaders", Mode::Frozen);
+    let amount = Amount::from_sat(100_000);
+    env.fund_address(&address, amount)?;
     env.mine_block()?;
     while proxy.trigger_pending() {
         ensure!(
@@ -782,27 +790,52 @@ async fn a_call_waits_for_a_stalled_sync_only_up_to_its_stall_timeout() -> Resul
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let frozen = proxy.fired_at().context("the proxy froze")?;
+    let dials = proxy.accepted();
     let asked = Instant::now();
     service.full_balance().await?;
     let waited = asked.elapsed();
     // From the frozen request, not from the end of the polling above, which may lag it under
-    // load: the stall timeout and the response timeout both count from about that moment.
+    // load: the stall timeout counts from about that moment.
     let since_frozen = frozen.elapsed();
     eprintln!(
-        "a wallet call waited {waited:?} for a sync whose peer stopped answering \
+        "a wallet call waited {waited:?} during a scan whose peer stopped answering \
          {since_frozen:?} before"
     );
-    // Below the response timeout, which would end the sync if the stall timeout did not, with
-    // the half second of `bip157`'s peer loop.
-    let ended_by_the_stall = PEER_RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(500));
     ensure!(
-        waited >= Duration::from_secs(1) && since_frozen < ended_by_the_stall,
-        "the call waited {waited:?}, {since_frozen:?} after the peer froze, for a sync with a \
-         stall timeout of {STALL:?}"
+        since_frozen < STALL,
+        "the call returned {since_frozen:?} after the peer froze, when a scan with a stall \
+         timeout of {STALL:?} may have ended"
+    );
+    ensure!(
+        waited < Duration::from_secs(1),
+        "the call waited {waited:?} for a scan whose peer stopped answering"
     );
 
-    sync.abort();
+    while proxy.accepted() == dials {
+        ensure!(Instant::now() < deadline, "no sync dialed after the stall");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let redialed = frozen.elapsed();
+    eprintln!("the next sync dialed {redialed:?} after the peer froze");
+    // Below the response timeout, which would end the scan if the stall timeout did not, with the
+    // half second of `bip157`'s peer loop, plus the wait for the next poll.
+    let ended_by_the_stall =
+        PEER_RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(500)) + POLL_PERIOD;
+    ensure!(
+        redialed >= STALL && redialed < ended_by_the_stall,
+        "the next sync dialed {redialed:?} after the peer froze, for a scan with a stall timeout \
+         of {STALL:?}"
+    );
+
     proxy.reset();
+    while service.full_balance().await?.confirmed != amount {
+        ensure!(
+            Instant::now() < deadline,
+            "no sync found the payment once the peer answered again"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sync.abort();
     no_relayed_connections(&proxy).await?;
     no_inbound_peers(&env).await
 }

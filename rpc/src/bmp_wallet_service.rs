@@ -11,8 +11,9 @@
 //!   `wallet.proto`, with the divergences from it listed at the top of that file.
 //!
 //! Unlike `WalletServiceImpl`, which drives a `bdk_bitcoind_rpc` emitter, this service syncs by
-//! periodically calling [`WalletApi::sync_all`] against a [`ChainDataSource`] (compact block
-//! filters by default), which is how `BMPWallet` is designed to see the chain.
+//! periodically copying the wallet, scanning the copy through a [`ScanSource`] (compact block
+//! filters by default) and applying the result, and falls back to [`WalletApi::sync_all`] against
+//! the same source after stale results (see `sync_once`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,8 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 // Leading `::` disambiguates the `wallet` *crate* from this crate's own `wallet` module.
-use ::wallet::bmp_wallet::{BMPWallet, WalletApi as _};
-use ::wallet::chain_data_source::ChainDataSource;
+use ::wallet::bmp_wallet::{BMPWallet, StaleSync, SyncApplied, WalletApi as _};
+use ::wallet::chain_data_source::{ChainDataSource, ScanSource};
 use ::wallet::error::WalletErrorKind;
 use ::wallet::password::{InvalidPassword, Password, WeakPassword};
 use ::wallet::wallet_info::{PubAddressInfo, TxInfo, TxOutputInfo, UtxoInfo};
@@ -37,7 +38,7 @@ use futures_util::future;
 use futures_util::never::Never;
 use futures_util::stream::{self, BoxStream, StreamExt as _};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, watch};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard, watch};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, Duration, MissedTickBehavior};
 use tonic::{Request, Response, Result, Status};
@@ -96,6 +97,17 @@ pub struct WalletNotOpen;
 #[derive(Debug, Error)]
 #[error("the wallet stayed busy with another operation for {} s; the payment was not made", .0.as_secs())]
 pub struct SendWaitExpired(Duration);
+
+/// A wallet that is recovering ([`WalletErrorKind::Recovering`]: a restore, or a wallet reloaded
+/// before its first sync) in a service with no chain data source, which no sync will ever
+/// recover. Reported to gRPC clients as `ILLEGAL_STATE`, not applied and permanent, unlike the
+/// retryable `DAEMON_NOT_READY` of a wallet whose sync is still to come.
+#[derive(Debug, Error)]
+#[error(
+    "this wallet has not synced since it was restored or reloaded, and this daemon has no chain \
+     source to sync it from; start musigd with --wallet-peer"
+)]
+pub struct NoChainSource;
 
 /// The seed words of a restore are not a valid BIP39 mnemonic. The message names the problem
 /// (an unknown word by position, the word count, the checksum), never a word. Reported to gRPC
@@ -187,7 +199,9 @@ type WalletStateCell = (u64, Option<Arc<WalletState>>);
 pub trait BmpWalletService {
     /// Whether the wallet is open and, if a chain data source is configured, has completed at
     /// least one sync. A wallet that a password change closed is not ready until it is opened
-    /// again.
+    /// again. With no chain data source a wallet is ready once open, even one that refuses
+    /// addresses and payments for good, as a restore that never recovers, with the permanent
+    /// [`NoChainSource`] (see [`BMPWalletServiceImpl::new`]).
     fn is_ready(&self) -> bool;
 
     /// Whether a wallet database exists in the wallet directory, open or not, so a client can
@@ -256,6 +270,10 @@ pub trait BmpWalletService {
     /// This routes through the gap-capped [`BMPWallet::next_address`], so a click-happy client
     /// cycles through the existing unused addresses once the gap limit is reached instead of
     /// growing it without bound. Either way a different address is returned on every call.
+    /// Refused while a restore recovers ([`WalletErrorKind::Recovering`], `DAEMON_NOT_READY`),
+    /// as a restore that has not seen its history would hand out index 0, which the original
+    /// wallet may have used; with no chain data source, which would recover it, for good
+    /// ([`NoChainSource`]).
     async fn unused_address(&self) -> anyhow::Result<PubAddressInfo>;
 
     async fn wallet_addresses(&self) -> anyhow::Result<Vec<PubAddressInfo>>;
@@ -321,13 +339,14 @@ pub trait BmpWalletService {
 /// because [`ChainDataSource::sync`] is generic over the persister and so isn't object safe;
 /// callers that don't want syncing at all can leave it unset (see [`Self::new`]).
 pub struct BMPWalletServiceImpl<S> {
-    /// Async mutex, because [`WalletApi::sync_all`] is an `async fn` taking `&mut self` and so
-    /// must be awaited while the lock is held. `None` until `OpenOrCreateWallet` has been
-    /// called.
+    /// Async mutex, because a held [`WalletApi::sync_all`] is an `async fn` taking `&mut self`
+    /// and so must be awaited while the lock is held; shared, so that a sync's copy and apply run
+    /// on a blocking thread with the wallet held (see [`Self::sync_once`]). `None` until
+    /// `OpenOrCreateWallet` has been called.
     ///
     /// NOTE: to avoid deadlocks, acquire this before `tx_confidence_map`, never the other way
     /// round — the same ordering `WalletServiceImpl` uses.
-    wallet: AsyncMutex<Option<BMPWallet>>,
+    wallet: Arc<AsyncMutex<Option<BMPWallet>>>,
     /// Directory holding (or to hold) the wallet database.
     wallet_dir: PathBuf,
     network: Network,
@@ -342,9 +361,9 @@ pub struct BMPWalletServiceImpl<S> {
     /// A sync that runs while the lock is released does not undo a payment:
     /// `record_unconfirmed_tx` put it into the wallet's tx graph first, and a sync merges into
     /// the graph rather than replacing it, so its coins count as spent unless a sync reports the
-    /// tx evicted. Acquire before `wallet`.
-    // TODO(RW-13): The sync itself still runs under the wallet lock; a test that a sync during a
-    //  broadcast leaves the payment's coins spent is still to be written.
+    /// tx evicted. Acquire before `wallet`. A sync holds the wallet only to copy what its scan
+    /// reads and to apply what it found, not during the scan, except for the held sync that
+    /// follows stale results (see [`Self::sync_once`]).
     tx_operation: AsyncMutex<()>,
     /// How many `send_to_address` calls started to wait for `tx_operation`, for tests that need
     /// a handler parked there.
@@ -364,6 +383,15 @@ pub struct BMPWalletServiceImpl<S> {
     poll_period: Duration,
     /// [`SEND_WAIT_LIMIT`], shorter in tests.
     send_wait_limit: Duration,
+    /// How many sync results in a row were stale, thrown away as the open wallet changed during
+    /// their scan. A scan of another wallet (`OtherWallet`, one closed since) does not count, as
+    /// it says nothing about the open one and comes only from a local reopen. Reset by every
+    /// outcome of a sync other than a stale result, when the held sync starts, and when a wallet
+    /// is opened.
+    stale_in_a_row: AtomicU32,
+    /// Why the last counted stale result was stale, for the info line of the held sync, such as
+    /// `RevealedPastScan`, which a counterparty can induce. Never held across an await.
+    last_stale: Mutex<Option<StaleSync>>,
     /// Feeds [`BmpWalletService::wallet_events`]. Acquire after `wallet`.
     events: watch::Sender<WalletStateCell>,
     /// The trade store key of the open wallet, or why it could not be derived; `None` while no
@@ -384,11 +412,16 @@ fn require_open(guard: &mut Option<BMPWallet>) -> anyhow::Result<&mut BMPWallet>
 impl<S> BMPWalletServiceImpl<S> {
     /// Creates the service with no wallet open yet; `OpenOrCreateWallet` supplies the password
     /// and opens (or creates) the wallet in `wallet_dir`. Without a chain data source the
-    /// wallet never syncs: it still serves addresses, seed words and password changes, but will
-    /// not see any funds.
+    /// wallet never syncs: it still serves seed words and password changes, but will not see any
+    /// funds, and it hands out addresses only in the session that created it. Reloaded, a wallet
+    /// that never synced is taken for a restore whose recovery has not run
+    /// ([`BMPWallet::is_recovering`]), and refuses addresses and payments, as does a restore,
+    /// while the service reports it ready. No sync will ever recover it, so the refusal is the
+    /// permanent [`NoChainSource`], which names `--wallet-peer`, not the retryable
+    /// `DAEMON_NOT_READY` of a wallet whose sync is still to come. musigd runs so on regtest only.
     pub fn new(wallet_dir: impl Into<PathBuf>, network: Network) -> Self {
         Self {
-            wallet: AsyncMutex::new(None),
+            wallet: Arc::new(AsyncMutex::new(None)),
             wallet_dir: wallet_dir.into(),
             network,
             tx_confidence_map: Mutex::new(ObservableHashMap::new()),
@@ -402,6 +435,8 @@ impl<S> BMPWalletServiceImpl<S> {
             tip_height: AtomicU32::new(0),
             poll_period: DEFAULT_POLL_PERIOD,
             send_wait_limit: SEND_WAIT_LIMIT,
+            stale_in_a_row: AtomicU32::new(0),
+            last_stale: Mutex::new(None),
             events: watch::Sender::new((0, None)),
             store_key: Mutex::new(None),
         }
@@ -471,6 +506,10 @@ impl<S> BMPWalletServiceImpl<S> {
         // be derived stays a failure of the trade store, not a wallet that is not open.
         *self.store_key() = Some(wallet.trade_store_key().map_err(|e| format!("{e:#}")));
         *guard = Some(wallet);
+        // Stale results counted before this wallet was opened do not count against it; a scan
+        // of the wallet before that ends after this is stale for another wallet, which no count
+        // takes.
+        self.stale_in_a_row.store(0, Ordering::Release);
         self.open.store(true, Ordering::Release);
 
         // With no chain data source there is nothing to sync, so the wallet is ready as soon as
@@ -486,6 +525,15 @@ impl<S> BMPWalletServiceImpl<S> {
         self.store_key
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `error`, or [`NoChainSource`] for a recovering wallet that only a sync could recover.
+    fn unrecoverable(&self, error: WalletErrorKind) -> anyhow::Error {
+        if matches!(error, WalletErrorKind::Recovering) && self.chain_data_source.is_none() {
+            NoChainSource.into()
+        } else {
+            error.into()
+        }
     }
 
     /// Brings the confidence map and the event stream up to date with `wallet`, after anything
@@ -532,28 +580,207 @@ impl<S> BMPWalletServiceImpl<S> {
     }
 }
 
-impl<S: ChainDataSource + Sync> BMPWalletServiceImpl<S> {
+/// How many stale sync results in a row make the next sync hold the wallet for its whole run.
+const STALE_SYNCS_BEFORE_HELD: u32 = 2;
+
+/// How a sync in three steps ended, short of an error.
+enum SplitSync {
+    NoWallet,
+    Applied,
+    /// The wallet changed during the scan in a way the scan did not see, so nothing was applied.
+    /// `error` is a failed scan's, read before the apply, which returns it only when it applies.
+    Stale {
+        reason: StaleSync,
+        error: Option<anyhow::Error>,
+    },
+}
+
+impl<S> BMPWalletServiceImpl<S> {
+    /// Runs `work` on the open wallet on a blocking thread, with the wallet held, and returns the
+    /// still held wallet, when it was taken, and the result; `None` if no wallet is open. The copy
+    /// of a restored wallet takes about a second in a debug build, too long for a runtime worker.
+    /// The thread comes first and the wallet second, as for a trade step (`lock_by`), so the
+    /// wallet is never held while waiting for a thread of a pool that calls waiting for the wallet
+    /// may fill. If the caller is dropped once the thread runs, `work` still runs when the wallet
+    /// is free and finishes, and the wallet is released after it; an apply then still saves, but
+    /// the caller does not bring the tip and the observers up to date, which lag until the next
+    /// applied sync (musigd drops a sync only at shutdown). A panic in `work` goes on in the
+    /// caller, as one in a held sync does: it is a bug, not a failed sync to log and retry on a
+    /// wallet it may have left half applied, and it ends the sync task, on which musigd stops. The
+    /// wallet is released while the panic unwinds, so a call that waits for it still gets it, as
+    /// the panic left it in memory, until musigd stops; stopping the sync only keeps it from going
+    /// on with that wallet. Such a call that saves the wallet also saves what a panic in an apply
+    /// left staged: the whole updates of some of the scan's wallets, possibly without the outputs
+    /// of imported coins copied to the main wallet. That is safe, as each wallet resumes from its
+    /// own checkpoint and the next applied sync copies those outputs again.
+    async fn on_blocking_thread<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut BMPWallet) -> T + Send + 'static,
+    ) -> anyhow::Result<Option<(OwnedMutexGuard<Option<BMPWallet>>, Instant, T)>> {
+        let wallet = Arc::clone(&self.wallet);
+        let joined = task::spawn_blocking(move || {
+            let mut guard = wallet.blocking_lock_owned();
+            let taken = Instant::now();
+            let output = guard.as_mut().map(work);
+            (guard, taken, output)
+        })
+        .await;
+        let (guard, taken, output) = match joined {
+            Ok(done) => done,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(output.map(|output| (guard, taken, output)))
+    }
+
+    /// Brings the tip and the observers up to date with `wallet` after a sync applied to it.
+    fn synced(&self, wallet: &BMPWallet) {
+        // Before the confidence map, so that no observer sees a confirmation above the tip.
+        self.tip_height
+            .store(wallet.latest_checkpoint().height(), Ordering::Release);
+        self.refresh(wallet);
+    }
+}
+
+impl<S: ChainDataSource + ScanSource + Sync> BMPWalletServiceImpl<S> {
     /// Syncs the wallet once, returning whether there was an open wallet to sync at all.
-    async fn sync_once(&self, chain_data_source: &S) -> anyhow::Result<bool> {
+    ///
+    /// The scan runs without the wallet: it is held only to copy what the scan reads
+    /// ([`BMPWallet::prepare_sync`]) and to apply what it found ([`BMPWallet::apply_sync`]). A
+    /// result that the wallet outgrew during its scan (another wallet opened, an address
+    /// revealed past what the scan watched) is stale and thrown away, and the sync scans again at
+    /// once. After [`STALE_SYNCS_BEFORE_HELD`] stale results of the open wallet in a row (a scan
+    /// of a wallet closed since does not count), the sync is one [`WalletApi::sync_all`] that
+    /// holds the wallet for its whole run: nothing can make it stale, so the tip advances however
+    /// often stale results are induced, at the cost of today's long hold. Any other outcome, that
+    /// held sync's included, ends the run of stale results. A failed scan whose result is stale
+    /// too counts as any stale result and ends the sync with the scan's error, for the sync loop
+    /// to log and count.
+    ///
+    /// Must not run concurrently with itself, as it reads and resets the count of stale results
+    /// in separate steps; only the one sync loop of [`Self::connect`] calls it.
+    async fn sync_once(&self, source: &S) -> anyhow::Result<bool> {
+        loop {
+            let stale = self.stale_in_a_row.load(Ordering::Acquire);
+            if stale >= STALE_SYNCS_BEFORE_HELD {
+                // Once, whatever its outcome: a held sync that fails must not hold every sync
+                // after it until one succeeds.
+                self.stale_in_a_row.store(0, Ordering::Release);
+                let last = *self
+                    .last_stale
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                return self.held_sync(source, stale, last).await;
+            }
+            match self.split_sync(source).await {
+                Ok(SplitSync::Stale { reason, error }) => {
+                    let stale_in_a_row = if reason == StaleSync::OtherWallet {
+                        self.stale_in_a_row.load(Ordering::Acquire)
+                    } else {
+                        *self
+                            .last_stale
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(reason);
+                        self.stale_in_a_row.fetch_add(1, Ordering::AcqRel) + 1
+                    };
+                    debug!(?reason, stale_in_a_row, "A sync result was stale.");
+                    if let Some(error) = error {
+                        return Err(error);
+                    }
+                }
+                ended => {
+                    self.stale_in_a_row.store(0, Ordering::Release);
+                    return ended.map(|ended| matches!(ended, SplitSync::Applied));
+                }
+            }
+        }
+    }
+
+    /// A sync in three steps: copy with the wallet held, scan without it, apply with it held.
+    /// The held times count from when the wallet was taken, not from the wait for it.
+    async fn split_sync(&self, source: &S) -> anyhow::Result<SplitSync> {
+        let Some((guard, taken, scan)) = self.on_blocking_thread(|w| w.prepare_sync()).await?
+        else {
+            return Ok(SplitSync::NoWallet);
+        };
+        drop(guard);
+        let prepare_ms = taken.elapsed().as_millis();
+        let scan = scan?;
+
+        let start = Instant::now();
+        let scanned = scan.scan(source).await;
+        let scan_ms = start.elapsed().as_millis();
+        let scan_error = scanned
+            .error()
+            .map(|e| anyhow::anyhow!("the sync scan failed: {e}"));
+
+        let Some((guard, taken, applied)) =
+            self.on_blocking_thread(|w| w.apply_sync(scanned)).await?
+        else {
+            return Ok(SplitSync::NoWallet);
+        };
+        let ended = match applied {
+            Ok(SyncApplied::Stale(reason)) => Ok(SplitSync::Stale {
+                reason,
+                error: scan_error,
+            }),
+            // Applied, or a variant added later, which `apply_sync` returns only after applying.
+            Ok(_) => {
+                if let Some(wallet) = guard.as_ref() {
+                    self.synced(wallet);
+                }
+                Ok(SplitSync::Applied)
+            }
+            Err(e) => Err(e.into()),
+        };
+        drop(guard);
+        let apply_ms = taken.elapsed().as_millis();
+        let stale = match &ended {
+            Ok(SplitSync::Stale { reason, .. }) => Some(*reason),
+            _ => None,
+        };
+        debug!(
+            held_ms = prepare_ms + apply_ms,
+            prepare_ms,
+            apply_ms,
+            scan_ms,
+            ok = ended.is_ok(),
+            ?stale,
+            "A sync held the wallet."
+        );
+        ended
+    }
+
+    /// One [`WalletApi::sync_all`] with the wallet held for the whole run, after `stale` stale
+    /// results in a row, the last of them stale for `last`. Logged at info, so that a pattern of
+    /// induced stale results shows in a default run. Its apply runs on the runtime worker, as every
+    /// sync did before the split, as the scan and the apply of `sync_all` are not separate steps.
+    async fn held_sync(
+        &self,
+        source: &S,
+        stale: u32,
+        last: Option<StaleSync>,
+    ) -> anyhow::Result<bool> {
         let mut guard = self.wallet.lock().await;
         let Some(wallet) = guard.as_mut() else {
             return Ok(false);
         };
+        info!(
+            stale_in_a_row = stale,
+            last_reason = ?last,
+            "Sync results were stale {stale} times in a row; syncing with the wallet held."
+        );
         let start = Instant::now();
-        let synced = wallet.sync_all(chain_data_source).await;
+        let synced = wallet.sync_all(source).await;
         let held_ms = start.elapsed().as_millis();
-        debug!(held_ms, ok = synced.is_ok(), "A sync held the wallet.");
+        debug!(held_ms, ok = synced.is_ok(), "A held sync held the wallet.");
         synced?;
-        // Before the confidence map, so that no observer sees a confirmation above the tip.
-        self.tip_height
-            .store(wallet.latest_checkpoint().height(), Ordering::Release);
-
-        self.refresh(wallet);
+        self.synced(wallet);
         Ok(true)
     }
 }
 
-impl<S: ChainDataSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
+impl<S: ChainDataSource + ScanSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
     /// Periodically re-syncs the wallet through its [`ChainDataSource`], mirroring what
     /// [`crate::wallet::WalletService::connect`] does for the bitcoind-backed wallet without
     /// this type having to implement that trait.
@@ -568,7 +795,8 @@ impl<S: ChainDataSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
     /// A failed sync is logged and retried, never returned: the chain source failing for a while
     /// (e.g. a peer dropping out mid-scan) must not freeze the wallet, and with it every trade's
     /// confirmation stream, until musigd restarts. Until the first sync succeeds, the wait before
-    /// a retry doubles up to the poll period.
+    /// a retry doubles up to the poll period. A panic in a sync is not a failed sync: it ends this
+    /// task.
     ///
     /// # Errors
     /// Never returns.
@@ -784,7 +1012,10 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
 
     async fn unused_address(&self) -> anyhow::Result<PubAddressInfo> {
         let mut guard = self.wallet.lock().await;
-        let address = require_open(&mut guard)?.get_new_address()?.address;
+        let address = require_open(&mut guard)?
+            .get_new_address()
+            .map_err(|e| self.unrecoverable(e))?
+            .address;
         Ok(PubAddressInfo { address })
     }
 
@@ -837,8 +1068,9 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             // it.
             let address = address.require_network(wallet.network())?;
 
-            let tx =
-                wallet.send_to_address(&address, amount, fee_rate.unwrap_or(DEFAULT_FEE_RATE))?;
+            let tx = wallet
+                .send_to_address(&address, amount, fee_rate.unwrap_or(DEFAULT_FEE_RATE))
+                .map_err(|e| self.unrecoverable(e))?;
             self.refresh(wallet);
             tx
         };
@@ -1512,6 +1744,8 @@ fn wallet_failure(error: &anyhow::Error) -> (DaemonError, Option<Txid>) {
         DaemonError::new(Reason::WeakPassword, e.to_string())
     } else if let Some(e) = error.downcast_ref::<SendWaitExpired>() {
         DaemonError::new(Reason::DaemonNotReady, e.to_string())
+    } else if let Some(e) = error.downcast_ref::<NoChainSource>() {
+        DaemonError::new(Reason::IllegalState, e.to_string())
     } else if let Some(e) = error.downcast_ref::<InvalidSeedWords>() {
         // What is wrong with the words (a position, the count, the checksum), never a word.
         DaemonError::new(Reason::InvalidRequest, format!("{e}: {}", e.0)).with_field("seedWords")
@@ -1876,6 +2110,8 @@ impl From<TxInfo> for bmp_wallet::Transaction {
 
 #[cfg(test)]
 mod tests {
+    mod split_sync;
+
     use std::collections::VecDeque;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1906,6 +2142,22 @@ mod tests {
             _persister: Vec<&mut PersistedWallet<impl wallet::persisted::BMPWalletPersister>>,
         ) -> Result<(), ChainDataSourceError> {
             Ok(())
+        }
+    }
+
+    impl ScanSource for NoopChainDataSource {
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "the ScanSource trait requires an async method"
+        )]
+        async fn scan(
+            &self,
+            wallets: Vec<&mut bdk_wallet::Wallet>,
+        ) -> (
+            Vec<Vec<bdk_wallet::Update>>,
+            Result<(), ChainDataSourceError>,
+        ) {
+            (wallets.iter().map(|_| Vec::new()).collect(), Ok(()))
         }
     }
 
@@ -2293,7 +2545,57 @@ mod tests {
             reopened.seed_words(PASSWORD).await.unwrap().join(" "),
             seed_phrase
         );
-        assert!(reopened.unused_address().await.is_ok());
+        // Recreated from the seed, it is a restore whose recovery has not run, which hands out
+        // no address, and with no chain data source never will.
+        let refused = reopened.unused_address().await.unwrap_err();
+        assert_eq!(
+            reason_and_outcome(&refused),
+            (Reason::IllegalState, error::Outcome::NotAppliedPermanent)
+        );
+    }
+
+    /// Without a chain data source no sync recovers a wallet that has not synced, reloaded or
+    /// restored, so `GetUnusedAddress` and `SendToAddress` refuse it as not applied and permanent,
+    /// with a text that names `--wallet-peer`. With a source the refusal stays retryable
+    /// (`a_restore_whose_first_sync_failed_hands_out_no_address_until_a_sync_recovers_it`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wallet_that_no_sync_can_recover_refuses_addresses_and_payments_for_good() {
+        let (dir, created) = open_service().await;
+        let words = created.seed_words(PASSWORD).await.unwrap();
+        drop(created);
+        let reloaded =
+            BMPWalletServiceImpl::<NoopChainDataSource>::new(dir.path(), Network::Regtest)
+                .with_broadcaster(Arc::new(UnreachableBroadcaster));
+        reloaded.open_or_create_wallet(PASSWORD).await.unwrap();
+        let (_restored_dir, restored) = service();
+        let restored = restored.with_broadcaster(Arc::new(UnreachableBroadcaster));
+        restored.restore_wallet(&words, PASSWORD).await.unwrap();
+
+        for (what, service) in [("reloaded", &reloaded), ("restored", &restored)] {
+            assert!(service.is_ready(), "{what}");
+            let address = service.unused_address().await.unwrap_err();
+            let payment = service
+                .send_to_address(
+                    PASSWORD,
+                    REGTEST_ADDRESS.parse().unwrap(),
+                    Amount::from_sat(1_000),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            for refused in [address, payment] {
+                assert_eq!(
+                    reason_and_outcome(&refused),
+                    (Reason::IllegalState, error::Outcome::NotAppliedPermanent),
+                    "{what}: {refused:#}"
+                );
+                let status = status_from(&refused);
+                assert!(
+                    status.message().contains("--wallet-peer"),
+                    "{what}: {status}"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2767,12 +3069,16 @@ mod tests {
         let words = original.seed_words(PASSWORD).await.unwrap();
         let first_address = original.unused_address().await.unwrap();
 
-        let (_dir, service) = service();
+        let chain = split_sync::TestChain::new();
+        chain.mine();
+        let (_dir, service) = split_sync::chain_service(&chain);
         service.restore_wallet(&words, NEW_PASSWORD).await.unwrap();
 
         assert!(service.is_open());
         assert!(service.wallet_exists().unwrap());
         assert_eq!(service.seed_words(NEW_PASSWORD).await.unwrap(), words);
+        // An address only once the recovery scan is applied.
+        service.sync_once(&chain).await.unwrap();
         assert_eq!(service.unused_address().await.unwrap(), first_address);
         // The restored wallet is the wallet of the directory now: it opens with its password.
         service.open_or_create_wallet(NEW_PASSWORD).await.unwrap();
@@ -2806,10 +3112,13 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let (_dir, service) = service();
+        let chain = split_sync::TestChain::new();
+        chain.mine();
+        let (_dir, service) = split_sync::chain_service(&chain);
         service.restore_wallet(&typed, NEW_PASSWORD).await.unwrap();
 
         assert_eq!(service.seed_words(NEW_PASSWORD).await.unwrap(), words);
+        service.sync_once(&chain).await.unwrap();
         assert_eq!(
             service.unused_address().await.unwrap(),
             original.unused_address().await.unwrap()
@@ -2960,6 +3269,46 @@ mod tests {
             err.downcast_ref::<ParseError>().is_some(),
             "expected a network mismatch, got: {err}"
         );
+    }
+
+    /// A sync step takes a blocking thread before the wallet, as a trade step does (`lock_by`),
+    /// so a blocking pool full of calls that wait for the wallet never waits on a step that
+    /// holds the wallet and waits for a thread.
+    #[test]
+    fn a_sync_step_takes_the_wallet_only_once_it_has_a_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_dir, service) = service();
+        let service = Arc::new(service);
+        runtime.block_on(async {
+            // Takes the one blocking thread, and waits for the wallet once the step is pending.
+            let (go, wait) = mpsc::channel::<()>();
+            let wallet = Arc::clone(&service.wallet);
+            let call = task::spawn_blocking(move || {
+                wait.recv().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if wallet.try_lock().is_ok() {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                false
+            });
+            let step = tokio::spawn({
+                let service = Arc::clone(&service);
+                async move { service.on_blocking_thread(|_| ()).await.map(|_| ()) }
+            });
+            for _ in 0..10 {
+                task::yield_now().await;
+            }
+            go.send(()).unwrap();
+            assert!(call.await.unwrap(), "the waiting call got the wallet");
+            step.await.unwrap().unwrap();
+        });
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3285,6 +3634,12 @@ mod tests {
                 None,
             ),
             (
+                NoChainSource.into(),
+                Reason::IllegalState,
+                O::NotAppliedPermanent,
+                None,
+            ),
+            (
                 address_error.into(),
                 Reason::InvalidRequest,
                 O::NotAppliedPermanent,
@@ -3455,6 +3810,46 @@ mod tests {
 
     struct FundingChainDataSource;
 
+    impl FundingChainDataSource {
+        /// An unconfirmed payment to the first address of `hd_wallet`, with its chain brought to
+        /// block 1 as a sync brings a wallet to the tip: reloaded at genesis, it would be taken
+        /// for a restore whose recovery has not run.
+        fn update(hd_wallet: &bdk_wallet::Wallet) -> bdk_wallet::Update {
+            use bdk_wallet::KeychainKind;
+            use bdk_wallet::bitcoin::absolute::LockTime;
+            use bdk_wallet::bitcoin::transaction::Version;
+            use bdk_wallet::bitcoin::{OutPoint, TxIn, TxOut};
+
+            let script_pubkey = hd_wallet
+                .peek_address(KeychainKind::External, 0)
+                .script_pubkey();
+            let funding = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::from_byte_array([9; 32]), 0),
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey,
+                }],
+            };
+            let mut update = bdk_wallet::Update::default();
+            update
+                .tx_update
+                .seen_ats
+                .insert((funding.compute_txid(), 1_000));
+            update.tx_update.txs.push(Arc::new(funding));
+            let tip = bdk_wallet::chain::BlockId {
+                height: 1,
+                hash: bdk_wallet::bitcoin::BlockHash::from_byte_array([1; 32]),
+            };
+            update.chain = Some(hd_wallet.latest_checkpoint().insert(tip));
+            update
+        }
+    }
+
     impl ChainDataSource for FundingChainDataSource {
         #[expect(
             clippy::unused_async_trait_impl,
@@ -3464,30 +3859,37 @@ mod tests {
             &self,
             persister: Vec<&mut PersistedWallet<impl wallet::persisted::BMPWalletPersister>>,
         ) -> Result<(), ChainDataSourceError> {
-            use bdk_wallet::KeychainKind;
-            use bdk_wallet::bitcoin::absolute::LockTime;
-            use bdk_wallet::bitcoin::transaction::Version;
-            use bdk_wallet::bitcoin::{OutPoint, TxIn, TxOut};
-
             if let Some(hd_wallet) = persister.into_iter().next() {
-                let script_pubkey = hd_wallet
-                    .peek_address(KeychainKind::External, 0)
-                    .script_pubkey();
-                let funding = Transaction {
-                    version: Version::TWO,
-                    lock_time: LockTime::ZERO,
-                    input: vec![TxIn {
-                        previous_output: OutPoint::new(Txid::from_byte_array([9; 32]), 0),
-                        ..Default::default()
-                    }],
-                    output: vec![TxOut {
-                        value: Amount::from_sat(100_000),
-                        script_pubkey,
-                    }],
-                };
-                hd_wallet.apply_unconfirmed_txs([(funding, 1_000)]);
+                let update = Self::update(hd_wallet);
+                hd_wallet.apply_update(update)?;
             }
             Ok(())
+        }
+    }
+
+    impl ScanSource for FundingChainDataSource {
+        #[expect(
+            clippy::unused_async_trait_impl,
+            reason = "the ScanSource trait requires an async method"
+        )]
+        async fn scan(
+            &self,
+            wallets: Vec<&mut bdk_wallet::Wallet>,
+        ) -> (
+            Vec<Vec<bdk_wallet::Update>>,
+            Result<(), ChainDataSourceError>,
+        ) {
+            let mut applied: Vec<_> = wallets.iter().map(|_| Vec::new()).collect();
+            if let (Some(hd_wallet), Some(updates)) =
+                (wallets.into_iter().next(), applied.first_mut())
+            {
+                let update = Self::update(hd_wallet);
+                if let Err(e) = hd_wallet.apply_update(update.clone()) {
+                    return (applied, Err(e.into()));
+                }
+                updates.push(update);
+            }
+            (applied, Ok(()))
         }
     }
 

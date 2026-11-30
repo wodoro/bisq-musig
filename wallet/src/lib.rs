@@ -38,7 +38,7 @@ mod tests {
     use bdk_wallet::rusqlite::Connection;
     use bdk_wallet::signer::SignerError;
     use bdk_wallet::template::{Bip86, DescriptorTemplate as _};
-    use bdk_wallet::test_utils::{ReceiveTo, receive_output_to_address};
+    use bdk_wallet::test_utils::{ReceiveTo, insert_checkpoint, receive_output_to_address};
     use bdk_wallet::{AddressInfo, KeychainKind, SignOptions};
     use bmp_tracing::tracing;
     use rand::RngCore as _;
@@ -238,15 +238,15 @@ mod tests {
     #[test]
     fn the_pre_fix_rule_gives_a_pre_fix_wallet_and_a_bip39_restore_does_not() -> anyhow::Result<()>
     {
-        let (_mem_storage, mut wallet) = pre_fix_wallet()?;
+        let (_mem_storage, wallet) = pre_fix_wallet()?;
         let mnemonic = wallet.get_seed_phrase(&test_password())?;
         assert_eq!(mnemonic.to_string(), PRE_FIX_WORDS);
 
         let (external, internal) = pre_fix_descriptors(Network::Regtest, &mnemonic)?;
         assert_eq!(wallet.public_descriptor(KeychainKind::External), &external);
         assert_eq!(wallet.public_descriptor(KeychainKind::Internal), &internal);
-        let first = wallet.get_new_address()?;
-        assert_eq!(first.index, 0);
+        // Loaded before any sync, so taken for a restore that hands out no address yet.
+        let first = wallet.peek_address(KeychainKind::External, 0);
         let old_rule_address = external.at_derivation_index(0)?.address(Network::Regtest)?;
         assert_eq!(first.address, old_rule_address);
 
@@ -268,13 +268,16 @@ mod tests {
         );
 
         let restore_storage = MemDbHandle::new()?;
-        let mut restored = BMPWallet::restore(
+        let restored = BMPWallet::restore(
             restore_storage.store.clone(),
             &mnemonic,
             &test_password(),
             Network::Regtest,
         )?;
-        assert_eq!(restored.get_new_address()?.address, new_rule_address);
+        assert_eq!(
+            restored.peek_address(KeychainKind::External, 0).address,
+            new_rule_address
+        );
         Ok(())
     }
 
@@ -561,7 +564,13 @@ mod tests {
         assert!(errors(&log).is_empty(), "{log:#?}");
         assert_eq!(seed_row_warnings(&log), 0, "{log:#?}");
         assert_eq!(wallet.balance(), Amount::ZERO);
-        wallet.get_new_address()?;
+        // Loaded before any sync: a restore to the wallet, which reveals its addresses only after
+        // the recovery scan.
+        assert!(matches!(
+            wallet.get_new_address(),
+            Err(WalletErrorKind::Recovering)
+        ));
+        wallet.peek_address(KeychainKind::External, 0);
         Ok(())
     }
 
@@ -702,7 +711,6 @@ mod tests {
                 Network::Regtest,
             )?;
             assert_eq!(wallet.imported_keys().len(), 0);
-            stored_balance = wallet.balance();
             stored_seed = wallet.get_seed_phrase(&test_password()).unwrap();
             last_generated_addr = wallet.get_new_address()?;
 
@@ -718,6 +726,17 @@ mod tests {
                     confirmation_time: 2,
                 }),
             );
+            // Synced to the block of the payment, so that the reload is no restore.
+            insert_checkpoint(
+                &mut wallet,
+                BlockId {
+                    height: 2,
+                    hash: BlockHash::all_zeros(),
+                },
+            );
+            // With the payment confirmed in the wallet's chain, so that the reload shows it too.
+            stored_balance = wallet.balance();
+            assert_eq!(stored_balance, Amount::ONE_BTC * 2);
 
             wallet.persist()?;
         }
@@ -761,8 +780,17 @@ mod tests {
             wallet.get_seed_phrase(&test_password())?.to_string(),
             seed_phrase
         );
+        // Recreated from the seed, it is a restore that hands out no address before its recovery
+        // scan: its first address shows the descriptor.
+        assert!(matches!(
+            wallet.get_new_address(),
+            Err(WalletErrorKind::Recovering)
+        ));
         assert_eq!(
-            wallet.get_new_address()?.address.address_type(),
+            wallet
+                .peek_address(KeychainKind::External, 0)
+                .address
+                .address_type(),
             Some(AddressType::P2tr)
         );
         Ok(())
@@ -789,14 +817,15 @@ mod tests {
         drop(db);
 
         // Only the seed is persisted, so loading takes the recovery path.
-        let mut wallet = BMPWallet::load_wallet(storage, Network::Bitcoin, &test_password())?;
+        let wallet = BMPWallet::load_wallet(storage, Network::Bitcoin, &test_password())?;
 
+        // A restore before its recovery scan hands out no address, so the first ones are peeked.
         assert_eq!(
-            wallet.get_new_address()?.address,
+            wallet.peek_address(KeychainKind::External, 0).address,
             Address::from_str(EXTERNAL_0)?.assume_checked()
         );
         assert_eq!(
-            wallet.get_change_address()?.address,
+            wallet.peek_address(KeychainKind::Internal, 0).address,
             Address::from_str(INTERNAL_0)?.assume_checked()
         );
         Ok(())
@@ -2376,6 +2405,7 @@ mod tests {
         let second = wallet.next_address(KeychainKind::External)?;
         assert_eq!((first.index, second.index), (0, 1));
 
+        synced_once(&mut wallet)?;
         let mut wallet = reload(&mem_storage, wallet)?;
         let third = wallet.next_address(KeychainKind::External)?;
         assert_eq!(third.index, 2, "after the restart, the turn goes on");
@@ -2957,6 +2987,7 @@ mod tests {
             Network::Regtest,
         )?;
         let reserved = wallet.new_address()?;
+        synced_once(&mut wallet)?;
         let mut wallet = reload(&mem_storage, wallet)?;
         assert_eq!(
             wallet
@@ -2991,6 +3022,7 @@ mod tests {
             !wallet.release_address(&first.script_pubkey())?,
             "released twice"
         );
+        synced_once(&mut wallet)?;
         let mut wallet = reload(&mem_storage, wallet)?;
         let again = [wallet.new_address()?, wallet.new_address()?];
         assert!(again.contains(&first));
@@ -3039,6 +3071,7 @@ mod tests {
         let key_path_script = ScriptBuf::new_p2tr(&Secp256k1::new(), key, None);
         assert!(!wallet.release_address(&key_path_script)?);
 
+        synced_once(&mut wallet)?;
         let mut wallet = reload(&mem_storage, wallet)?;
         assert!(!wallet.release_address(&key_path_script)?);
         let next = wallet.new_address()?;
@@ -3554,7 +3587,7 @@ mod tests {
         ) -> Result<(), crate::error::ChainDataSourceError> {
             for wallet in persister.into_iter().skip(1) {
                 let height = wallet.latest_checkpoint().height() + 5;
-                bdk_wallet::test_utils::insert_checkpoint(
+                insert_checkpoint(
                     wallet,
                     BlockId {
                         height,
@@ -4265,6 +4298,21 @@ mod tests {
     fn assert_gone(wallet: &BMPWallet, ids: &[Txid]) {
         let live = txid_set(wallet);
         assert!(ids.iter().all(|id| !live.contains(id)));
+    }
+
+    /// Moves the chain of `wallet` off genesis and saves it, as its first sync does. Reloaded, a
+    /// wallet still at genesis is taken for a restore whose recovery has not run, and hands out
+    /// no address.
+    fn synced_once(wallet: &mut BMPWallet) -> anyhow::Result<()> {
+        insert_checkpoint(
+            wallet,
+            BlockId {
+                height: 1,
+                hash: BlockHash::all_zeros(),
+            },
+        );
+        wallet.persist()?;
+        Ok(())
     }
 
     /// Drops `wallet` and loads it again from the same database.

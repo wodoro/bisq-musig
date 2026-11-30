@@ -391,7 +391,8 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         // An earlier change left its staged salt or closed the wallet; this one changed nothing.
         W::PasswordChangeUnfinished => Reason::IllegalState,
         // A restore whose recovery scan is not applied yet: the same request goes through once it
-        // is, without anything the client must change.
+        // is, without anything the client must change. Without a chain data source no scan comes,
+        // and the wallet service refuses it as `NoChainSource` instead.
         W::Recovering => Reason::DaemonNotReady,
         W::Miniscript(_)
         | W::KeyDerivation(_)
