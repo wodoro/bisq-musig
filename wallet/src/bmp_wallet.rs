@@ -2428,4 +2428,6 @@ mod rekey_tests;
 
 mod split_sync;
 
+#[doc(hidden)]
+pub use split_sync::RECENT_CHECKPOINTS;
 pub use split_sync::{ScannedSync, StaleSync, SyncApplied, SyncScan};

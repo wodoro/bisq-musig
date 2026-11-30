@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use bdk_kyoto::bip157::chain::{BlockHeaderChanges, ChainState};
 // `bip157` depends on Tokio with its timer and re-exports that Tokio, so the bounded waits
 // below need no Tokio feature of this crate's own.
-use bdk_kyoto::bip157::tokio::{sync::watch, time};
+use bdk_kyoto::bip157::tokio::{sync::watch, task::JoinHandle, time};
 use bdk_kyoto::bip157::{
     self, Builder, Event, EventReceiver, HashCheckpoint, Package, Requester, TrustedPeer,
 };
@@ -53,8 +53,8 @@ use crate::observe::{
     BlockRef, BoxFuture, BroadcastOutcome, Broadcaster, ChainSource, HeaderRef, Submission,
 };
 use crate::{
-    CBFScanner, ChainApi, ChainApiError, MAX_PEER_CONNECTION_TIME, NodeRuntime,
-    PEER_RESPONSE_TIMEOUT, WarningThrottles,
+    CBFScanner, ChainApi, ChainApiError, MAX_PEER_CONNECTION_TIME, NODE_SHUTDOWN_WAIT, NodeRuntime,
+    NodeSigns, PEER_RESPONSE_TIMEOUT, WarningThrottles,
 };
 
 /// How many filters below the synced tip are kept, besides those a scan still waits for. Older
@@ -68,6 +68,36 @@ pub const RELAY_WAIT: Duration = Duration::from_secs(15);
 /// How long a stopped node waits before it is started again, so that a peer that refuses every
 /// connection does not have one started on every call. Public for the tests that count restarts.
 pub const RESTART_PAUSE: Duration = Duration::from_secs(10);
+
+/// How long after a planned stop of the node ([`PlannedRestart`]) its reads fail with that error
+/// until the node started again has synced, before they fail as for any other stop. Long enough
+/// for a regtest node to sync again; short, as a peer can cause the stop by announcing no block
+/// for 30 minutes, and a read that fails so is no failed sync of the chain engine.
+pub const PLANNED_RESTART_GRACE: Duration = Duration::from_secs(60);
+
+/// A read while the node starts again after `bip157` dropped every peer, as their chain had no
+/// new tip for 30 minutes (`advance_state` in its `node.rs`), and so stopped with no named peer
+/// left: a planned restart, not a failure of the chain source, for [`PLANNED_RESTART_GRACE`].
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the compact block filter node starts again, as its peers announced no new block for 30 \
+     minutes"
+)]
+pub struct PlannedRestart;
+
+/// Whether `error` is a [`PlannedRestart`], or was caused by one.
+#[must_use]
+pub fn is_planned_restart(error: &ChainApiError) -> bool {
+    let ChainApiError::Backend(error) = error;
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&**error);
+    while let Some(error) = cause {
+        if error.is::<PlannedRestart>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
 
 /// How long a read of the node is waited for: a header, a block or the relay floor.
 pub const READ_WAIT: Duration = Duration::from_secs(30);
@@ -119,11 +149,7 @@ impl CbfConfig {
         Self {
             network,
             peers,
-            required_peers: if network == Network::Bitcoin {
-                MAINNET_QUORUM
-            } else {
-                1
-            },
+            required_peers: crate::required_peers(network),
             checkpoint: HashCheckpoint::from_genesis(network),
             filter_keep: FILTER_KEEP,
             relay_wait: RELAY_WAIT,
@@ -179,6 +205,16 @@ struct FilterCache {
     wanted_from: Option<u32>,
     rescan: Option<Rescan>,
     generation: u64,
+    /// When the node stopped after its stale-tip rule dropped its peers, until one started again
+    /// has synced.
+    planned_stop: Option<Instant>,
+    /// Whether the node of `generation` has stopped.
+    current_stopped: bool,
+    /// The height of the highest tip any node synced to. A restarted node syncs from its
+    /// checkpoint again, so peers could serve it a lower tip than before.
+    last_tip: Option<u32>,
+    /// [`Self::last_tip`] at the last stop that counted as planned.
+    planned_tip: Option<u32>,
 }
 
 impl FilterCache {
@@ -195,6 +231,7 @@ impl FilterCache {
         self.generation += 1;
         self.synced = None;
         self.rescan = None;
+        self.current_stopped = false;
         self.generation
     }
 
@@ -217,6 +254,8 @@ impl FilterCache {
         }
         debug!(height = tip.height, hash = %tip.hash, "Compact block filters synced.");
         self.synced = Some(tip);
+        self.last_tip = self.last_tip.max(Some(tip.height));
+        self.planned_stop = None;
         if let Some(rescan) = &mut self.rescan {
             if rescan.arrived {
                 self.rescan = None;
@@ -232,7 +271,41 @@ impl FilterCache {
     const fn stopped(&mut self, generation: u64) {
         if generation == self.generation {
             self.synced = None;
+            self.planned_stop = None;
+            self.current_stopped = true;
         }
+    }
+
+    /// The stop of the node of `generation`, at `at`, was planned. A read may have started the
+    /// node again since, so this also counts for the next node until it has synced, unless that
+    /// one stopped too: its stop was not planned. Nor does it count with no new tip since the
+    /// last stop that did: peers that withhold blocks would make every such stop planned, and a
+    /// gap of over an hour without a block, which two such stops at one tip take, comes about
+    /// once in 400 mainnet blocks. Returns whether and why not it counts.
+    fn planned_stop(&mut self, generation: u64, at: Instant) -> StaleStop {
+        let current = generation == self.generation;
+        let restarted = generation.saturating_add(1) == self.generation && !self.current_stopped;
+        let same_tip = self.planned_tip.is_some() && self.planned_tip == self.last_tip;
+        if self.synced.is_some() {
+            StaleStop::Synced
+        } else if !(current || restarted) {
+            StaleStop::Superseded
+        } else if same_tip {
+            StaleStop::SameTip
+        } else {
+            self.planned_stop = Some(at);
+            self.planned_tip = self.last_tip;
+            StaleStop::Planned
+        }
+    }
+
+    /// Whether at `now` nothing is synced as the node starts again after a planned stop, within
+    /// [`PLANNED_RESTART_GRACE`] of it.
+    fn restarting(&self, now: Instant) -> bool {
+        self.synced.is_none()
+            && self
+                .planned_stop
+                .is_some_and(|at| now.saturating_duration_since(at) < PLANNED_RESTART_GRACE)
     }
 
     /// Blocks left the best chain: their filters go, and nothing is synced until the node has
@@ -722,9 +795,14 @@ impl ChainSource for CbfChain {
     fn tip(&self) -> BoxFuture<'_, Result<BlockRef, ChainApiError>> {
         Box::pin(async move {
             self.0.node.ensure_running();
-            self.0
-                .synced()
-                .ok_or_else(|| backend_error("the compact block filter node has not synced yet"))
+            let cache = lock(&self.0.cache);
+            cache.synced.ok_or_else(|| {
+                if cache.restarting(Instant::now()) {
+                    ChainApiError::backend(PlannedRestart)
+                } else {
+                    backend_error("the compact block filter node has not synced yet")
+                }
+            })
         })
     }
 
@@ -856,28 +934,89 @@ impl Bip157Node {
                 return requester;
             }
         };
+        let signs = Arc::new(NodeSigns::default());
+        let forwarder = tokio::spawn(CBFScanner::traces(
+            info_rx,
+            warn_rx,
+            None,
+            Arc::clone(&self.warnings),
+            Arc::clone(&signs),
+        ));
         let cache = Arc::clone(&self.cache);
         tokio::spawn(async move {
             let stopped = match runtime.spawn(node.run()).await {
                 Ok(stopped) => stopped.map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
-            match stopped {
-                Ok(()) => info!("The compact block filter node stopped."),
-                Err(e) => warn!("The compact block filter node stopped: {e}"),
-            }
             drop(runtime);
+            let stopped_at = Instant::now();
             lock(&cache).stopped(generation);
+            // The node's channels are closed, so the forwarder ends once it has seen its last
+            // warnings.
+            let stale = is_planned_stop(&stopped, forwarder, &signs, NODE_SHUTDOWN_WAIT).await;
+            let stale_stop = note_stop(&cache, generation, stopped_at, stale);
+            match (stopped, stale_stop) {
+                (Ok(()), _) => info!("The compact block filter node stopped."),
+                (Err(e), Some(StaleStop::Planned)) => info!(
+                    "The compact block filter node stopped, as its peers announced no new block \
+                     for 30 minutes ({e}); it starts again at the next read."
+                ),
+                (Err(e), Some(StaleStop::Synced)) => info!(
+                    "The compact block filter node stopped, as its peers announced no new block \
+                     for 30 minutes ({e}); a node started again since has synced."
+                ),
+                (Err(e), Some(StaleStop::Superseded)) => warn!(
+                    "The compact block filter node stopped, as its peers announced no new block \
+                     for 30 minutes ({e}), after a newer node stopped: its reads fail as for any \
+                     stop."
+                ),
+                (Err(e), Some(StaleStop::SameTip)) => warn!(
+                    "The compact block filter node stopped, as its peers announced no new block \
+                     for 30 minutes ({e}), with no new block since the last such stop: its reads \
+                     fail as for any stop, as its peers may withhold blocks."
+                ),
+                (Err(e), None) => warn!("The compact block filter node stopped: {e}"),
+            }
         });
-        tokio::spawn(CBFScanner::traces(
-            info_rx,
-            warn_rx,
-            None,
-            Arc::clone(&self.warnings),
-        ));
         tokio::spawn(follow(event_rx, Arc::clone(&self.cache), generation));
         requester
     }
+}
+
+/// What [`FilterCache::planned_stop`] made of a stop after a stale-tip warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleStop {
+    /// It counts: within the grace, reads are no failed syncs.
+    Planned,
+    /// A newer node has synced since, so its reads succeed.
+    Synced,
+    /// A newer node stopped since, or the note is from two or more starts back.
+    Superseded,
+    /// No new tip since the last stop that counted.
+    SameTip,
+}
+
+/// How the cache takes the stop of the node of `generation` at `at`: as a stale-tip stop only
+/// if `stale` ([`is_planned_stop`]), and then as [`FilterCache::planned_stop`] decides.
+fn note_stop(
+    cache: &Mutex<FilterCache>,
+    generation: u64,
+    at: Instant,
+    stale: bool,
+) -> Option<StaleStop> {
+    stale.then(|| lock(cache).planned_stop(generation, at))
+}
+
+/// Whether the stop of a node that ended with `stopped` was planned: it failed after the node
+/// warned that its peers announced no new block for 30 minutes, as `signs` tell once
+/// `forwarder` has seen the node's last warnings within `wait`. A clean stop waits for nothing.
+async fn is_planned_stop<T, E>(
+    stopped: &Result<T, E>,
+    forwarder: JoinHandle<()>,
+    signs: &NodeSigns,
+    wait: Duration,
+) -> bool {
+    stopped.is_err() && time::timeout(wait, forwarder).await.is_ok() && signs.stale_tip()
 }
 
 /// Whether a node that was started `since_start` ago is to be started again: it stopped, and

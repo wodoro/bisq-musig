@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,14 +13,17 @@ use bdk_kyoto::bip157::tokio::task::{JoinError, JoinHandle};
 use bdk_kyoto::bip157::tokio::time;
 use bdk_kyoto::bip157::{Builder, Network};
 use bdk_kyoto::{
-    BuilderExt as _, HashCheckpoint, Info, Receiver, SyncConfig, TrustedPeer, Update, Warning,
+    BuilderExt as _, HashCheckpoint, Info, Receiver, Requester, SyncConfig, TrustedPeer, Update,
+    Warning,
 };
 use bdk_wallet::Wallet;
 use bdk_wallet::bitcoin::{Transaction, Txid};
-use bdk_wallet::chain::DescriptorId;
 use bdk_wallet::chain::spk_client::{FullScanRequest, FullScanResponse};
+use bdk_wallet::chain::{BlockId, DescriptorId};
 use thiserror::Error;
 use tokio::select;
+
+use crate::observe::BoxFuture;
 
 pub mod cbf;
 /// An in-memory chain for tests of this workspace's crates, not for production use. It ships in
@@ -35,12 +39,39 @@ pub enum SyncError {
     Build(#[from] bdk_kyoto::builder::BuilderError),
     #[error("compact-filter client stopped before producing updates: {0}")]
     Updates(#[from] bdk_kyoto::UpdateError),
+    /// The node refused its peers' headers and stopped, as when the sync starts at a checkpoint
+    /// that a reorganization deeper than the walk-back left on a stale branch.
+    #[error("compact-filter node refused the headers of its peers and stopped: {0}")]
+    HeadersRefused(bdk_kyoto::UpdateError),
     #[error("failed to start a runtime for the compact-filter client: {0}")]
     Runtime(std::io::Error),
     #[error("compact-filter client made no progress for {} s", .0.as_secs())]
     Stalled(Duration),
     #[error("compact-filter node did not end on the shutdown after the sync: {0}")]
     NotShutDown(#[from] NotShutDown),
+}
+
+/// The updates of a sync, grouped with the [`DescriptorId`] of each wallet's public, external
+/// descriptor.
+pub type Updates = BTreeMap<DescriptorId, Update>;
+
+/// What a [`CBFScanner::sync_cbf`] found.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct CbfScan {
+    pub updates: Updates,
+    /// `None` for updates up to the tip. Else the node stopped on its own after the updates,
+    /// and they end at the block of the cut.
+    pub cut: Option<Cut>,
+}
+
+/// Where the updates of a sync whose node stopped on its own end ([`cut_at_last_tx`]).
+#[derive(Debug)]
+pub struct Cut {
+    /// The highest block that holds a tx of the updates, up to which they are complete.
+    pub at: BlockId,
+    /// Why the updates above it are not kept.
+    pub why: NotShutDown,
 }
 
 /// Why the node of a sync did not end on the shutdown sent after its updates.
@@ -75,10 +106,10 @@ pub const PEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// whose tip has not changed for 30 minutes, counted from its start or its last new block,
 /// disconnects every peer (`advance_state` in `node.rs`, `THIRTY_MINS` in `network/mod.rs`, not
 /// configurable in 0.9.0) and, with no named peer left, stops with `NoReachablePeers`: the
-/// engine's node after a block gap of over 30 minutes, or after 30 idle minutes on regtest, and
-/// a long wallet scan whose filters are synced over 30 minutes after its last new block, which
-/// then fails fetching its blocks unless a named peer is left. A known limit, read from the
-/// source, not reproduced.
+/// engine's node after a block gap of over 30 minutes, or after 30 idle minutes on regtest, which
+/// it takes as a planned restart (`cbf::PlannedRestart`), and a long wallet scan whose filters are
+/// synced over 30 minutes after its last new block, which then fails fetching its blocks unless
+/// enough named peers are left. A known limit.
 ///
 /// Without a limit, a peer task that outlives its node keeps its connection until the peer closes
 /// it, so only the shutdown of the node's [`NodeRuntime`] ends it.
@@ -91,6 +122,23 @@ pub const MAX_PEER_CONNECTION_TIME: Duration = Duration::MAX;
 /// during which the wallet lock is held; a sync that keeps making progress has no total bound,
 /// as a recovery scan on mainnet may take hours.
 pub const SYNC_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The peers that must agree on every filter header before a `bip157` node uses a filter, the
+/// wallet's and the chain engine's: a quorum of [`cbf::MAINNET_QUORUM`] on mainnet, so that one
+/// lying peer cannot hide a block from the filters, and one on the test networks, where a user
+/// often has one node only.
+///
+/// The quorum peers are not spares. Past its header sync a node needs this many live peers, and a
+/// node that dials only the named peers stops once it lacks one and has no named peer left to
+/// dial: with exactly the quorum named, the loss of any one ends the node.
+#[must_use]
+pub fn required_peers(network: Network) -> u8 {
+    if network == Network::Bitcoin {
+        cbf::MAINNET_QUORUM
+    } else {
+        1
+    }
+}
 
 /// A Tokio runtime of its own for one `bip157` node, which is shut down when this is dropped.
 ///
@@ -143,6 +191,14 @@ pub enum PeerAddressError {
     MissingPort(String),
     #[error("peer {0:?} has no host")]
     MissingHost(String),
+    #[error("peer {0:?} has a ':' in its host: an IPv6 address goes in brackets, as [::1]:8333")]
+    ColonInHost(String),
+    #[error(
+        "peer {0:?} has a host that ends in a number, which a lookup reads as an IPv4 address in \
+         a short or non-decimal form: give an IPv4 address as four decimal numbers, as \
+         127.0.0.1:8333"
+    )]
+    NumericHost(String),
     #[error("peer {peer:?} has an invalid port: {source}")]
     InvalidPort {
         peer: String,
@@ -150,10 +206,39 @@ pub enum PeerAddressError {
     },
 }
 
-fn parse_peer(peer: &str) -> Result<TrustedPeer, PeerAddressError> {
+/// A peer as the scanner dials it: an IP address (an IPv4-mapped IPv6 one as its IPv4 address),
+/// `localhost` as the IPv4 loopback, or a host name in lower case, with a port. Two spellings of
+/// one address are equal; two names of one node are not, as only a lookup could tell.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum PeerAddress {
+    Ip(SocketAddr),
+    Host(String, u16),
+}
+
+impl PeerAddress {
+    /// Its IP address, none for a host name.
+    #[must_use]
+    pub const fn ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::Ip(addr) => Some(addr.ip()),
+            Self::Host(..) => None,
+        }
+    }
+}
+
+/// The address of `peer`, given as `host:port`.
+///
+/// # Errors
+/// If `peer` has no host or no valid port, a host with a colon that is no IPv6 address in
+/// brackets, or a host that ends in a number but is no IPv4 address in dotted decimal form.
+pub fn peer_address(peer: &str) -> Result<PeerAddress, PeerAddressError> {
     // IP literal with port (v4 or bracketed v6): no hostname handling needed
     if let Ok(addr) = peer.parse::<SocketAddr>() {
-        return Ok(TrustedPeer::from_socket_addr(addr));
+        return Ok(PeerAddress::Ip(SocketAddr::new(
+            addr.ip().to_canonical(),
+            addr.port(),
+        )));
     }
     let (host, port) = peer
         .rsplit_once(':')
@@ -167,10 +252,36 @@ fn parse_peer(peer: &str) -> Result<TrustedPeer, PeerAddressError> {
             peer: peer.to_owned(),
             source,
         })?;
+    if host.contains(':') {
+        return Err(PeerAddressError::ColonInHost(peer.to_owned()));
+    }
+    if ends_in_number(host) {
+        return Err(PeerAddressError::NumericHost(peer.to_owned()));
+    }
     Ok(if host.eq_ignore_ascii_case("localhost") {
-        TrustedPeer::from_socket_addr(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port))
+        PeerAddress::Ip(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port))
     } else {
-        TrustedPeer::from_hostname(host, port)
+        PeerAddress::Host(host.to_ascii_lowercase(), port)
+    })
+}
+
+/// Whether the last label of `host` is a number, decimal or `0x` hex, as in `127.1`,
+/// `2130706433` or `0x7f000001`. No host name ends so, as a top-level label is never numeric,
+/// while the system's lookup reads such a host as an IPv4 address that `SocketAddr` does not
+/// parse, so it would count apart from the address it is.
+fn ends_in_number(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or(host);
+    match last.strip_prefix("0x").or_else(|| last.strip_prefix("0X")) {
+        Some(hex) => hex.chars().all(|c| c.is_ascii_hexdigit()),
+        None => !last.is_empty() && last.chars().all(|c| c.is_ascii_digit()),
+    }
+}
+
+fn parse_peer(peer: &str) -> Result<TrustedPeer, PeerAddressError> {
+    Ok(match peer_address(peer)? {
+        PeerAddress::Ip(addr) => TrustedPeer::from_socket_addr(addr),
+        PeerAddress::Host(host, port) => TrustedPeer::from_hostname(host, port),
     })
 }
 
@@ -280,6 +391,66 @@ impl WarningThrottles {
     }
 }
 
+/// What the forwarder of a node's warnings and infos saw, so that the node's stop can be told
+/// apart.
+#[derive(Debug, Default)]
+pub(crate) struct NodeSigns {
+    headers_refused: AtomicBool,
+    headers_added: AtomicBool,
+    stale_tip: AtomicBool,
+}
+
+/// How `bip157` 0.9.0 words the warning of headers that connect to no header the node holds
+/// (`HeaderSyncError::FloatingHeaders`, warned in `handle_headers` in `node.rs` before the node
+/// bans their peer), as when the node starts at a checkpoint that a reorganization deeper than
+/// that left on a stale branch. Its other header errors (a batch that is no chain, bad work,
+/// times, bits, difficulty or checkpoint) are a peer's fault from any start, so they do not
+/// count. To check again at every upgrade of it.
+const HEADERS_REFUSED: &str = "Unexpected header syncing error: the peer sent us a chain that \
+                               does not connect to any header of ours.";
+
+impl NodeSigns {
+    fn note(&self, warning: &Warning) {
+        match warning {
+            Warning::UnexpectedSyncError { warning } if warning == HEADERS_REFUSED => {
+                self.headers_refused.store(true, Ordering::SeqCst);
+            }
+            Warning::PotentialStaleTip => self.stale_tip.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+    }
+
+    fn note_info(&self, info: &Info) {
+        if let Info::NewChainHeight(_) = info {
+            self.headers_added.store(true, Ordering::SeqCst);
+            // A new tip after a stale-tip warning: the node rode the disconnect out through
+            // peers it dialed again, so a later stop is not the one the warning announced. No new
+            // tip from before the warning can still be in flight, as the warning comes 30 minutes
+            // after the last one.
+            self.stale_tip.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the node dropped every peer for want of a new tip in 30 minutes, and has seen no
+    /// new tip since. A node that dialed its peers again and runs on with the same tip still
+    /// reads so until its next warning, at most 30 minutes later, so a stop for another reason
+    /// in that time still gets the restart grace.
+    pub(crate) fn stale_tip(&self) -> bool {
+        self.stale_tip.load(Ordering::SeqCst)
+    }
+
+    /// Whether the node refused a peer's headers as connecting to none of its own, and added
+    /// none to its chain (`Info::NewChainHeight`, which `bip157` 0.9.0 sends in `handle_headers`
+    /// only for headers that connect to its own, on its best chain or on a fork). A node that
+    /// added some started where the peers' chain runs, so a refusal before or after that is a
+    /// peer's fault, not a stale start, and a later stop for another reason is no refusal
+    /// either. Order-free, as infos and warnings come on two channels; a lost info only leaves
+    /// the refusal counted, as before.
+    pub(crate) fn headers_refused(&self) -> bool {
+        self.headers_refused.load(Ordering::SeqCst) && !self.headers_added.load(Ordering::SeqCst)
+    }
+}
+
 /// Tells the "Looking for connections" warnings with which a node dials its first peers, one per
 /// required peer at every start, from those of a node that lost a peer or could not reach one.
 #[derive(Debug, Default)]
@@ -316,7 +487,79 @@ pub struct CBFScanner {
     pub peers: Vec<TrustedPeer>,
     stall_timeout: Duration,
     max_connection_time: Duration,
+    /// Instead of the [`required_peers`] of the network, if more, for a test.
+    required_peers: Option<u8>,
+    /// Awaited between the updates and the shutdown of each sync, for a test.
+    pause_before_shutdown: Option<Pause>,
     warnings: Arc<Mutex<WarningThrottles>>,
+    base_scans: BaseScans,
+}
+
+/// How long after a sync started a scan from its wallets' base, because their node refused the
+/// peers' headers from every higher start, no other sync of the same scanner may.
+pub const BASE_SCAN_INTERVAL: Duration = Duration::from_hours(24);
+
+/// When a scanner last let a sync scan its wallets from their base after refused headers. A
+/// peer can send headers that connect to no header of the node at every start, so without this
+/// bound it could make every poll read every block from the base. Kept in memory only: a
+/// restart of the daemon allows one such scan again.
+#[derive(Debug, Default)]
+pub struct BaseScans {
+    last: Mutex<Option<Instant>>,
+    refusals: Mutex<Throttle>,
+}
+
+/// How often a sync that may not scan from the base logs that at warn; the others log it at
+/// info, so that a peer that keeps sending headers that do not connect gets one line per hour,
+/// not two per poll.
+const REFUSED_BASE_SCAN_WARN_INTERVAL: Duration = Duration::from_hours(1);
+
+impl BaseScans {
+    /// Whether a scan from the base may start at `now`, as none started within
+    /// [`BASE_SCAN_INTERVAL`] before. One that may counts as started, whatever its outcome, so
+    /// that a peer that fails it near its end gains no second one.
+    pub fn admit(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|at| now.saturating_duration_since(at) < BASE_SCAN_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    /// How long after `now` a scan from the base may start again: zero if one may now.
+    #[must_use]
+    pub fn wait(&self, now: Instant) -> Duration {
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.map_or(Duration::ZERO, |at| {
+            BASE_SCAN_INTERVAL.saturating_sub(now.saturating_duration_since(at))
+        })
+    }
+
+    /// Whether a sync that may not scan from the base, at `now`, logs that at warn, with the
+    /// number of such syncs held back since the last one that did.
+    pub fn warn_refused(&self, now: Instant) -> Option<u64> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(now, REFUSED_BASE_SCAN_WARN_INTERVAL)
+    }
+}
+
+/// A pause of [`CBFScanner::with_pause_before_shutdown`], given the node of its sync. Tests only.
+#[doc(hidden)]
+pub type Pause = Arc<dyn Fn(NodeProbe) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// What a [`Pause`] may ask of the node of its sync. Tests only.
+#[doc(hidden)]
+pub struct NodeProbe(Requester);
+
+impl NodeProbe {
+    /// Whether the node still takes messages, so that a pause can wait for it to stop.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.0.is_running()
+    }
 }
 
 impl CBFScanner {
@@ -325,8 +568,16 @@ impl CBFScanner {
             peers,
             stall_timeout: SYNC_STALL_TIMEOUT,
             max_connection_time: MAX_PEER_CONNECTION_TIME,
+            required_peers: None,
+            pause_before_shutdown: None,
             warnings: Arc::default(),
+            base_scans: BaseScans::default(),
         }
+    }
+
+    /// When this scanner last let a sync scan from its wallets' base, across its syncs.
+    pub const fn base_scans(&self) -> &BaseScans {
+        &self.base_scans
     }
 
     /// With `stall_timeout` instead of [`SYNC_STALL_TIMEOUT`], for a test.
@@ -345,6 +596,32 @@ impl CBFScanner {
         self
     }
 
+    /// With `required_peers` instead of the [`required_peers`] of the network, if more, for a
+    /// test.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_required_peers(mut self, required_peers: u8) -> Self {
+        self.required_peers = Some(required_peers);
+        self
+    }
+
+    /// With `pause` awaited between the updates and the shutdown of each sync, for a test that
+    /// stops the node there.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_pause_before_shutdown(mut self, pause: Pause) -> Self {
+        self.pause_before_shutdown = Some(pause);
+        self
+    }
+
+    /// The peers that must agree on every filter header in a sync on `network`: never fewer
+    /// than the [`required_peers`] of the network, so that no caller can lower the quorum.
+    fn required_peers(&self, network: Network) -> u8 {
+        let quorum = required_peers(network);
+        self.required_peers
+            .map_or(quorum, |asked| asked.max(quorum))
+    }
+
     /// Builds a scanner from plain `host:port` peer addresses, so callers don't need to depend
     /// on `bdk_kyoto` just to name a peer.
     ///
@@ -359,14 +636,17 @@ impl CBFScanner {
             .map(Self::new)
     }
 
-    /// Logs the node's info and its warnings as `warnings` admits them, and notifies
-    /// `progress`, if any, of each info. The node's initial dials are logged at debug, so that
-    /// a healthy daemon, which starts a node at every wallet sync, logs no warning for them.
+    /// Logs the node's info and its warnings as `warnings` admits them, notes the warnings
+    /// that tell why a node stops in `signs`, and notifies `progress`, if any, of each info. The
+    /// node's initial dials are logged at debug, so that a healthy daemon, which starts a node at
+    /// every wallet sync, logs no warning for them. Ends once the node stopped and its warnings
+    /// are all seen.
     pub(crate) async fn traces(
         mut info_subscriber: Receiver<Info>,
         mut warning_subscriber: Receiver<Warning>,
         progress: Option<Arc<Notify>>,
         warnings: Arc<Mutex<WarningThrottles>>,
+        signs: Arc<NodeSigns>,
     ) {
         // Until both channels are drained: the node closes them together when it stops, and the
         // warnings that tell why come last.
@@ -382,6 +662,7 @@ impl CBFScanner {
                     if let Some(progress) = &progress {
                         progress.notify_one();
                     }
+                    signs.note_info(&info);
                     // Each filter is reported too, so of the progress only the new heights of
                     // the chain are logged, besides the blocks.
                     match info {
@@ -399,6 +680,7 @@ impl CBFScanner {
                         warnings_open = false;
                         continue;
                     };
+                    signs.note(&warn);
                     if initial_dials.is_initial(&warn) {
                         tracing::debug!("{warn}");
                         continue;
@@ -419,18 +701,23 @@ impl CBFScanner {
         }
     }
 
+    /// Scans `wallets`, each from its start. A node that stops on its own after the updates, as
+    /// when its last named peer drops, leaves them cut ([`CbfScan::cut`]), or, with no tx in
+    /// them, fails the sync.
     pub async fn sync_cbf(
         &self,
         network: Network,
         wallets: Vec<(&Wallet, WalletScan)>,
-    ) -> Result<BTreeMap<DescriptorId, Update>, SyncError> {
+    ) -> Result<CbfScan, SyncError> {
         // Only the peers the user named, as for the chain engine's node: no DNS seeds and no
         // peers they gossip, which would learn the wallet's filter and block requests. A peer
         // that drops then ends the sync at once, instead of a redial every 10 ms from the
-        // address book; the next poll tries again.
+        // address book; the next poll tries again. The quorum of named peers must agree on every
+        // filter header.
         let mut builder = Builder::new(network)
             .add_peers(self.peers.iter().cloned())
             .whitelist_only()
+            .required_peers(self.required_peers(network))
             .response_timeout(PEER_RESPONSE_TIMEOUT)
             .maximum_connection_time(self.max_connection_time)
             .wallets();
@@ -467,27 +754,56 @@ impl CBFScanner {
         });
         // Not on the node's runtime, which is dropped as soon as the sync ends: the forwarder
         // still logs the warnings queued before the node stopped, and ends once it has.
-        tokio::spawn(Self::traces(
+        let signs = Arc::new(NodeSigns::default());
+        let forwarder = tokio::spawn(Self::traces(
             logging.info_subscriber,
             logging.warning_subscriber,
             Some(Arc::clone(&progress)),
             Arc::clone(&self.warnings),
+            Arc::clone(&signs),
         ));
         // Updates are grouped with the `DescriptorId` of the public, external descriptor.
         let updates =
             unless_stalled(update_subscriber.updates(), &progress, self.stall_timeout).await;
+        if let Some(pause) = &self.pause_before_shutdown {
+            pause(NodeProbe(requester.clone())).await;
+        }
         // Shut the client down on every path, so that a failed sync leaves no node running. On
         // every return, and on a path that drops this future, the runtime goes, and with it the
         // node's peer tasks and connections.
         let shutdown = requester.shutdown();
-        let updates = keep_if_shut_down(updates??, shutdown, node, NODE_SHUTDOWN_WAIT).await?;
-        Ok(updates.collect())
+        let updates = match updates? {
+            Ok(updates) => updates,
+            Err(stopped) => {
+                // The node stopped, so the forwarder ends once it has seen its last warnings.
+                let all_seen = time::timeout(NODE_SHUTDOWN_WAIT, forwarder).await.is_ok();
+                return Err(if all_seen && signs.headers_refused() {
+                    SyncError::HeadersRefused(stopped)
+                } else {
+                    SyncError::Updates(stopped)
+                });
+            }
+        };
+        let updates: Updates = updates.collect();
+        match keep_if_shut_down((), shutdown, node, NODE_SHUTDOWN_WAIT).await {
+            Ok(()) => Ok(CbfScan { updates, cut: None }),
+            Err(why @ (NotShutDown::Stopped(_) | NotShutDown::Gone(_))) => {
+                match cut_at_last_tx(updates) {
+                    Some((at, updates)) => Ok(CbfScan {
+                        updates,
+                        cut: Some(Cut { at, why }),
+                    }),
+                    None => Err(why.into()),
+                }
+            }
+            Err(why) => Err(why.into()),
+        }
     }
 }
 
 /// How long a sync waits for its node to end on the shutdown. A running node takes it at the
-/// next turn of its loop, which awaits no peer while the node has its one peer.
-const NODE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+/// next turn of its loop, which awaits no peer while the node has its peers.
+pub(crate) const NODE_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
 /// `updates` once `node` has ended on the `shutdown` sent after them, within `wait`.
 ///
@@ -511,6 +827,53 @@ async fn keep_if_shut_down<T>(
         Ok(Err(e)) => Err(NotShutDown::Task(e)),
         Err(_) => Err(NotShutDown::StillRunning(wait)),
     }
+}
+
+/// `updates` cut at the highest block that holds a tx of theirs and that their chains hold, with
+/// that block; `None` if they hold no tx.
+///
+/// For the updates of a sync whose node stopped on its own after them, which [`keep_if_shut_down`]
+/// does not vouch for. `bdk_kyoto` checks the filters in the order of the chain and fetches one
+/// matched block at a time. The node may have dropped the request it was fetching when it
+/// stopped, and `bdk_kyoto` then skips that block, but it fetches no block after it, as every
+/// later request fails with the node stopped. So the blocks it fetched lie below the one it may
+/// have skipped, each tx of the updates is in one of them, and up to the highest such block the
+/// updates are complete; the next scan, from there or below, reads the blocks above it again.
+/// This rests on the same `bip157` 0.9.0 internals as [`keep_if_shut_down`] and on `bdk_kyoto`
+/// 0.19.0's `fetch_and_apply`, to check again at every upgrade of either.
+fn cut_at_last_tx(updates: Updates) -> Option<(BlockId, Updates)> {
+    let at = updates
+        .values()
+        .filter_map(last_tx_block)
+        .max_by_key(|block| block.height)?;
+    let updates = updates
+        .into_iter()
+        .map(|(id, mut update)| {
+            update.chain = update.chain.and_then(|chain| chain.floor_at(at.height));
+            (id, update)
+        })
+        .collect();
+    Some((at, updates))
+}
+
+/// The highest block that holds a tx of `update` and that its chain holds. A tx in a block that
+/// a reorganization reaching the update's chain took out of it does not count; one that reached
+/// the node only after it queued `FiltersSynced` does not reach the update's chain, so a stale
+/// block fetched then can still count.
+fn last_tx_block(update: &Update) -> Option<BlockId> {
+    let chain = update.chain.as_ref()?;
+    let mut blocks: Vec<BlockId> = update
+        .tx_update
+        .anchors
+        .iter()
+        .map(|(anchor, _)| anchor.block_id)
+        .collect();
+    blocks.sort_unstable_by_key(|block| std::cmp::Reverse(block.height));
+    blocks.into_iter().find(|block| {
+        chain
+            .get(block.height)
+            .is_some_and(|cp| cp.hash() == block.hash)
+    })
 }
 
 /// The output of `work`, or [`SyncError::Stalled`] once `progress` was not notified for `stall`.
@@ -586,6 +949,7 @@ mod tests {
                 warning_subscriber,
                 None,
                 Arc::clone(&scanner.warnings),
+                Arc::default(),
             )
             .await;
         }
@@ -637,10 +1001,50 @@ mod tests {
             warning_subscriber,
             None,
             Arc::clone(&throttles),
+            Arc::default(),
         )
         .await;
         let throttles = throttles.lock().unwrap();
         assert_eq!(throttles.could_not_connect.held_back, WARNINGS - 1);
+    }
+
+    /// A node that added a peer's headers to its chain started where the peers' chain runs, so a
+    /// refusal of other headers, before or after, is a peer's fault and no stale start; the info
+    /// and the warning reach the forwarder on two channels, in either order.
+    #[tokio::test]
+    async fn refused_headers_count_only_from_a_node_that_added_none() {
+        use bdk_kyoto::bip157::tokio::sync::mpsc;
+
+        let refusal = || Warning::UnexpectedSyncError {
+            warning: HEADERS_REFUSED.to_owned(),
+        };
+        for (infos, refused) in [
+            (vec![], true),
+            (vec![Info::ConnectionsMet, Info::SuccessfulHandshake], true),
+            (vec![Info::NewChainHeight(9)], false),
+        ] {
+            let (info, info_subscriber) = mpsc::channel(4);
+            let (warn, warning_subscriber) = mpsc::channel(1);
+            for each in &infos {
+                info.try_send(each.clone()).unwrap();
+            }
+            warn.try_send(refusal()).unwrap();
+            drop((info, warn));
+            let signs = Arc::new(NodeSigns::default());
+            CBFScanner::traces(
+                info_subscriber,
+                warning_subscriber,
+                None,
+                Arc::default(),
+                Arc::clone(&signs),
+            )
+            .await;
+            assert_eq!(signs.headers_refused(), refused, "{infos:?}");
+        }
+        let signs = NodeSigns::default();
+        signs.note_info(&Info::NewChainHeight(9));
+        signs.note(&refusal());
+        assert!(!signs.headers_refused(), "added before the refusal");
     }
 
     /// Updates are kept only from a node that ended on the shutdown sent after them: one that
@@ -733,6 +1137,7 @@ mod tests {
             warning_subscriber,
             Some(Arc::clone(&progress)),
             Arc::default(),
+            Arc::default(),
         ));
         let node = async move {
             for height in 2..12 {
@@ -801,6 +1206,32 @@ mod tests {
     }
 
     #[test]
+    fn a_wallet_sync_asks_the_quorum_on_mainnet_and_one_peer_elsewhere() {
+        let scanner = CBFScanner::new(vec![]);
+        assert_eq!(scanner.required_peers(Network::Bitcoin), 2);
+        for network in [
+            Network::Testnet,
+            Network::Testnet4,
+            Network::Signet,
+            Network::Regtest,
+        ] {
+            assert_eq!(scanner.required_peers(network), 1, "{network}");
+        }
+        let scanner = scanner.with_required_peers(3);
+        assert_eq!(scanner.required_peers(Network::Regtest), 3);
+        let lowered = CBFScanner::new(vec![]).with_required_peers(1);
+        assert_eq!(
+            lowered.required_peers(Network::Bitcoin),
+            2,
+            "a test knob only raises the quorum"
+        );
+        assert_eq!(
+            cbf::CbfConfig::new(Network::Bitcoin, vec![]).required_peers,
+            required_peers(Network::Bitcoin)
+        );
+    }
+
+    #[test]
     fn peers_are_parsed_from_host_and_port() {
         assert_eq!(
             peers(&[
@@ -814,6 +1245,163 @@ mod tests {
         assert_eq!(peers(&[]), Ok(0));
     }
 
+    /// Only headers that connect to no header of the node count as refused, in the words of
+    /// `bip157` 0.9.0 (`HeaderSyncError` in `chain/error.rs`, prefixed in `node.rs`): the other
+    /// header errors are a peer's fault from any start.
+    #[test]
+    fn the_signs_of_a_node_tell_refused_headers_and_a_stale_tip_from_other_warnings() {
+        let signs = NodeSigns::default();
+        let header_error = |text: &str| Warning::UnexpectedSyncError {
+            warning: format!("Unexpected header syncing error: {text}"),
+        };
+        for other in [
+            header_error("the headers received do not connect."),
+            header_error("one or more headers does not match its own PoW target."),
+            header_error("one or more headers does not have a valid block time."),
+            header_error("a checkpoint in the chain did not match."),
+            header_error("a computed difficulty adjustment did not match."),
+            header_error("the target work does not adhere to basic transition requirements."),
+            Warning::UnexpectedSyncError {
+                warning: "Found a conflict while peers are sending filter headers".to_owned(),
+            },
+            Warning::UnexpectedSyncError {
+                warning: "Compact filter header syncing encountered an error: x".to_owned(),
+            },
+            Warning::UnexpectedSyncError {
+                warning: "Compact filter syncing error: unexpected stop hash".to_owned(),
+            },
+            Warning::CouldNotConnect,
+            Warning::PeerTimedOut,
+        ] {
+            signs.note(&other);
+        }
+        assert!(!signs.headers_refused() && !signs.stale_tip());
+        signs.note(&header_error(
+            "the peer sent us a chain that does not connect to any header of ours.",
+        ));
+        assert!(signs.headers_refused() && !signs.stale_tip());
+        signs.note(&Warning::PotentialStaleTip);
+        assert!(signs.stale_tip());
+    }
+
+    /// A node that rode a stale-tip disconnect out, through peers it dialed again, and then saw
+    /// a new tip no longer reads as stopped for a stale tip: a later stop has another reason. A
+    /// later warning counts again.
+    #[test]
+    fn a_new_tip_after_a_stale_tip_warning_takes_the_warning_back() {
+        let signs = NodeSigns::default();
+        signs.note(&Warning::PotentialStaleTip);
+        assert!(signs.stale_tip());
+        signs.note_info(&Info::CFHeadersAdded(10));
+        assert!(signs.stale_tip(), "no new tip");
+        signs.note_info(&Info::NewChainHeight(10));
+        assert!(!signs.stale_tip());
+        signs.note(&Warning::PotentialStaleTip);
+        assert!(signs.stale_tip(), "a later warning");
+    }
+
+    /// A scan from the base is admitted once per interval, counted from the last one admitted.
+    #[test]
+    fn a_scan_from_the_base_is_admitted_once_per_interval() {
+        let scans = BaseScans::default();
+        let start = Instant::now();
+        let hour = Duration::from_secs(3600);
+        assert!(scans.admit(start));
+        assert!(!scans.admit(start));
+        assert!(!scans.admit(start + hour));
+        assert!(!scans.admit(start + BASE_SCAN_INTERVAL.saturating_sub(Duration::from_secs(1))));
+        assert!(scans.admit(start + BASE_SCAN_INTERVAL));
+        assert!(!scans.admit(start + BASE_SCAN_INTERVAL + hour));
+        assert!(scans.admit(start + BASE_SCAN_INTERVAL * 2));
+    }
+
+    #[test]
+    fn a_refused_scan_from_the_base_says_when_the_next_may_start_and_warns_once_an_hour() {
+        let scans = BaseScans::default();
+        let start = Instant::now();
+        let hour = Duration::from_hours(1);
+        assert_eq!(scans.wait(start), Duration::ZERO);
+        assert!(scans.admit(start));
+        assert_eq!(scans.wait(start + hour), Duration::from_hours(23));
+        assert_eq!(scans.wait(start + BASE_SCAN_INTERVAL), Duration::ZERO);
+        assert_eq!(scans.warn_refused(start), Some(0));
+        assert_eq!(scans.warn_refused(start + hour / 2), None);
+        assert_eq!(scans.warn_refused(start + hour / 2), None);
+        assert_eq!(scans.warn_refused(start + hour), Some(2));
+    }
+
+    /// The updates of a node that stopped on its own are cut at the highest block that holds a
+    /// tx of any of them and that their chain holds; without a tx there is nothing to keep.
+    #[test]
+    fn updates_of_a_node_that_stopped_are_cut_at_their_last_tx_in_their_chain() {
+        use bdk_wallet::bitcoin::BlockHash;
+        use bdk_wallet::bitcoin::hashes::Hash as _;
+        use bdk_wallet::chain::{CheckPoint, ConfirmationBlockTime, TxUpdate};
+
+        let block = |height: u32, byte: u8| BlockId {
+            height,
+            hash: BlockHash::from_byte_array([byte; 32]),
+        };
+        let chain = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            .into_iter()
+            .fold(CheckPoint::new(block(0, 0)), |chain, height: u8| {
+                chain.insert(block(height.into(), height))
+            });
+        let with_txs = |blocks: &[BlockId]| {
+            let mut tx_update = TxUpdate::default();
+            for (block, byte) in blocks.iter().zip(1u8..) {
+                let anchor = ConfirmationBlockTime {
+                    block_id: *block,
+                    confirmation_time: 0,
+                };
+                tx_update
+                    .anchors
+                    .insert((anchor, Txid::from_byte_array([byte; 32])));
+            }
+            Update {
+                tx_update,
+                chain: Some(chain.clone()),
+                ..Update::default()
+            }
+        };
+        let (one, two) = (
+            DescriptorId::from_byte_array([1; 32]),
+            DescriptorId::from_byte_array([2; 32]),
+        );
+        // Block 8 of another branch, which a reorganization took out of the chain, does not count.
+        let updates = Updates::from([
+            (one, with_txs(&[block(4, 4), block(6, 6)])),
+            (two, with_txs(&[block(5, 5), block(8, 0xff)])),
+        ]);
+        let (at, cut) = cut_at_last_tx(updates).expect("txs to cut at");
+        assert_eq!(at, block(6, 6));
+        for update in cut.values() {
+            assert_eq!(update.chain.as_ref().map(CheckPoint::block_id), Some(at));
+        }
+        assert!(cut_at_last_tx(Updates::from([(one, with_txs(&[]))])).is_none());
+    }
+
+    #[test]
+    fn spellings_of_one_peer_address_are_one_address() {
+        let address = |peer| peer_address(peer).unwrap();
+        assert_eq!(address("localhost:8333"), address("127.0.0.1:8333"));
+        assert_eq!(address("LocalHost:8333"), address("127.0.0.1:8333"));
+        assert_eq!(address("[::1]:8333"), address("[0:0:0:0:0:0:0:1]:8333"));
+        assert_eq!(address("Node.Example:8333"), address("node.example:8333"));
+        assert_eq!(
+            address("[::ffff:127.0.0.1]:8333"),
+            address("127.0.0.1:8333")
+        );
+        assert_ne!(address("127.0.0.1:8333"), address("127.0.0.1:8334"));
+        assert_ne!(address("127.0.0.1:8333"), address("[::1]:8333"));
+        assert_ne!(address("node.example:8333"), address("127.0.0.1:8333"));
+        assert_eq!(
+            address("[::ffff:127.0.0.1]:8334").ip(),
+            address("127.0.0.1:8333").ip()
+        );
+        assert_eq!(address("node.example:8333").ip(), None);
+    }
+
     #[test]
     fn a_malformed_peer_is_an_error_not_a_panic() {
         assert_eq!(
@@ -824,6 +1412,37 @@ mod tests {
             peers(&[":8333"]),
             Err(PeerAddressError::MissingHost(":8333".to_owned()))
         );
+        // Without brackets, which colon ends the address is a guess.
+        for bad in ["::1:8333", "fe80::1:8333"] {
+            assert_eq!(
+                peers(&[bad]),
+                Err(PeerAddressError::ColonInHost(bad.to_owned())),
+                "{bad}"
+            );
+        }
+        // A lookup would read each as an IPv4 address.
+        for bad in [
+            "127.1:8333",
+            "2130706433:8333",
+            "0x7f000001:8333",
+            "0x7f.0.0.1:8333",
+            "0177.0.0.1:8333",
+            "127.0.0.01:8333",
+            "127.1.:8333",
+        ] {
+            assert_eq!(
+                peers(&[bad]),
+                Err(PeerAddressError::NumericHost(bad.to_owned())),
+                "{bad}"
+            );
+        }
+        for good in [
+            "node1.example:8333",
+            "1node.example:8333",
+            "node.example.:8333",
+        ] {
+            assert!(peers(&[good]).is_ok(), "{good}");
+        }
         for bad in ["node.example:", "node.example:port", "node.example:70000"] {
             assert!(
                 matches!(peers(&[bad]), Err(PeerAddressError::InvalidPort { .. })),

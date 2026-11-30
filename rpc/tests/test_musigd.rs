@@ -278,6 +278,58 @@ fn musigd_refuses_a_wallet_without_a_peer_off_regtest_with_exit_78() {
     }
 }
 
+/// A mainnet sync asks two peers to agree on every filter header, so a mainnet wallet with fewer
+/// `--wallet-peer` peers on distinct IP addresses does not start; a peer named twice, in any
+/// spelling or on another port of its IP address, counts once, and a host name, which can
+/// resolve to several addresses of one node, is refused.
+#[test]
+fn musigd_refuses_a_mainnet_wallet_with_fewer_peers_than_the_quorum_with_exit_78() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet_dir = dir.path().join("wallet");
+    let wallet_dir = wallet_dir.to_str().unwrap();
+    let peer = "127.0.0.1:8333";
+    for peers in [
+        &["--wallet-peer", peer][..],
+        &["--wallet-peer", peer, "--wallet-peer", peer],
+        &["--wallet-peer", "localhost:8333", "--wallet-peer", peer],
+        &[
+            "--wallet-peer",
+            "[::ffff:127.0.0.1]:8333",
+            "--wallet-peer",
+            peer,
+        ],
+        &["--wallet-peer", "127.0.0.1:8334", "--wallet-peer", peer],
+        &["--wallet-peer", "node.example:8333", "--wallet-peer", peer],
+    ] {
+        let args = [
+            &["--wallet-dir", wallet_dir, "--wallet-network", "bitcoin"][..],
+            peers,
+        ]
+        .concat();
+        let mut command = musigd(&dir.path().join("data"), &args);
+        command.stderr(Stdio::piped());
+        let mut child = Running(command.spawn().unwrap());
+        let status = wait_for_exit(&mut child.0, START_TIMEOUT).expect("exits");
+        assert_eq!(status.code(), Some(exit_code::CONFIG.into()), "{args:?}");
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let why = if peers.contains(&"node.example:8333") {
+            "--wallet-peer \"node.example:8333\" on bitcoin must be an IP address"
+        } else {
+            "needs 2 --wallet-peer peers on distinct IP addresses, not 1"
+        };
+        assert!(stderr.contains(why), "{args:?}: {stderr}");
+        assert!(!dir.path().join("data").join(COOKIE_FILE).exists());
+        assert!(!dir.path().join("wallet").exists(), "no wallet is created");
+    }
+}
+
 /// INV-0009-26 in managed mode: bisq2 is the daemon's parent and passes its own pid. Killing the
 /// parent with SIGKILL reparents the daemon, which then exits cleanly within 5 s.
 #[cfg(unix)]

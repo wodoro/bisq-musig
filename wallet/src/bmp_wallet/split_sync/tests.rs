@@ -12,7 +12,7 @@ use bdk_wallet::chain::{
     BlockId, CheckPoint, ConfirmationBlockTime, DescriptorExt as _, Indexer as _, TxUpdate,
 };
 use bdk_wallet::{KeychainKind, Update, Wallet};
-use chain::WalletScan;
+use chain::{BaseScans, WalletScan};
 use secp::Scalar;
 
 use super::{RECENT_CHECKPOINTS, SCAN_LOOKAHEAD, StaleSync, SyncApplied, watch_only_copy};
@@ -30,11 +30,14 @@ type Pass = Option<Vec<(usize, Update)>>;
 
 /// A scan source whose passes return the given updates, one per pass in order, through the
 /// recovery logic of a real sync.
-struct Passes(Mutex<VecDeque<Pass>>);
+struct Passes(Mutex<VecDeque<Pass>>, BaseScans);
 
 impl Passes {
     fn new(passes: impl IntoIterator<Item = Pass>) -> Self {
-        Self(Mutex::new(passes.into_iter().collect()))
+        Self(
+            Mutex::new(passes.into_iter().collect()),
+            BaseScans::default(),
+        )
     }
 
     fn one(updates: Vec<(usize, Update)>) -> Self {
@@ -51,11 +54,16 @@ impl ScanPass for Passes {
         &self,
         _wallets: &[&mut Wallet],
         _scans: Vec<WalletScan>,
-    ) -> Result<Vec<(usize, Update)>, ChainDataSourceError> {
+    ) -> Result<crate::chain_data_source::Pass, ChainDataSourceError> {
         let pass = self.0.lock().unwrap().pop_front().expect("a pass per scan");
-        pass.ok_or(ChainDataSourceError::Scanner(chain::SyncError::Stalled(
-            Duration::from_secs(60),
-        )))
+        pass.map(crate::chain_data_source::Pass::complete)
+            .ok_or(ChainDataSourceError::Scanner(chain::SyncError::Stalled(
+                Duration::from_secs(60),
+            )))
+    }
+
+    fn base_scans(&self) -> &BaseScans {
+        &self.1
     }
 }
 

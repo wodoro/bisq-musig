@@ -858,13 +858,23 @@ async fn the_status_is_published_before_a_slow_resubmission() {
     assert!(f.chain.in_mempool(f.deposit.compute_txid()));
 }
 
-/// A chain source that, while `hang` is set, never answers.
+/// A chain source that, while `hang` is set, never answers, and while `restarting` is set
+/// reads its tip as a filter node that starts again after a planned stop.
 struct Hangable {
     chain: Arc<MockChain>,
     hang: std::sync::atomic::AtomicBool,
+    restarting: std::sync::atomic::AtomicBool,
 }
 
 impl Hangable {
+    fn new(chain: &Arc<MockChain>) -> Self {
+        Self {
+            chain: Arc::clone(chain),
+            hang: std::sync::atomic::AtomicBool::new(false),
+            restarting: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     fn call<'a, T: Send + 'a>(&self, call: BoxFuture<'a, T>) -> BoxFuture<'a, T> {
         if self.hang.load(std::sync::atomic::Ordering::SeqCst) {
             Box::pin(std::future::pending())
@@ -876,6 +886,9 @@ impl Hangable {
 
 impl ChainSource for Hangable {
     fn tip(&self) -> BoxFuture<'_, Result<BlockRef, ChainApiError>> {
+        if self.restarting.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(ChainApiError::backend(chain::cbf::PlannedRestart)) });
+        }
         self.call(ChainSource::tip(&*self.chain))
     }
 
@@ -897,10 +910,7 @@ async fn a_chain_source_that_never_answers_fails_the_sync_and_the_status_says_it
     // INV-0005-30, the chain source part, and the driver's stale alert.
     use crate::chain_driver::{ChainDriver, STALE_AFTER_FAILED_SYNCS};
     let f = fixture(Party::Seller);
-    let source = Arc::new(Hangable {
-        chain: Arc::clone(&f.chain),
-        hang: std::sync::atomic::AtomicBool::new(false),
-    });
+    let source = Arc::new(Hangable::new(&f.chain));
     let engine = Arc::new(
         ChainEngine::new(
             Arc::clone(&source) as Arc<dyn ChainSource>,
@@ -942,6 +952,55 @@ async fn a_chain_source_that_never_answers_fails_the_sync_and_the_status_says_it
     let s = status();
     assert!(!stale(&s), "{:?}", s.alerts);
     assert_eq!(s.deposit.confirmations, 1, "up to date again");
+}
+
+#[tokio::test]
+async fn a_planned_restart_of_the_filter_node_is_no_failed_sync_and_no_stale_alert() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use crate::chain_driver::{ChainDriver, STALE_AFTER_FAILED_SYNCS};
+    let f = fixture(Party::Seller);
+    let source = Arc::new(Hangable::new(&f.chain));
+    let engine = Arc::new(
+        ChainEngine::new(
+            Arc::clone(&source) as Arc<dyn ChainSource>,
+            Arc::clone(&f.chain) as Arc<dyn Broadcaster>,
+            Arc::clone(&f.outbox) as Arc<dyn Outbox>,
+            0,
+        )
+        .with_call_timeout(Duration::from_millis(50)),
+    );
+    engine.track(TRADE, f.trade.clone());
+    let driver = ChainDriver {
+        engine: Arc::clone(&engine),
+        trade_models: Arc::default(),
+        trade_wallet: None,
+        durable: Arc::default(),
+        fee_estimator: Arc::default(),
+        memory: crate::chain_driver::DriverMemory::default(),
+    };
+    let stale = || {
+        let status = engine.subscribe(TRADE).borrow().clone().unwrap();
+        status.alerts.iter().any(|a| a == STALE_ALERT)
+    };
+    let mut failed_syncs = 0;
+    driver.tick(&mut failed_syncs).await;
+
+    source.restarting.store(true, SeqCst);
+    for _ in 0..STALE_AFTER_FAILED_SYNCS * 2 {
+        driver.tick(&mut failed_syncs).await;
+    }
+    assert_eq!(failed_syncs, 0);
+    assert!(!stale());
+
+    // Once the restart reads as a plain stop, past its grace, the syncs fail and count again.
+    source.restarting.store(false, SeqCst);
+    source.hang.store(true, SeqCst);
+    for _ in 0..STALE_AFTER_FAILED_SYNCS {
+        driver.tick(&mut failed_syncs).await;
+    }
+    assert_eq!(failed_syncs, STALE_AFTER_FAILED_SYNCS);
+    assert!(stale());
 }
 
 #[tokio::test]

@@ -3,6 +3,7 @@
 //! stage: a block reorganized out while a sync waits for it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
@@ -10,13 +11,13 @@ use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::{Amount, BlockHash, Network};
-use chain::cbf::{CbfChain, CbfConfig, RESTART_PAUSE};
+use chain::cbf::{CbfChain, CbfConfig, RESTART_PAUSE, is_planned_restart};
 use chain::observe::ChainSource as _;
-use chain::{CBFScanner, PEER_RESPONSE_TIMEOUT, SyncError};
+use chain::{CBFScanner, NotShutDown, PEER_RESPONSE_TIMEOUT, SyncError};
 use rpc::bmp_wallet_service::{BMPWalletServiceImpl, BmpWalletService as _};
 use tempfile::TempDir;
 use testenv::{TestEnv, procs};
-use wallet::bmp_wallet::{BMPWallet, WalletApi as _};
+use wallet::bmp_wallet::{BMPWallet, SyncApplied, WalletApi as _};
 use wallet::error::{ChainDataSourceError, WalletErrorKind};
 use wallet::password::Password;
 
@@ -135,15 +136,16 @@ async fn a_wallet_sync_leaves_no_connection_to_its_peer_open() -> Result<()> {
 }
 
 /// A TCP proxy between a compact block filter node and the regtest node that a test can freeze,
-/// cut, slow down or make drop a message, also on a command of the node's, which it reads from the
-/// plaintext (v1) P2P framing. A connection that does not start with the regtest magic, such as a
-/// BIP324 one, is passed through as bytes.
+/// cut, slow down, make drop a message or make alter one of the peer's, also on a command of the
+/// node's, which it reads from the plaintext (v1) P2P framing. A connection that does not start
+/// with the regtest magic, such as a BIP324 one, is passed through as bytes.
 mod proxy {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
+    use bdk_wallet::bitcoin::hashes::{Hash as _, sha256d};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::{TcpListener, TcpStream};
@@ -151,6 +153,8 @@ mod proxy {
     use tokio::task::JoinHandle;
 
     const REGTEST_MAGIC: [u8; 4] = [0xfa, 0xbf, 0xb5, 0xda];
+    /// The length of a v1 message header, whose last 4 bytes are the payload's checksum.
+    const HEADER: usize = 24;
     /// Bitcoin Core's limit on a P2P message.
     const MAX_PAYLOAD: usize = 32 * 1024 * 1024;
 
@@ -176,6 +180,10 @@ mod proxy {
         drop: Option<(String, Vec<u8>)>,
         /// The message dropped for `drop`, header and payload.
         dropped: Option<Vec<u8>>,
+        /// A command whose next message from the peer gets its last byte altered.
+        corrupt: Option<String>,
+        /// Whether `corrupt` altered a message.
+        corrupted: bool,
     }
 
     struct Control {
@@ -183,6 +191,10 @@ mod proxy {
         rules: Mutex<Rules>,
         accepted: AtomicUsize,
         open: AtomicUsize,
+        /// The start height of each `getcfheaders` the node sent, kept across a reset.
+        cfheaders_starts: Mutex<Vec<u32>>,
+        /// The `getcfilters` the node sent, kept across a reset.
+        cfilters_asked: AtomicUsize,
     }
 
     impl Control {
@@ -190,7 +202,20 @@ mod proxy {
             self.rules.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
-        fn on_node_command(&self, command: &str) {
+        fn on_node_command(&self, command: &str, message: &[u8]) {
+            // Header, then the filter type, then the start height.
+            let start = message
+                .get(25..29)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok());
+            if command == "getcfilters" {
+                self.cfilters_asked.fetch_add(1, Ordering::SeqCst);
+            }
+            if let (true, Some(start)) = (command == "getcfheaders", start) {
+                self.cfheaders_starts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(u32::from_le_bytes(start));
+            }
             let mut rules = self.rules();
             if rules.trigger.as_ref().is_some_and(|(c, _)| c == command) {
                 if let Some((_, mode)) = rules.trigger.take() {
@@ -218,6 +243,22 @@ mod proxy {
             true
         }
 
+        /// Alters the last payload byte of this message from the peer if `corrupt` asks for it,
+        /// with the checksum made to match, so that the node takes it as the peer's word.
+        fn corrupt(&self, command: &str, message: &mut [u8]) {
+            let mut rules = self.rules();
+            if rules.corrupt.as_deref() != Some(command) || message.len() <= HEADER {
+                return;
+            }
+            rules.corrupt = None;
+            rules.corrupted = true;
+            if let Some(last) = message.last_mut() {
+                *last ^= 0xff;
+            }
+            let checksum = sha256d::Hash::hash(&message[HEADER..]);
+            message[HEADER - 4..HEADER].copy_from_slice(&checksum.as_byte_array()[..4]);
+        }
+
         fn delay_of(&self, command: &str) -> Option<Duration> {
             self.rules()
                 .delay
@@ -242,6 +283,8 @@ mod proxy {
                 rules: Mutex::default(),
                 accepted: AtomicUsize::new(0),
                 open: AtomicUsize::new(0),
+                cfheaders_starts: Mutex::default(),
+                cfilters_asked: AtomicUsize::new(0),
             });
             let accept = tokio::spawn(accept_loop(listener, upstream, Arc::clone(&control)));
             Ok(Self {
@@ -292,7 +335,18 @@ mod proxy {
             self.control.rules().dropped.clone()
         }
 
-        /// Open, with no trigger, no delay and no drop.
+        /// Alters the last payload byte of the next message of `command` from the peer, with a
+        /// valid checksum.
+        pub fn corrupt_next(&self, command: &str) {
+            self.control.rules().corrupt = Some(command.to_owned());
+        }
+
+        /// Whether [`Self::corrupt_next`] altered a message.
+        pub fn corrupted(&self) -> bool {
+            self.control.rules().corrupted
+        }
+
+        /// Open, with no trigger, no delay, no drop and no alteration.
         pub fn reset(&self) {
             *self.control.rules() = Rules::default();
             self.set(Mode::Open);
@@ -301,6 +355,20 @@ mod proxy {
         /// The connections accepted so far, also those closed at once.
         pub fn accepted(&self) -> usize {
             self.control.accepted.load(Ordering::SeqCst)
+        }
+
+        /// The start height of each `getcfheaders` the node sent, also before a reset.
+        pub fn cfheaders_starts(&self) -> Vec<u32> {
+            self.control
+                .cfheaders_starts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        /// The `getcfilters` the node sent, also before a reset.
+        pub fn cfilters_asked(&self) -> usize {
+            self.control.cfilters_asked.load(Ordering::SeqCst)
         }
 
         /// The connections relayed now.
@@ -360,12 +428,15 @@ mod proxy {
         let mut mode = control.mode.subscribe();
         let mut framed = true;
         loop {
-            let (command, bytes) = next_message(&mut from, &mut framed).await?;
+            let (command, mut bytes) = next_message(&mut from, &mut framed).await?;
             if let (true, Some(command)) = (from_node, &command) {
-                control.on_node_command(command);
+                control.on_node_command(command, &bytes);
                 if control.drops(command, &bytes) {
                     continue;
                 }
+            }
+            if let (false, Some(command)) = (from_node, &command) {
+                control.corrupt(command, &mut bytes);
             }
             // A frozen proxy holds the message; a cut one ends the relay in `relay`.
             mode.wait_for(|m| *m == Mode::Open)
@@ -385,7 +456,7 @@ mod proxy {
         framed: &mut bool,
     ) -> std::io::Result<(Option<String>, Vec<u8>)> {
         if *framed {
-            let mut header = [0u8; 24];
+            let mut header = [0u8; HEADER];
             from.read_exact(&mut header[..4]).await?;
             if header[..4] != REGTEST_MAGIC {
                 *framed = false;
@@ -539,10 +610,15 @@ async fn reorganized_while_its_block_is_fetched(held_past_the_timer: bool) -> Re
         let error = synced
             .err()
             .context("the sync succeeded with its peer held past the timer")?;
-        // `bdk_kyoto`'s update error has one variant: the node halted.
+        // `bdk_kyoto`'s update error has one variant: the node halted. The timer can also fire
+        // after `bdk_kyoto` skipped the block and returned its updates, before the shutdown is
+        // taken: the node then stopped on its own, and with no tx to cut at the sync fails too.
         let halted = matches!(
             &error,
-            WalletErrorKind::ChainDataSource(ChainDataSourceError::Scanner(SyncError::Updates(_)))
+            WalletErrorKind::ChainDataSource(ChainDataSourceError::Scanner(
+                SyncError::Updates(_)
+                    | SyncError::NotShutDown(NotShutDown::Stopped(_) | NotShutDown::Gone(_))
+            ))
         );
         let at_the_timer = ended.duration_since(started) >= PEER_RESPONSE_TIMEOUT
             && ended.duration_since(dropped) < PEER_RESPONSE_TIMEOUT + Duration::from_secs(5);
@@ -551,6 +627,11 @@ async fn reorganized_while_its_block_is_fetched(held_past_the_timer: bool) -> Re
             "the sync failed {:?} after the dropped request, not with its node halted at the \
              response timer: {error}",
             ended.duration_since(dropped)
+        );
+        ensure!(
+            wallet.latest_checkpoint().height() == 0
+                && wallet.full_balance().total() == Amount::ZERO,
+            "the failed sync applied an update"
         );
     } else {
         synced.context("the sync of the reorganization")?;
@@ -673,6 +754,601 @@ async fn a_wallet_sync_whose_peer_drops_goes_on_with_its_other_peer() -> Result<
         no_relayed_connections(proxy).await?;
     }
     no_inbound_peers(&env).await
+}
+
+/// With a quorum of two, as on mainnet, a sync asks both named peers for the filter headers, so
+/// a second peer is dialed although one would serve.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_sync_with_a_quorum_of_two_dials_both_named_peers() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    let proxies = proxies_to(&env, 2).await?;
+    let scanner = CBFScanner::from_hostnames(&proxies.iter().map(Proxy::peer).collect::<Vec<_>>())?
+        .with_required_peers(2);
+    let (_dir, mut wallet) = new_wallet()?;
+
+    tokio::time::timeout(Duration::from_secs(60), wallet.sync_all(&scanner))
+        .await
+        .context("the sync did not end")??;
+    ensure_at(&wallet, 101)?;
+    let dials: Vec<usize> = proxies.iter().map(Proxy::accepted).collect();
+    ensure!(dials == [1, 1], "{dials:?} dials, not one per peer");
+    for proxy in &proxies {
+        no_relayed_connections(proxy).await?;
+    }
+    no_inbound_peers(&env).await
+}
+
+/// The quorum peers are not spares: with a quorum of two and exactly two named peers, a sync that
+/// loses one of them fails without a redial, while a third named peer takes the lost one's place
+/// and the same sync completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quorum_sync_outlasts_the_loss_of_a_peer_only_with_a_spare_named_peer() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    for (named, survives) in [(2, false), (3, true)] {
+        let proxies = proxies_to(&env, named).await?;
+        // Time to see both quorum peers connected before the filters are asked for.
+        for proxy in &proxies {
+            proxy.delay("cfheaders", Duration::from_secs(2));
+        }
+        let scanner =
+            CBFScanner::from_hostnames(&proxies.iter().map(Proxy::peer).collect::<Vec<_>>())?
+                .with_required_peers(2);
+        let (_dir, mut wallet) = new_wallet()?;
+        let cut_one = async {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let open: Vec<usize> = (0..named).filter(|&i| proxies[i].open() > 0).collect();
+                if let [first, _] = open[..] {
+                    proxies[first].set(Mode::Cut);
+                    return Ok(first);
+                }
+                ensure!(Instant::now() < deadline, "the node dialed {open:?} only");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (result, cut) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(60), wallet.sync_all(&scanner)),
+            cut_one
+        );
+        let cut = cut?;
+        // Dials that come later than the sync's end count too.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let dials: Vec<usize> = proxies.iter().map(Proxy::accepted).collect();
+        if survives {
+            ensure!(
+                matches!(result, Ok(Ok(()))),
+                "{named} named: the sync {}",
+                outcome(&result)
+            );
+            ensure_at(&wallet, 101)?;
+            ensure!(dials == vec![1; named], "{named} named: {dials:?} dials");
+        } else {
+            // The node lost a quorum peer past its header sync and stopped for want of one.
+            ensure!(
+                matches!(
+                    &result,
+                    Ok(Err(WalletErrorKind::ChainDataSource(
+                        ChainDataSourceError::Scanner(SyncError::Updates(_))
+                    )))
+                ),
+                "{named} named: the sync {}, not halted for want of its quorum",
+                outcome(&result)
+            );
+            ensure!(
+                dials[cut] == 1,
+                "{named} named: the cut peer dialed again, {dials:?}"
+            );
+        }
+        for proxy in &proxies {
+            proxy.reset();
+            no_relayed_connections(proxy).await?;
+        }
+        no_inbound_peers(&env).await?;
+    }
+    Ok(())
+}
+
+/// With a quorum of two, a named peer that lies about the filter headers is caught by the
+/// quorum: the node asks both named peers, finds their filter headers in conflict before it asks
+/// for any filter, and drops a peer; the sync lacks its quorum and fails, and the wallet applies
+/// nothing. The failure is no refusal of headers, so it starts no deeper scan. A node that asked
+/// one peer would either take the honest peer's word and succeed, or take the lie and catch it
+/// only at a filter, which it would have asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quorum_sync_with_a_peer_that_lies_about_filter_headers_fails_and_applies_nothing()
+-> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    let proxies = proxies_to(&env, 2).await?;
+    let scanner = CBFScanner::from_hostnames(&proxies.iter().map(Proxy::peer).collect::<Vec<_>>())?
+        .with_required_peers(2);
+    let (_dir, mut wallet) = new_wallet()?;
+    tokio::time::timeout(Duration::from_secs(60), wallet.sync_all(&scanner))
+        .await
+        .context("the first sync did not end")??;
+    ensure_at(&wallet, 101)?;
+    let address = wallet.peek_address(KeychainKind::External, 0).address;
+    env.fund_address(&address, Amount::from_sat(100_000))?;
+    env.mine_blocks(1)?;
+
+    let count = |of: fn(&Proxy) -> usize| proxies.iter().map(of).collect::<Vec<_>>();
+    let (dials_before, filters_before) = (count(Proxy::accepted), count(Proxy::cfilters_asked));
+    proxies[1].corrupt_next("cfheaders");
+    let result = tokio::time::timeout(Duration::from_secs(60), wallet.sync_all(&scanner)).await;
+    let since = |before: &[usize], now: Vec<usize>| -> Vec<usize> {
+        now.iter()
+            .zip(before)
+            .map(|(now, before)| now - before)
+            .collect()
+    };
+    let dials = since(&dials_before, count(Proxy::accepted));
+    let filters = since(&filters_before, count(Proxy::cfilters_asked));
+
+    ensure!(
+        proxies[1].corrupted(),
+        "no filter headers were altered; the sync {}",
+        outcome(&result)
+    );
+    let halted = matches!(
+        &result,
+        Ok(Err(WalletErrorKind::ChainDataSource(
+            ChainDataSourceError::Scanner(SyncError::Updates(_))
+        )))
+    );
+    ensure!(
+        halted,
+        "the sync {}, not halted for want of its quorum",
+        outcome(&result)
+    );
+    ensure!(
+        dials == [1, 1] && filters == [0, 0],
+        "{dials:?} dials and {filters:?} filter requests, not both peers asked and the lie caught \
+         before any filter"
+    );
+    ensure_at(&wallet, 101)?;
+    ensure!(
+        wallet.full_balance().total() == Amount::ZERO,
+        "the wallet applied a balance of {}",
+        wallet.full_balance().total()
+    );
+    for proxy in &proxies {
+        proxy.reset();
+        no_relayed_connections(proxy).await?;
+    }
+    no_inbound_peers(&env).await
+}
+
+/// A restore whose node stops on its own right after a complete pass, before the sync's
+/// shutdown reaches it, keeps that pass up to its payment: the same sync goes on from the
+/// payment's block, not from genesis, and ends synced, with the payment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_whose_node_stops_right_after_its_pass_goes_on_from_its_last_payment()
+-> Result<()> {
+    restore_whose_node_stops_after_its_pass(Path::Held).await
+}
+
+/// As above, through the split sync that the wallet service runs: the scan of the copy records
+/// the reveal of the cut part and the joined parts, and the apply replays them onto the wallet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_whose_node_stops_right_after_its_pass_goes_on_from_its_last_payment_in_a_split_sync()
+-> Result<()> {
+    restore_whose_node_stops_after_its_pass(Path::Split).await
+}
+
+/// How a test syncs a wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    /// `sync_all`, with the wallet held throughout.
+    Held,
+    /// The split sync of the wallet service: prepare, scan without the wallet, apply.
+    Split,
+}
+
+/// Syncs `wallet` through `scanner` on `path`, within 60 s.
+async fn sync_on(path: Path, wallet: &mut BMPWallet, scanner: &CBFScanner) -> Result<()> {
+    let sync = async {
+        match path {
+            Path::Held => Ok(wallet.sync_all(scanner).await?),
+            Path::Split => {
+                // Applied also when the scan failed, as the wallet service does, so that what
+                // finished passes found is kept.
+                let found = wallet.prepare_sync()?.scan(scanner).await;
+                let failed = found.error().map(ToString::to_string);
+                let applied = wallet.apply_sync(found)?;
+                if let Some(e) = failed {
+                    anyhow::bail!("the scan failed: {e}, and was {applied:?}");
+                }
+                ensure!(applied == SyncApplied::Applied, "the sync was {applied:?}");
+                Ok(())
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), sync)
+        .await
+        .context("the sync did not end")?
+}
+
+/// A pause before the shutdown that, at its first call once `armed`, cuts `proxy` so that the
+/// node loses its only peer, waits until the node has stopped on its own, then opens the proxy
+/// again unless `keep_cut`. A node still running after 20 s leaves the pause too, and the test's
+/// assertions on the cut then fail.
+fn cut_once(proxy: &Arc<Proxy>, armed: &Arc<AtomicBool>, keep_cut: bool) -> chain::Pause {
+    cut_once_then(proxy, armed, keep_cut, None)
+}
+
+/// Something a test does on the node while the sync's node is cut, before the proxy opens again.
+type WhileCut = Arc<dyn Fn() + Send + Sync>;
+
+/// [`cut_once`], which also runs `while_cut`, if any, once the node has stopped.
+fn cut_once_then(
+    proxy: &Arc<Proxy>,
+    armed: &Arc<AtomicBool>,
+    keep_cut: bool,
+    while_cut: Option<WhileCut>,
+) -> chain::Pause {
+    let proxy = Arc::clone(proxy);
+    let armed = Arc::clone(armed);
+    Arc::new(move |node: chain::NodeProbe| {
+        let proxy = Arc::clone(&proxy);
+        let armed = Arc::clone(&armed);
+        let while_cut = while_cut.clone();
+        Box::pin(async move {
+            if armed.swap(false, Ordering::SeqCst) {
+                proxy.set(Mode::Cut);
+                let _closed = no_relayed_connections(&proxy).await;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while node.is_running() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if let Some(while_cut) = while_cut {
+                    // It records its own outcome for the test to check.
+                    let _ran = tokio::task::spawn_blocking(move || while_cut()).await;
+                }
+                if !keep_cut {
+                    proxy.reset();
+                }
+            }
+        })
+    })
+}
+
+/// A restore paid to external index 3 at `paid_at`, 4 blocks below the tip, through a proxy whose
+/// node is cut once after its first pass.
+struct CutRestore {
+    env: TestEnv,
+    restored: BMPWallet,
+    /// Holds the restore's files, so bound until the test ends.
+    _dir: TempDir,
+    proxy: Arc<Proxy>,
+    scanner: CBFScanner,
+    txid: bdk_wallet::bitcoin::Txid,
+    paid_at: u32,
+    amount: Amount,
+    /// With [`Spend::WhileCut`], how the spend of the payment fared, once the node was cut.
+    spent: SpendOutcome,
+}
+
+/// Whether a [`CutRestore`] also spends its payment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spend {
+    No,
+    /// With the seed's original wallet, all of it to the node's wallet, so with no change, mined
+    /// in one block while the restore's node is cut, after its first pass.
+    WhileCut,
+}
+
+/// The spend's txid once mined and in the node's filter index, or why not.
+type SpendOutcome = Arc<std::sync::Mutex<Option<Result<bdk_wallet::bitcoin::Txid, String>>>>;
+
+async fn cut_restore(keep_cut: bool, coin: Spend) -> Result<CutRestore> {
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    let password: Password = "Regtest-Passw0rd".parse()?;
+    let (_original_dir, mut original) = new_wallet()?;
+    let words = original.get_seed_phrase(&password)?;
+    let address = original.peek_address(KeychainKind::External, 3).address;
+    let amount = Amount::from_sat(100_000);
+    let txid = env.fund_address(&address, amount)?;
+    env.mine_blocks(1)?;
+    let paid_at = u32::try_from(env.block_count()?)?;
+    env.mine_blocks(4)?;
+    let spent = SpendOutcome::default();
+    let while_cut = match coin {
+        Spend::No => None,
+        Spend::WhileCut => Some(spend_while_cut(&env, &mut original, &spent).await?),
+    };
+    drop(original);
+    let dir = tempfile::tempdir()?;
+    let restored = BMPWallet::restore(dir.path().into(), &words, &password, Network::Regtest)?;
+    let peer = env
+        .p2p_socket_addr()
+        .context("the node listens for peers")?;
+    let proxy = Arc::new(Proxy::start(peer.into()).await?);
+    let armed = Arc::new(AtomicBool::new(true));
+    let pause = cut_once_then(&proxy, &armed, keep_cut, while_cut);
+    let scanner = CBFScanner::from_hostnames(&[proxy.peer()])?.with_pause_before_shutdown(pause);
+    Ok(CutRestore {
+        env,
+        restored,
+        _dir: dir,
+        proxy,
+        scanner,
+        txid,
+        paid_at,
+        amount,
+        spent,
+    })
+}
+
+/// Signs, with `original` synced straight from the node, a spend of all its coins to the node's
+/// wallet, and returns what sends and mines it, then waits for the node's filter index, recording
+/// the outcome in `spent`.
+async fn spend_while_cut(
+    env: &TestEnv,
+    original: &mut BMPWallet,
+    spent: &SpendOutcome,
+) -> Result<WhileCut> {
+    original.sync_all(&scanner(env)?).await?;
+    let mut builder = original.build_tx();
+    builder
+        .drain_wallet()
+        .drain_to(env.new_address()?.script_pubkey())
+        .fee_rate(bdk_wallet::bitcoin::FeeRate::from_sat_per_vb_u32(2));
+    let mut psbt = builder.finish()?;
+    original.sign(&mut psbt, bdk_wallet::SignOptions::default())?;
+    let tx = psbt.extract_tx()?;
+    ensure!(tx.output.len() == 1, "the spend has change: {tx:?}");
+    let rpc = env.bitcoin_core_rpc_client()?;
+    let miner = env.new_address()?;
+    let spent = Arc::clone(spent);
+    Ok(Arc::new(move || {
+        let outcome = (|| -> Result<bdk_wallet::bitcoin::Txid> {
+            let txid = rpc.send_raw_transaction(&tx)?;
+            rpc.generate_to_address(1, &miner)?;
+            let best = rpc.get_block_count()?;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let index = rpc.get_index_info()?.basic_block_filter_index;
+                if index
+                    .is_none_or(|index| index.synced && u64::from(index.best_block_height) >= best)
+                {
+                    return Ok(txid);
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "the filter index is behind {best}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })();
+        *spent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(outcome.map_err(|e| format!("{e:#}")));
+    }))
+}
+
+/// Fails unless `wallet` shows `txid` confirmed at `height` and a confirmed balance of `amount`.
+fn ensure_paid(
+    wallet: &BMPWallet,
+    txid: bdk_wallet::bitcoin::Txid,
+    height: u32,
+    amount: Amount,
+) -> Result<()> {
+    let shown = wallet
+        .list_transactions()
+        .into_iter()
+        .find(|tx| tx.tx_id == txid)
+        .context("the payment is not shown")?;
+    ensure!(
+        shown.block_height == Some(height),
+        "shown at {:?}, not at {height}",
+        shown.block_height
+    );
+    ensure!(wallet.full_balance().confirmed == amount);
+    Ok(())
+}
+
+async fn restore_whose_node_stops_after_its_pass(path: Path) -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let CutRestore {
+        env,
+        mut restored,
+        proxy,
+        scanner,
+        txid,
+        paid_at,
+        amount,
+        _dir,
+        spent: _,
+    } = cut_restore(false, Spend::No).await?;
+
+    sync_on(path, &mut restored, &scanner).await?;
+
+    ensure_paid(&restored, txid, paid_at, amount)?;
+    ensure_at(&restored, paid_at + 4)?;
+    let starts = proxy.cfheaders_starts();
+    ensure!(
+        starts.first() == Some(&1) && starts.last() == Some(&(paid_at + 1)),
+        "filter headers asked from {starts:?}, not from genesis and then from the payment"
+    );
+    ensure!(
+        !starts[1..].contains(&1),
+        "the pass was redone from genesis: {starts:?}"
+    );
+    no_relayed_connections(&proxy).await?;
+    no_inbound_peers(&env).await
+}
+
+/// A restore that goes on from a cut sees a spend of a coin that its cut part found, mined while
+/// its node was cut, although the spend pays nothing back to the wallet: the pass from the cut
+/// knows the coin, so the restore ends with the coin spent, not shown as spendable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_goes_on_from_a_cut_sees_a_spend_without_change_of_a_coin_found_before_it()
+-> Result<()> {
+    restore_whose_coin_is_spent_while_cut(Path::Held).await
+}
+
+/// As above, through the split sync that the wallet service runs, whose scan reads a copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_goes_on_from_a_cut_sees_a_spend_without_change_of_a_coin_found_before_it_in_a_split_sync()
+-> Result<()> {
+    restore_whose_coin_is_spent_while_cut(Path::Split).await
+}
+
+async fn restore_whose_coin_is_spent_while_cut(path: Path) -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let CutRestore {
+        env,
+        mut restored,
+        proxy,
+        scanner,
+        txid,
+        paid_at,
+        _dir,
+        spent,
+        ..
+    } = cut_restore(false, Spend::WhileCut).await?;
+
+    sync_on(path, &mut restored, &scanner).await?;
+
+    let spend_txid = spent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .context("the node was not cut")?
+        .map_err(anyhow::Error::msg)?;
+    ensure!(!restored.is_recovering());
+    ensure_at(&restored, paid_at + 5)?;
+    let starts = proxy.cfheaders_starts();
+    ensure!(
+        starts == [1, paid_at + 1],
+        "filter headers asked from {starts:?}, not from genesis and then from the payment"
+    );
+    let shown: Vec<_> = restored
+        .list_transactions()
+        .into_iter()
+        .map(|tx| (tx.tx_id, tx.block_height))
+        .collect();
+    ensure!(
+        shown.contains(&(txid, Some(paid_at))) && shown.contains(&(spend_txid, Some(paid_at + 5))),
+        "the payment at {paid_at} and its spend at {} are not both shown: {shown:?}",
+        paid_at + 5
+    );
+    let balance = restored.full_balance();
+    ensure!(
+        balance.total() == Amount::ZERO,
+        "the spent coin still counts: {balance:?}"
+    );
+    ensure!(restored.list_unspent().count() == 0, "a coin is shown");
+    no_relayed_connections(&proxy).await?;
+    no_inbound_peers(&env).await
+}
+
+/// The cut part of a restore lives only in its sync: if the pass that goes on from the cut
+/// fails too, as its peer is still away, the sync fails, the wallet still counts as
+/// recovering, and the next sync scans again from genesis and ends synced, with the payment.
+/// So a peer that stays away for longer than the follow-up pass costs the whole pass again,
+/// but never a payment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_whose_pass_after_a_cut_fails_too_scans_again_from_genesis_at_the_next_sync()
+-> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let CutRestore {
+        env,
+        mut restored,
+        proxy,
+        scanner,
+        txid,
+        paid_at,
+        amount,
+        _dir,
+        spent: _,
+    } = cut_restore(true, Spend::No).await?;
+
+    let failed = sync_on(Path::Split, &mut restored, &scanner).await;
+    // `SyncError::Updates`: the node halted for want of a peer, not the test's timeout.
+    ensure!(
+        failed
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("stopped before producing updates")),
+        "the sync with its peer away did not fail with its node halted: {failed:?}"
+    );
+    ensure!(restored.is_recovering(), "the restore counts as done");
+    proxy.reset();
+    sync_on(Path::Split, &mut restored, &scanner).await?;
+
+    ensure_paid(&restored, txid, paid_at, amount)?;
+    ensure_at(&restored, paid_at + 4)?;
+    ensure!(!restored.is_recovering());
+    let starts = proxy.cfheaders_starts();
+    ensure!(
+        starts == [1, 1],
+        "filter headers asked from {starts:?}, not from genesis in each sync"
+    );
+    no_relayed_connections(&proxy).await?;
+    no_inbound_peers(&env).await
+}
+
+/// A synced wallet whose node stops on its own right after a complete pass, through the split
+/// sync: the cut part is applied, the same sync goes on from the wallet's checkpoint, now at the
+/// cut, and the result applies with the payment, where the whole sync used to fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_synced_wallet_whose_node_stops_right_after_its_pass_applies_it_in_a_split_sync()
+-> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut env = TestEnv::node_only()?;
+    env.mine_blocks(101)?;
+    let peer = env
+        .p2p_socket_addr()
+        .context("the node listens for peers")?;
+    let proxy = Arc::new(Proxy::start(peer.into()).await?);
+    let armed = Arc::new(AtomicBool::new(false));
+    let scanner = CBFScanner::from_hostnames(&[proxy.peer()])?
+        .with_pause_before_shutdown(cut_once(&proxy, &armed, false));
+    let (_dir, mut wallet) = new_wallet()?;
+    sync_on(Path::Split, &mut wallet, &scanner).await?;
+    ensure_at(&wallet, 101)?;
+    let address = wallet.peek_address(KeychainKind::External, 0).address;
+    let amount = Amount::from_sat(100_000);
+    let txid = env.fund_address(&address, amount)?;
+    env.mine_blocks(1)?;
+    let paid_at = u32::try_from(env.block_count()?)?;
+    env.mine_blocks(4)?;
+    let before = proxy.cfheaders_starts().len();
+
+    armed.store(true, Ordering::SeqCst);
+    sync_on(Path::Split, &mut wallet, &scanner).await?;
+
+    ensure!(!armed.load(Ordering::SeqCst), "the node was not cut");
+    ensure_paid(&wallet, txid, paid_at, amount)?;
+    ensure_at(&wallet, paid_at + 4)?;
+    let starts = proxy.cfheaders_starts().split_off(before);
+    // The walk-back of the second pass starts above that of the first only if the cut part,
+    // which ends at the payment's block above the first one's tip, was applied in between.
+    ensure!(
+        matches!(starts[..], [first, next] if next > first),
+        "filter headers asked from {starts:?}, not once more from higher after the cut"
+    );
+    no_relayed_connections(&proxy).await?;
+    no_inbound_peers(&env).await
+}
+
+/// `count` proxies to the node's P2P port.
+async fn proxies_to(env: &TestEnv, count: usize) -> Result<Vec<Proxy>> {
+    let peer = env
+        .p2p_socket_addr()
+        .context("the node listens for peers")?;
+    let mut proxies = Vec::with_capacity(count);
+    for _ in 0..count {
+        proxies.push(Proxy::start(peer.into()).await?);
+    }
+    Ok(proxies)
 }
 
 /// A node ends its connection to a peer once it has lasted the node's maximum connection time,
@@ -992,10 +1668,19 @@ async fn the_engine_node_stops_cleanly_when_a_peer_drops_and_comes_back_with_it(
     // Each call may start the node again, at most once per pause, and each start dials the cut
     // peer once.
     let watched = Instant::now();
+    let mut failed_reads = 0_u32;
     while watched.elapsed() < RESTART_PAUSE + Duration::from_secs(2) {
-        let _ = chain.tip().await;
+        // A stop for a lost peer is no planned restart, so the chain driver counts its reads.
+        if let Err(e) = chain.tip().await {
+            ensure!(
+                !is_planned_restart(&e),
+                "a lost peer read as a planned restart: {e}"
+            );
+            failed_reads += 1;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    ensure!(failed_reads > 0, "no read failed while the peer was cut");
     let window = watched.elapsed();
     let starts = usize::try_from(window.as_millis() / RESTART_PAUSE.as_millis())? + 1;
     let redials = cut.accepted() - dials;

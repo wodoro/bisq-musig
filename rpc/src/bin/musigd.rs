@@ -1,4 +1,4 @@
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -83,13 +83,23 @@ struct Cli {
     #[arg(long, default_value = "regtest")]
     wallet_network: Network,
 
-    /// Peer (host:port) for compact-block-filter syncing of the BMP wallet. Repeatable. Needed
-    /// with --wallet-dir on every network but regtest. With no peer the wallet does not sync: it
-    /// sees no funds, and a wallet that has not synced hands out no address and makes no payment
-    /// after a restart, nor a restored one at all. A sync dials these peers only and fails once
-    /// it has lost all of them, and the next poll starts it over; name two or more for a wallet
-    /// restore, whose scan may take hours. A second peer is a failover only, not a cross-check:
-    /// the sync trusts whichever peer serves it.
+    /// Peer (host:port) for compact-block-filter syncing of the BMP wallet. Repeatable; a peer
+    /// named twice counts once. An IPv4 address goes as four decimal numbers, an IPv6 one in
+    /// brackets. Needed with --wallet-dir on every network but regtest, and on mainnet two peers
+    /// on distinct IP addresses at least: a mainnet sync asks two peers to agree on every filter
+    /// header, so that one alone cannot hide a payment. On mainnet each peer must be an IP
+    /// address, as a host name can resolve to several addresses of one node, each dialed as a
+    /// peer of its own, and two peers on one IP address count once. With no peer the wallet does
+    /// not sync: it sees no funds, and a wallet that has not synced hands out no address and makes
+    /// no payment after a restart, nor a restored one at all. A sync dials these peers only and
+    /// fails once it has fewer live peers than it needs and no named peer left to dial, and the
+    /// next poll starts it over. On the test networks a second peer is a failover only, not a
+    /// cross-check: the sync trusts whichever peer serves it. On mainnet a sync outlasts the loss
+    /// of a peer only with a third named one, and musigd warns at start without one. The quorum
+    /// checks only as far as the peers are independent: name nodes run apart, reached over paths
+    /// no one party controls; two addresses of one machine (its IPv4 and its IPv6 one) still count
+    /// as two peers. Name more than the network needs for a wallet restore, whose scan may take
+    /// hours.
     #[arg(long = "wallet-peer")]
     wallet_peers: Vec<String>,
 
@@ -181,16 +191,96 @@ fn check_node(wallet: Network, node: NodeChain) -> Result<(), Failure> {
 /// Without a `--wallet-peer` the BMP wallet has no chain data source, so it never syncs: it sees
 /// no funds, and a wallet that has not synced yet, reloaded at a restart or restored, hands out no
 /// address and makes no payment for good. Only regtest, a developer's network, runs so, with a
-/// warning.
-fn check_wallet_source(has_wallet: bool, has_peers: bool, network: Network) -> Result<(), Failure> {
-    if has_wallet && !has_peers && !matches!(network, Network::Regtest) {
+/// warning. Off regtest the wallet also needs as many peers as the quorum of its network
+/// ([`chain::required_peers`]), as its sync asks that many to agree on every filter header and
+/// could never start with fewer: `peers` as [`distinct_peers`] counts them, by IP address on
+/// mainnet.
+fn check_wallet_source(
+    has_wallet: bool,
+    peers: &[String],
+    network: Network,
+) -> Result<(), Failure> {
+    if !has_wallet || matches!(network, Network::Regtest) {
+        return Ok(());
+    }
+    if peers.is_empty() {
         return Err(Failure::config(format!(
             "--wallet-dir on {network} needs a --wallet-peer: without one the wallet never syncs, \
              sees no funds, and after a restart or a restore hands out no address and makes no \
              payment (--chain-watch watches the trades only)"
         )));
     }
+    let quorum = chain::required_peers(network);
+    if peers.len() < usize::from(quorum) {
+        return Err(Failure::config(format!(
+            "--wallet-dir on {network} needs {quorum} --wallet-peer peers on distinct IP \
+             addresses, not {}: its sync asks that many to agree on every compact block filter \
+             header, so that one peer cannot hide a payment from the wallet, and it stops once it \
+             lacks one; name more than {quorum} for a sync to outlast the loss of a peer",
+            peers.len()
+        )));
+    }
     Ok(())
+}
+
+/// The warning for a wallet that names exactly the quorum of `peers` its network asks, where
+/// that is more than one, as on mainnet: quorum peers are no spares, so its sync stops at the
+/// first peer it loses.
+fn spare_peer_warning(has_wallet: bool, peers: usize, network: Network) -> Option<String> {
+    let quorum = usize::from(chain::required_peers(network));
+    (has_wallet && quorum > 1 && peers == quorum).then(|| {
+        format!(
+            "--wallet-dir on {network} names {peers} --wallet-peer peers, exactly the quorum that \
+             must agree on every filter header, and no spare: a sync stops at the first peer it \
+             loses (a drop, an answer later than the response timeout, a restart of the peer), so \
+             a long scan, as a restore's, may take many syncs or not finish. Name at least one \
+             more peer."
+        )
+    })
+}
+
+/// `peers` in their order, each address once ([`chain::PeerAddress`]: spellings of one IP
+/// address, `localhost` and the IPv4 loopback, a host name in any case). On `network`'s quorum
+/// of more than one, as on mainnet, each must be an IP address, and peers on one IP address count
+/// once, whatever their ports: `bip157` resolves a host name to every address it has and dials
+/// each as a peer of its own, so one name of a dual-stack node, or of one party's nodes, would
+/// make up the whole quorum, and two ports of one address are one host. Two addresses of one
+/// machine (its IPv4 and its IPv6 one) still count twice: no check can tell them apart. Off
+/// mainnet two names of one node count twice too. A peer that is no `host:port` is kept by its
+/// spelling, for the parse to refuse.
+///
+/// # Errors
+/// A host name where the quorum is more than one.
+fn distinct_peers(peers: &[String], network: Network) -> Result<Vec<String>, Failure> {
+    /// What makes two peers one.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Key {
+        Ip(IpAddr),
+        Address(chain::PeerAddress),
+        Unparsed(String),
+    }
+    let by_ip = chain::required_peers(network) > 1;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut kept = Vec::new();
+    for peer in peers {
+        let trimmed = peer.trim();
+        let key = match chain::peer_address(trimmed) {
+            Err(_) => Key::Unparsed(trimmed.to_ascii_lowercase()),
+            Ok(address) if by_ip => Key::Ip(address.ip().ok_or_else(|| {
+                Failure::config(format!(
+                    "--wallet-peer {trimmed:?} on {network} must be an IP address with its port, \
+                     as 203.0.113.5:8333 or [2001:db8::5]:8333, not a host name: a host name \
+                     can resolve to several addresses of one node, which would then make up the \
+                     whole quorum that must agree on every filter header"
+                ))
+            })?),
+            Ok(address) => Key::Address(address),
+        };
+        if seen.insert(key) {
+            kept.push(peer.clone());
+        }
+    }
+    Ok(kept)
 }
 
 /// What the chain engine runs on.
@@ -410,12 +500,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
              reach the node through a tunnel or a loopback address."
         );
     }
-    let peers = CBFScanner::from_hostnames(&cli.wallet_peers).map_err(Failure::config)?;
-    check_wallet_source(
+    // A peer named twice would be dialed twice, and with a quorum it could stand in for a second
+    // node.
+    let peer_names = distinct_peers(&cli.wallet_peers, cli.wallet_network)?;
+    let peers = CBFScanner::from_hostnames(&peer_names).map_err(Failure::config)?;
+    check_wallet_source(cli.wallet_dir.is_some(), &peer_names, cli.wallet_network)?;
+    if let Some(warning) = spare_peer_warning(
         cli.wallet_dir.is_some(),
-        !peers.peers.is_empty(),
+        peer_names.len(),
         cli.wallet_network,
-    )?;
+    ) {
+        warn!("{warning}");
+    }
 
     lifecycle::block_on_bounded(
         serve(cli, &data_dir, owner, auth, peers),
@@ -448,9 +544,7 @@ fn is_loopback_url(url: &str) -> bool {
         host_port.split(':').next().unwrap_or_default()
     };
     host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The Bitcoin Core RPC credentials of `file`, or none without a file. A file without both a
@@ -761,14 +855,136 @@ mod tests {
     #[test]
     fn a_wallet_without_a_peer_is_a_config_error_off_regtest() {
         use Network::{Bitcoin, Regtest, Signet, Testnet, Testnet4};
+        const PEER: &str = "127.0.0.1:18444";
+        let none: &[String] = &[];
+        let two = [PEER.to_owned(), "127.0.0.2:18444".to_owned()];
         for network in [Signet, Testnet, Testnet4, Bitcoin] {
-            let failure = check_wallet_source(true, false, network).expect_err("no peer");
+            let failure = check_wallet_source(true, none, network).expect_err("no peer");
             assert_eq!(failure.exit_code(), exit_code::CONFIG);
             assert!(failure.to_string().contains("--wallet-peer"), "{failure}");
-            assert!(check_wallet_source(true, true, network).is_ok());
-            assert!(check_wallet_source(false, false, network).is_ok());
+            assert!(check_wallet_source(true, &two, network).is_ok());
+            assert!(check_wallet_source(false, none, network).is_ok());
         }
-        assert!(check_wallet_source(true, false, Regtest).is_ok());
+        assert!(check_wallet_source(true, none, Regtest).is_ok());
+    }
+
+    #[test]
+    fn a_mainnet_wallet_needs_as_many_distinct_peers_as_the_quorum() {
+        use Network::{Bitcoin, Regtest, Signet, Testnet, Testnet4};
+        const PEER: &str = "127.0.0.1:18444";
+        let one = [PEER.to_owned()];
+        let failure = check_wallet_source(true, &one, Bitcoin).expect_err("one peer");
+        assert_eq!(failure.exit_code(), exit_code::CONFIG);
+        assert!(
+            failure
+                .to_string()
+                .contains("needs 2 --wallet-peer peers on distinct IP addresses, not 1"),
+            "{failure}"
+        );
+        assert!(check_wallet_source(false, &one, Bitcoin).is_ok());
+        for network in [Signet, Testnet, Testnet4, Regtest] {
+            assert!(
+                check_wallet_source(true, &one, network).is_ok(),
+                "{network}"
+            );
+        }
+        // Off mainnet a host name is a peer, one per name in any case.
+        let named = [
+            PEER.to_owned(),
+            format!(" {PEER} "),
+            "Node.Example:8333".to_owned(),
+            "node.example:8333".to_owned(),
+        ];
+        let distinct = distinct_peers(&named, Signet).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(distinct, [PEER.to_owned(), "Node.Example:8333".to_owned()]);
+        assert!(check_wallet_source(true, &distinct, Signet).is_ok());
+        let twice = distinct_peers(&[PEER.to_owned(), PEER.to_owned()], Bitcoin)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(check_wallet_source(true, &twice, Bitcoin).is_err());
+        // Spellings that the peer parser reads as one address count once.
+        for network in [Bitcoin, Signet] {
+            for one_node in [
+                ["localhost:18444", PEER],
+                ["[::1]:8333", "[0:0:0:0:0:0:0:1]:8333"],
+                ["[::ffff:127.0.0.1]:18444", PEER],
+            ] {
+                let named = one_node.map(str::to_owned);
+                assert_eq!(
+                    distinct_peers(&named, network).unwrap_or_else(|e| panic!("{e}")),
+                    named[..1],
+                    "{network} {one_node:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wallet_with_exactly_the_quorum_of_peers_is_warned_of_on_mainnet_only() {
+        use Network::{Bitcoin, Regtest, Signet};
+        let warning = spare_peer_warning(true, 2, Bitcoin).expect("no spare");
+        assert!(
+            warning.contains("no spare") && warning.contains("Name at least one more peer"),
+            "{warning}"
+        );
+        assert_eq!(spare_peer_warning(true, 3, Bitcoin), None);
+        assert_eq!(spare_peer_warning(false, 2, Bitcoin), None);
+        for network in [Signet, Regtest] {
+            assert_eq!(spare_peer_warning(true, 1, network), None, "{network}");
+        }
+    }
+
+    /// On mainnet a host name can resolve to several addresses, each dialed as a peer, so one
+    /// name could make up the quorum: each peer must be an IP address, and two ports of one IP
+    /// address count once. `localhost` is the IPv4 loopback, with no lookup.
+    #[test]
+    fn a_mainnet_wallet_counts_its_peers_by_ip_address_and_refuses_a_host_name() {
+        use Network::{Bitcoin, Signet};
+        let peers = |named: &[&str], network| {
+            distinct_peers(
+                &named.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>(),
+                network,
+            )
+        };
+        let failure = peers(&["203.0.113.5:8333", "node.example:8333"], Bitcoin)
+            .expect_err("a host name on mainnet");
+        assert_eq!(failure.exit_code(), exit_code::CONFIG);
+        assert!(
+            failure
+                .to_string()
+                .contains("--wallet-peer \"node.example:8333\" on bitcoin must be an IP address"),
+            "{failure}"
+        );
+        assert_eq!(
+            peers(&["node.example:8333", "other.example:8333"], Signet)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .len(),
+            2
+        );
+        let one_ip = peers(
+            &["127.0.0.1:8333", "127.0.0.1:8334", "localhost:8335"],
+            Bitcoin,
+        );
+        assert_eq!(one_ip.unwrap_or_else(|e| panic!("{e}")), ["127.0.0.1:8333"]);
+        assert!(
+            check_wallet_source(
+                true,
+                &peers(&["127.0.0.1:8333", "127.0.0.1:8334"], Bitcoin)
+                    .unwrap_or_else(|e| panic!("{e}")),
+                Bitcoin
+            )
+            .is_err()
+        );
+        // Two addresses of one machine still count twice: no check can tell.
+        let two =
+            peers(&["127.0.0.1:8333", "[::1]:8333"], Bitcoin).unwrap_or_else(|e| panic!("{e}"));
+        assert!(check_wallet_source(true, &two, Bitcoin).is_ok());
+        // Off mainnet two ports of one address are two peers, as before.
+        assert_eq!(
+            peers(&["127.0.0.1:8333", "127.0.0.1:8334"], Signet)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .len(),
+            2
+        );
     }
 
     #[test]

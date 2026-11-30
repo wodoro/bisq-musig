@@ -124,7 +124,8 @@ fn descriptor_id(wallet: &Wallet) -> DescriptorId {
 /// poll fetches and matches the filters of every block from block 0, hours instead of seconds.
 /// `apply_sync` warns about a scan that read below the copies, so check this depth when
 /// `bdk_kyoto` is upgraded and when that warning shows.
-const RECENT_CHECKPOINTS: usize = 16;
+#[doc(hidden)]
+pub const RECENT_CHECKPOINTS: usize = 16;
 
 /// The scripts past the last revealed index that a copy above genesis watches at least, more than
 /// the wallet's own lookahead. A scan is stale once an index at or past its edge is revealed
@@ -297,11 +298,12 @@ impl BMPWallet {
             }
             .into());
         }
-        // Stale or not, the next scan will read as far down.
+        // Stale or not, the next scan will read as far down, unless it was the repair of a
+        // reorganization deeper than the copies, which the scan logged.
         if scanned.read_below_copies() {
             tracing::warn!(
-                "A sync scan read below the checkpoints of every copy; check RECENT_CHECKPOINTS \
-                 against how far bdk_kyoto walks back."
+                "A sync scan read below the checkpoints of every copy; unless it repaired a deep \
+                 reorganization, check RECENT_CHECKPOINTS against how far bdk_kyoto walks back."
             );
         }
         let wallets = self.graph_wallets();

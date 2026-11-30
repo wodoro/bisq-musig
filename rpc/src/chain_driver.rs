@@ -198,6 +198,11 @@ impl ChainDriver {
         }
         match self.sync_once().await {
             Ok(()) => *failed_syncs = 0,
+            // Neither a failure nor a success: the filter node syncs again after a stop that
+            // is part of how `bip157` runs, for a bounded time.
+            Err(e) if chain::cbf::is_planned_restart(&e) => {
+                info!(error = %e, "Chain sync waits for the compact block filter node.");
+            }
             Err(e) => {
                 *failed_syncs = failed_syncs.saturating_add(1);
                 warn!(error = %e, failed_syncs, "Chain sync failed; retrying at the next tick.");

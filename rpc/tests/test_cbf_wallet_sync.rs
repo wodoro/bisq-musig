@@ -2,17 +2,16 @@
 //! from its seed words, and reorganized out of the chain. The node is the oracle: its UTXO set
 //! says which outputs to the wallet are confirmed, and at what height.
 
-use std::time::Instant;
-
 use anyhow::{Context as _, Result, ensure};
 use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::{Address, Amount, Network, Transaction, Txid, consensus};
 use bdk_wallet::serde_json::{Value, json};
-use chain::{CBFScanner, PEER_RESPONSE_TIMEOUT, SyncError};
+use chain::CBFScanner;
 use testenv::TestEnv;
-use wallet::bmp_wallet::{BMPWallet, RESTORE_LOOKAHEAD, WalletApi as _};
-use wallet::error::{ChainDataSourceError, WalletErrorKind};
+use wallet::bmp_wallet::{
+    BMPWallet, RECENT_CHECKPOINTS, RESTORE_LOOKAHEAD, SyncApplied, WalletApi as _,
+};
 use wallet::password::Password;
 
 fn password() -> Password {
@@ -247,47 +246,91 @@ async fn reorganized_out(depth: usize) -> Result<()> {
     Ok(())
 }
 
-/// A known limit, pinned so that a change to it shows: a reorganization one block deeper than
-/// the walk-back starts the next sync from a checkpoint of the stale branch. The peer's headers
-/// do not link to it, so the node bans its only peer and halts: every sync fails at once, well
-/// before any response timer, and the wallet keeps showing the payment confirmed at its old
-/// height while the node has it unconfirmed.
+/// A reorganization one block deeper than the walk-back starts the sync from a checkpoint of the
+/// stale branch. The peer's headers do not link to it, so the node bans its only peer and halts;
+/// the sync then scans again from the oldest of its recent checkpoints, below the fork, and the
+/// wallet shows the payment unconfirmed, as the node has it, on the node's chain.
 #[tokio::test]
-async fn a_reorganization_deeper_than_the_walk_back_leaves_the_wallet_on_its_stale_branch()
--> Result<()> {
+async fn a_reorganization_deeper_than_the_walk_back_is_repaired_by_a_deeper_scan() -> Result<()> {
     let Paid {
         mut env,
         mut wallet,
         address,
         txid,
         fork,
-        height: old,
+        ..
     } = paid_and_synced(WALK_BACK_DEPTH + 1).await?;
-    let stale_tip = wallet.latest_checkpoint().hash();
     env.reorg_onto_empty_blocks(fork, WALK_BACK_DEPTH + 2)?;
     ensure!(
         confirmed_at(&env, &address)?.is_empty(),
         "back in the mempool"
     );
 
-    for attempt in 1..=2 {
-        let started = Instant::now();
-        let result = wallet.sync_all(&cbf(&env)?).await;
-        let took = started.elapsed();
-        let error = result.err().context(format!("sync {attempt} succeeded"))?;
-        // `bdk_kyoto`'s update error has one variant: the node halted.
-        let halted = matches!(
-            &error,
-            WalletErrorKind::ChainDataSource(ChainDataSourceError::Scanner(SyncError::Updates(_)))
-        );
-        ensure!(
-            halted && took < PEER_RESPONSE_TIMEOUT,
-            "sync {attempt} failed after {took:?}, not with its node halted at once: {error}"
-        );
-    }
+    wallet.sync_all(&cbf(&env)?).await?;
 
-    assert_eq!(shown_height(&wallet, txid)?, Some(old));
-    assert_eq!(wallet.full_balance().confirmed, Amount::from_sat(100_000));
-    assert_eq!(wallet.latest_checkpoint().hash(), stale_tip);
+    assert_eq!(shown_height(&wallet, txid)?, None);
+    assert_eq!(wallet.full_balance().confirmed, Amount::ZERO);
+    assert_eq!(wallet.latest_checkpoint().hash(), env.best_block_hash()?);
+    Ok(())
+}
+
+/// A reorganization deeper than every checkpoint the split sync copies: the scan of the copy
+/// is refused at the walk-back and at the oldest recent checkpoint, scans again from genesis,
+/// and the result applies, with the payment shown at its height in the new branch, into which
+/// it was mined again.
+#[tokio::test]
+async fn a_reorganization_deeper_than_the_copied_checkpoints_is_repaired_from_genesis() -> Result<()>
+{
+    repaired_from_genesis(true).await
+}
+
+/// As above, with the payment back in the mempool and not mined again: the replay of the
+/// copy's updates onto the wallet drops the block of its old anchor, so it is shown
+/// unconfirmed, with no confirmed balance.
+#[tokio::test]
+async fn a_payment_reorganized_out_deeper_than_the_copied_checkpoints_is_no_longer_confirmed()
+-> Result<()> {
+    repaired_from_genesis(false).await
+}
+
+/// A wallet paid more than [`RECENT_CHECKPOINTS`] blocks deep, on a chain then reorganized from
+/// just below the payment, synced through the split sync; the payment is `mined_again` in the
+/// new branch or left in the mempool.
+async fn repaired_from_genesis(mined_again: bool) -> Result<()> {
+    let Paid {
+        mut env,
+        mut wallet,
+        address,
+        txid,
+        fork,
+        ..
+    } = paid_and_synced(RECENT_CHECKPOINTS + 1).await?;
+    env.reorg_onto_empty_blocks(fork, RECENT_CHECKPOINTS + 2)?;
+    ensure!(
+        confirmed_at(&env, &address)?.is_empty(),
+        "back in the mempool"
+    );
+    let height = if mined_again {
+        env.mine_blocks(1)?;
+        let [(_, height)] = confirmed_at(&env, &address)?[..] else {
+            anyhow::bail!("one confirmed payment expected in the new branch");
+        };
+        Some(height)
+    } else {
+        None
+    };
+
+    let scanned = wallet.prepare_sync()?.scan(&cbf(&env)?).await;
+    let applied = wallet.apply_sync(scanned)?;
+
+    assert_eq!(applied, SyncApplied::Applied);
+    assert_eq!(shown_height(&wallet, txid)?, height);
+    let confirmed = if mined_again {
+        Amount::from_sat(100_000)
+    } else {
+        Amount::ZERO
+    };
+    assert_eq!(wallet.full_balance().confirmed, confirmed);
+    assert_eq!(wallet.latest_checkpoint().hash(), env.best_block_hash()?);
     Ok(())
 }

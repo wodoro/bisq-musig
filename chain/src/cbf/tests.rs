@@ -679,6 +679,221 @@ async fn a_node_that_stopped_has_no_tip_until_one_started_again_has_synced() {
     assert!(h.chain.tip().await.is_err());
 }
 
+/// A read can start the node again before the task that saw the old one stop has told whether
+/// it was planned; the planned stop then still counts for the new node until it has synced.
+#[test]
+fn a_planned_stop_seen_after_the_node_was_started_again_still_reads_as_a_restart() {
+    let h = Harness::new(FILTER_KEEP);
+    let old = h.generation;
+    let newer = h.cache().restart();
+    h.cache().stopped(old);
+    let stopped_at = Instant::now();
+    h.cache().planned_stop(old, stopped_at);
+    assert!(h.cache().restarting(stopped_at));
+    h.cache().on_synced(newer, h.mine(vec![]));
+    assert!(!h.cache().restarting(stopped_at));
+}
+
+/// A stop gets the grace only if it came after a stale-tip warning, and the cache says why one
+/// that did does not count.
+#[test]
+fn only_a_stale_tip_stop_gets_the_grace_and_says_why_it_does_not() {
+    let h = Harness::new(FILTER_KEEP);
+    let tip = h.mine(vec![]);
+    h.emit_all();
+    let at = Instant::now();
+    let generation = h.generation;
+    h.cache().stopped(generation);
+    assert_eq!(note_stop(&h.chain.0.cache, generation, at, false), None);
+    assert!(!h.cache().restarting(at), "no stale-tip warning");
+    assert_eq!(
+        note_stop(&h.chain.0.cache, generation, at, true),
+        Some(StaleStop::Planned)
+    );
+    assert!(h.cache().restarting(at));
+
+    let again = h.cache().restart();
+    h.cache().on_synced(again, tip);
+    assert_eq!(
+        note_stop(&h.chain.0.cache, generation, at, true),
+        Some(StaleStop::Synced)
+    );
+    h.cache().stopped(again);
+    assert_eq!(
+        note_stop(&h.chain.0.cache, again, at, true),
+        Some(StaleStop::SameTip)
+    );
+    let newer = h.cache().restart();
+    h.cache().stopped(newer);
+    assert_eq!(
+        note_stop(&h.chain.0.cache, again, at, true),
+        Some(StaleStop::Superseded)
+    );
+}
+
+/// The tip that a stop counts against is the highest any node synced to, so peers that serve a
+/// restarted node one block less than they served before, and the next one the block again,
+/// gain no grace at either stop.
+#[test]
+fn a_planned_stop_after_a_restart_onto_a_lower_tip_is_no_restart() {
+    let h = Harness::new(FILTER_KEEP);
+    let lower = h.mine(vec![]);
+    let tip = h.mine(vec![]);
+    h.emit_all();
+    let stopped_at = Instant::now();
+    h.cache().stopped(h.generation);
+    h.cache().planned_stop(h.generation, stopped_at);
+    assert!(h.cache().restarting(stopped_at), "the first");
+
+    for (synced, what) in [(lower, "one block less"), (tip, "the block again")] {
+        let again = h.cache().restart();
+        h.cache().on_synced(again, synced);
+        h.cache().stopped(again);
+        h.cache().planned_stop(again, stopped_at);
+        assert!(!h.cache().restarting(stopped_at), "{what}");
+    }
+
+    let next = h.cache().restart();
+    h.cache().on_synced(next, h.mine(vec![]));
+    h.cache().stopped(next);
+    h.cache().planned_stop(next, stopped_at);
+    assert!(h.cache().restarting(stopped_at), "after a new block");
+}
+
+/// A planned note that comes late does not count for a node that stopped on its own since, nor
+/// for one two starts later: their stops were not planned.
+#[test]
+fn a_late_planned_stop_does_not_count_for_a_newer_node_that_stopped_since() {
+    let h = Harness::new(FILTER_KEEP);
+    let old = h.generation;
+    let newer = h.cache().restart();
+    h.cache().stopped(old);
+    h.cache().stopped(newer);
+    let stopped_at = Instant::now();
+    h.cache().planned_stop(old, stopped_at);
+    assert!(!h.cache().restarting(stopped_at), "the newer node stopped");
+
+    let old = h.cache().generation;
+    h.cache().restart();
+    h.cache().restart();
+    h.cache().stopped(old);
+    h.cache().planned_stop(old, stopped_at);
+    assert!(!h.cache().restarting(stopped_at), "two starts later");
+}
+
+/// A second stale-tip stop with no new block since the first is no planned restart: peers that
+/// withhold blocks would make every such stop one, so its reads count as failures again and
+/// the stale alert can follow. A new block in between makes the next stop planned again.
+#[test]
+fn a_planned_stop_at_the_tip_of_the_last_one_is_no_restart() {
+    let h = Harness::new(FILTER_KEEP);
+    let tip = h.mine(vec![]);
+    h.emit_all();
+    let stopped_at = Instant::now();
+    h.cache().stopped(h.generation);
+    h.cache().planned_stop(h.generation, stopped_at);
+    assert!(h.cache().restarting(stopped_at), "the first");
+
+    let again = h.cache().restart();
+    h.cache().on_synced(again, tip);
+    h.cache().stopped(again);
+    h.cache().planned_stop(again, stopped_at);
+    assert!(!h.cache().restarting(stopped_at), "no new block since");
+
+    let next = h.cache().restart();
+    h.cache().on_synced(next, h.mine(vec![]));
+    h.cache().stopped(next);
+    h.cache().planned_stop(next, stopped_at);
+    assert!(h.cache().restarting(stopped_at), "after a new block");
+}
+
+#[tokio::test]
+async fn a_planned_stop_reads_as_a_restart_until_synced_again_or_past_its_grace() {
+    let h = Harness::new(FILTER_KEEP);
+    let block = h.mine(vec![]);
+    h.emit_all();
+    h.cache().stopped(h.generation);
+    let stopped_at = Instant::now();
+    h.cache().planned_stop(h.generation, stopped_at);
+    let read = h.chain.tip().await.expect_err("nothing synced");
+    assert!(is_planned_restart(&read), "{read}");
+    assert!(h.cache().restarting(stopped_at + PLANNED_RESTART_GRACE / 2));
+    assert!(!h.cache().restarting(stopped_at + PLANNED_RESTART_GRACE));
+
+    let newer = h.cache().restart();
+    assert!(
+        is_planned_restart(&h.chain.tip().await.unwrap_err()),
+        "while it syncs"
+    );
+    h.cache().on_synced(newer, block);
+    assert_eq!(h.chain.tip().await.unwrap(), block);
+    h.cache().stopped(newer);
+    let read = h.chain.tip().await.expect_err("stopped");
+    assert!(!is_planned_restart(&read), "{read}");
+    assert!(!is_planned_restart(&backend_error("other")));
+}
+
+/// A stop counts as planned only if the node failed after warning of a stale tip, and only once
+/// the forwarder has seen its last warnings within the wait.
+#[tokio::test]
+async fn a_stop_is_planned_only_if_it_failed_after_a_stale_tip_warning_seen_in_time() {
+    use bdk_kyoto::bip157::tokio::sync::mpsc;
+    use bdk_kyoto::bip157::{Info, Warning};
+
+    const WAIT: Duration = Duration::from_millis(200);
+    // A forwarder of `warnings` and the signs it notes, with the node's channels held open, as
+    // by a node still stopping, if `open`.
+    let forwarder = |warnings: Vec<Warning>, open: bool| {
+        let (info, info_subscriber) = mpsc::channel(1);
+        let (warn, warning_subscriber) = mpsc::channel(8);
+        for warning in warnings {
+            warn.try_send(warning).unwrap();
+        }
+        let signs = Arc::new(NodeSigns::default());
+        let handle = tokio::spawn(CBFScanner::traces(
+            info_subscriber,
+            warning_subscriber,
+            None,
+            Arc::default(),
+            Arc::clone(&signs),
+        ));
+        (handle, signs, open.then_some((info, warn)))
+    };
+    let failed: Result<(), String> = Err("no reachable peers".to_owned());
+
+    let (handle, signs, _open) = forwarder(vec![Warning::PotentialStaleTip], false);
+    assert!(is_planned_stop(&failed, handle, &signs, WAIT).await);
+
+    let (handle, signs, _open) = forwarder(vec![Warning::CouldNotConnect], false);
+    assert!(
+        !is_planned_stop(&failed, handle, &signs, WAIT).await,
+        "no stale tip"
+    );
+
+    let (handle, signs, _open) = forwarder(vec![Warning::PotentialStaleTip], false);
+    tokio::task::yield_now().await;
+    assert!(
+        !is_planned_stop(&Ok::<(), String>(()), handle, &signs, WAIT).await,
+        "a clean stop"
+    );
+
+    let (handle, signs, open) = forwarder(vec![Warning::PotentialStaleTip], true);
+    assert!(
+        !is_planned_stop(&failed, handle, &signs, WAIT).await,
+        "the warnings not all seen"
+    );
+    drop(open);
+
+    // A node that saw a new tip after the warning rode it out, so its stop is no planned one.
+    let signs = NodeSigns::default();
+    signs.note(&Warning::PotentialStaleTip);
+    signs.note_info(&Info::NewChainHeight(10));
+    assert!(
+        !is_planned_stop(&failed, tokio::spawn(async {}), &signs, WAIT).await,
+        "a new tip after the warning"
+    );
+}
+
 #[test]
 fn a_stopped_node_is_started_again_but_not_within_the_pause_after_its_start() {
     let pause = RESTART_PAUSE;
