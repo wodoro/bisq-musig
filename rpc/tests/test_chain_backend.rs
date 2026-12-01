@@ -243,7 +243,7 @@ async fn a_parent_below_the_static_relay_floor_goes_out_only_in_a_truc_package()
     // INV-0005-13 against the node: a parent below the floor is refused alone. A child pays for
     // it only if both are version 3 (TRUC); Bitcoin Core refuses a version 2 parent below the
     // static floor even in a package, which bounds what a CPFP child can do for the version 2
-    // Warning Tx (RW-31).
+    // Warning Tx.
     let (_env, client, chain) = setup()?;
     let floor = chain
         .relay_floor()
@@ -289,7 +289,7 @@ async fn a_parent_below_the_static_relay_floor_goes_out_only_in_a_truc_package()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parent_below_the_dynamic_mempool_minimum_goes_out_with_a_child() -> Result<()> {
     let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
-    // INV-0005-13 for the case a CPFP child is for (RW-31): a full mempool lifts the node's
+    // INV-0005-13 for the case a CPFP child is for: a full mempool lifts the node's
     // minimum above the static floor, and a version 2 parent between the two is refused alone
     // but taken in a package whose child pays for both (Bitcoin Core 28+ package relay).
     let mut config = testenv::Config {
@@ -376,7 +376,7 @@ async fn a_parent_below_the_dynamic_mempool_minimum_goes_out_with_a_child() -> R
     Ok(())
 }
 
-/// RW-29: the backend reports an unpruned node as such, with its network.
+/// The backend reports an unpruned node as such, with its network.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unpruned_node_is_reported_with_its_network() -> Result<()> {
     let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
@@ -398,7 +398,7 @@ impl Drop for Running {
     }
 }
 
-/// RW-29: a node started with `-prune` is reported as pruned, and musigd refuses to start its
+/// A node started with `-prune` is reported as pruned, and musigd refuses to start its
 /// chain engine on it with exit code 78, naming the pruning, before it serves anything: the
 /// engine would fail to fetch a deleted block and stop watching every trade.
 #[tokio::test(flavor = "multi_thread")]

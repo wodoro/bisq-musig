@@ -93,7 +93,7 @@ pub enum NotShutDown {
 /// by a slow link is not dropped. A request that the peer leaves unanswered is never repeated by
 /// `bip157`, so a longer timeout only delays the drop: with the wallet lock held during a sync,
 /// it stays short. Bitcoin Core v29 reads as leaving a filter request unanswered while its index
-/// lacks the block (H2, from a summary of `ProcessGetCFHeaders`, not seen in a run).
+/// lacks the block (from a summary of `ProcessGetCFHeaders`, not seen in a run).
 pub const PEER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The maximum connection time of a `bip157` node, the wallet's or the chain engine's: none.
@@ -1198,7 +1198,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_that_stopped_reports_the_text_the_rw17_test_scans_for() {
+    fn a_client_that_stopped_reports_the_text_the_batch_sync_test_scans_for() {
         // rpc/tests/test_trade_e2e.rs fails on this text in a daemon log: the wallet logs every
         // sync failure, the first at warn and later ones at debug, which that test keeps.
         let halt = SyncError::Updates(bdk_kyoto::UpdateError::NodeStopped).to_string();

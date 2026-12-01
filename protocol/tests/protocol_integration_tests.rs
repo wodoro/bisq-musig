@@ -221,7 +221,7 @@ fn rounds_1_to_3_with(
     Ok((alice, bob, alice_r3, bob_r3))
 }
 
-/// A round called twice or out of order was an `assert!` panic (RW-21), and so was a peer that
+/// A round called twice or out of order was an `assert!` panic, and so was a peer that
 /// sends the same point for P' and Q'. A refused peer message does not use up the round.
 #[test]
 fn a_round_out_of_order_is_an_error_not_a_panic() -> anyhow::Result<()> {
@@ -600,7 +600,7 @@ fn test_redirect() -> anyhow::Result<()> {
 
 #[test]
 fn the_redirect_txs_pay_the_receivers_the_caller_supplies() -> anyhow::Result<()> {
-    // DR-22: the receivers (the DAO's payout addresses) come from the caller, as the daemon takes
+    // The receivers (the DAO's payout addresses) come from the caller, as the daemon takes
     // them from the client; both traders' Redirect Txs pay exactly those, in their shares.
     let mut env = TestEnv::new()?;
     let receivers = vec![(env.new_address()?, 0.75), (env.new_address()?, 0.25)];

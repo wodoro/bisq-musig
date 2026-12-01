@@ -215,7 +215,7 @@ async fn next_chain_status_with(
 /// How the trade ends, and whether the daemons run the chain engine for it.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Ending {
-    /// Messages E, F and G; no chain engine, as in WP-01.
+    /// Messages E, F and G; no chain engine.
     Cooperative,
     /// The seller force-closes and its daemon broadcasts the Swap Tx; the buyer's chain engine
     /// sees it, extracts the seller's key share and closes the buyer's trade.
@@ -280,7 +280,7 @@ fn init_request(trade_id: &str, role: Role) -> PubKeySharesRequest {
 /// Pushes the estimate a negotiated trade starts from: 1,000 sat/kwu, observed now. The taker's
 /// ranges are [960, 1,800] around the deposit estimate ceil(1.2 x 1,000) = 1,200 and [800, 1,500],
 /// in which the maker, on the same estimate, accepts `DEPOSIT_TX_FEE_RATE` and
-/// `PREPARED_TX_FEE_RATE` (RP-10, ADR-0003 D1, D2).
+/// `PREPARED_TX_FEE_RATE` (ADR-0003 D1, D2).
 async fn push_estimate(daemon: &mut Daemon) -> anyhow::Result<()> {
     let observed_at_unix_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     daemon
@@ -900,7 +900,7 @@ async fn claim_payout(
         "claim tx {txid} does not spend the payout output {payout}"
     );
     // Relies on the wallet spending imported coins first (`AlwaysSpendImportedFirst`), which
-    // RW-09 may change for trade funding; the deposit change would also cover the claim.
+    // Coin selection may change for trade funding; the deposit change would also cover the claim.
     ensure!(
         tx.input.len() == 1,
         "the payout alone covers the claim, got {} inputs",
@@ -1000,7 +1000,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
         .await?;
     }
 
-    // --- GetInfo: both daemons are ready to trade (RD-29) ---
+    // --- GetInfo: both daemons are ready to trade ---
     for daemon in [&mut seller, &mut buyer] {
         assert_eq!(
             daemon.readiness().await?,
@@ -1146,7 +1146,7 @@ async fn trade(source: ChainSource, ending: Ending) -> anyhow::Result<()> {
             })
             .await;
         let err = spend.expect_err("a wallet payment must not spend reserved coins");
-        // The wallet's own error text, with a reason the user can act on (RW-17).
+        // The wallet's own error text, with a reason the user can act on.
         assert_eq!(
             rpc::error::detail(&err).map(|d| d.reason()),
             Some(Reason::InsufficientFunds),
@@ -1964,7 +1964,7 @@ async fn sign_custom_payout(
     bail!("the chain engine never saw the Deposit Tx confirmed")
 }
 
-/// The seller force-closes: its daemon broadcasts the Swap Tx (RD-19). The buyer's chain engine
+/// The seller force-closes: its daemon broadcasts the Swap Tx. The buyer's chain engine
 /// sees it in a block, classifies it as the Swap Tx, and closes the buyer's trade with the
 /// seller's key share revealed by the adaptor signature, so the buyer's wallet owns its payout.
 async fn swap_on_chain(
@@ -2063,7 +2063,7 @@ async fn swap_on_chain(
     Ok(())
 }
 
-/// RW-17: the compact-filter wallet must follow a batch of 101 blocks mined at once, with a
+/// The compact-filter wallet must follow a batch of 101 blocks mined at once, with a
 /// payment to it in the first, after it synced. This shape never reproduced the reported halt,
 /// and a halt that heals within the wait passes; the restart shape is the test after this one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2204,7 +2204,7 @@ async fn wallet_calls_and_a_trade_step_go_through_while_a_cbf_wallet_scan_waits(
     Ok(())
 }
 
-/// RW-17, the shape the report describes: the wallet's daemon is down while a batch of 101 blocks
+/// The shape of the reported halt: the wallet's daemon is down while a batch of 101 blocks
 /// with a payment to it is mined, and the restarted daemon on the same wallet syncs them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cbf_wallet_down_while_101_blocks_are_mined_syncs_them_after_a_restart()
@@ -2246,7 +2246,7 @@ async fn a_cbf_wallet_down_while_101_blocks_are_mined_syncs_them_after_a_restart
 }
 
 /// A trade on two musigd processes, each killed (SIGKILL) and started again at every stored phase
-/// of the trade (ADR-0004, RP-03): a setup is aborted, a signed trade goes on from its store, and
+/// of the trade (ADR-0004): a setup is aborted, a signed trade goes on from its store, and
 /// the chain engine watches it again, also for blocks mined while the daemon was down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trade_goes_on_across_kills_of_both_daemons() -> anyhow::Result<()> {
@@ -2681,7 +2681,7 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
     }
 
     // --- The trade up to SignDepositTx, killed: it goes on from its store ---
-    // With negotiated rates (RP-10): the records keep the agreement, so every restart below
+    // With negotiated rates: the records keep the agreement, so every restart below
     // loads it with the trade.
     for side in [Seller, Buyer] {
         push_estimate(t.daemon(side)?).await?;
@@ -2820,7 +2820,7 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
     // Two blocks, so that the deposit is below the tip a restarted engine starts from.
     env.mine_blocks(2)?;
     for side in [Seller, Buyer] {
-        // RP-03: the restarted engine watches the trade from below its own base height, so it
+        // The restarted engine watches the trade from below its own base height, so it
         // finds the deposit in the block mined while the daemon was down.
         let daemon = t.start(&env, side).await?;
         let mut statuses = daemon
@@ -3081,7 +3081,7 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
         "a retried seller close after a kill"
     );
 
-    // BT-40 (xiv): the cooperative close put nothing on chain, so the reloaded closed trades
+    // The cooperative close put nothing on chain, so the reloaded closed trades
     // read false while both payouts are unspent, also more than FINAL_DEPTH blocks on.
     let both = [Seller, Buyer];
     assert_obligations_ended(&mut t, &env, &both, false, "both payouts unspent").await?;
@@ -3090,7 +3090,7 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
     }
     let when = "both payouts unspent FINAL_DEPTH + 1 blocks on";
     assert_obligations_ended(&mut t, &env, &both, false, when).await?;
-    // BT-40 (xv): the reloaded seller's wallet spends SP on the key path, the seller's payout
+    // The reloaded seller's wallet spends SP on the key path, the seller's payout
     // sweep. Each reloaded trade, the buyer's one that reads it with the seller's share of BP
     // it holds included, reads the end of the Warning obligations once the sweep is final.
     claim_payout(
@@ -3359,7 +3359,7 @@ async fn trade_to_signed_deposit_of(
         address: env.new_address()?.to_string(),
         amount: TRADE_FEE.to_sat(),
     };
-    // With negotiated rates (RP-10), which the trade's presigned txs then pay.
+    // With negotiated rates, which the trade's presigned txs then pay.
     for side in [Seller, Buyer] {
         push_estimate(t.daemon(side)?).await?;
     }
@@ -3564,7 +3564,7 @@ async fn acted_on_tip(daemon: &mut Daemon, env: &TestEnv) -> anyhow::Result<()> 
     daemon.wait_for_sync_end().await
 }
 
-/// BT-40: `warningObligationsEnded` of the test trade reads `ended` on each of `sides`, once
+/// `warningObligationsEnded` of the test trade reads `ended` on each of `sides`, once
 /// its daemon acted on the node's tip ([`settled_status`]).
 async fn assert_obligations_ended(
     t: &mut Traders,
@@ -3583,7 +3583,7 @@ async fn assert_obligations_ended(
     Ok(())
 }
 
-/// BT-40 (xv), (xvi): a spend of BP or SP in the tip's block that ends the Warning obligations
+/// A spend of BP or SP in the tip's block that ends the Warning obligations
 /// reads false on each of `sides` until it is `FINAL_DEPTH` deep, and true from then on.
 async fn assert_obligations_end_once_final(
     t: &mut Traders,
@@ -3602,7 +3602,7 @@ async fn assert_obligations_end_once_final(
     Ok(())
 }
 
-/// BT-40 (xvii) end to end, on either chain engine: the final sweep of a payout in the block at
+/// The deep reorg end to end, on either chain engine: the final sweep of a payout in the block at
 /// `sweep_height`, which both traders read as the end of the Warning obligations, leaves the
 /// best chain in a reorg deeper than `FINAL_DEPTH`, and a longer chain without it follows, so
 /// the sweep is back in the mempool only. Each trader's status carries the deep-reorg alert, and
@@ -3998,7 +3998,7 @@ fn bp_plus_sp() -> Amount {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_readjusted_custom_payout_is_sent_by_the_daemon_and_confirmed_across_a_restart()
 -> anyhow::Result<()> {
-    // RP-17, RD-20 and ADR-0006 D3 to D5 end to end on regtest. A first proposal would leave the
+    // ADR-0006 D3 to D5 end to end on regtest. A first proposal would leave the
     // buyer dust, so neither daemon signs it and nothing is stored; a readjusted split at another
     // rate than the prepared one is previewed, then signed by both under the previewed txid. A
     // peer PSBT with a final witness is refused on the seller's BMP wallet and changes nothing.
@@ -4116,7 +4116,7 @@ async fn a_readjusted_custom_payout_is_sent_by_the_daemon_and_confirmed_across_a
     // store. Neither this nor the REFUSED across a restart in
     // `a_restored_sellers_due_swap_tx_beats_the_buyers_refused_payout_and_a_reorg_onto_it` fails
     // without the driver's commit of the outcome, which then reaches the status another way;
-    // the persistence proof (SR-57) is the driver test
+    // the persistence proof is the driver test
     // `the_chain_driver_stores_a_custom_payouts_refusal_for_a_restart`.
     let send_state = |s: &TradeStatus| s.custom_payout.as_ref().map(|c| c.send_state.clone());
     let sent = Some("SENT".to_owned());
@@ -4158,14 +4158,14 @@ async fn a_readjusted_custom_payout_is_sent_by_the_daemon_and_confirmed_across_a
         (preview.tx_id.as_str(), rate.to_sat_per_kwu(), false)
     );
     // INV-0003-11 (2): each Redirect reserve is held until the payout is final, then released.
-    // BT-40 (xvi), Custom: the Custom Payout Tx ends the Warning obligations of both once final.
+    // Custom: the Custom Payout Tx ends the Warning obligations of both once final.
     assert_reserves_held_until_final(&env, &mut t, true).await?;
     Ok(())
 }
 
 /// Checks that each trader's wallet holds its Redirect reserve locked now, and that both release
 /// it once [`protocol::chain_watch::FINAL_DEPTH`] blocks more are mined. The spend in the tip's
-/// block, which ends the trades, reads as the end of the Warning obligations (BT-40) once it is
+/// block, which ends the trades, reads as the end of the Warning obligations once it is
 /// final if `ends_obligations`, as a Custom Payout Tx does, and never, as a Redirect Tx.
 async fn assert_reserves_held_until_final(
     env: &TestEnv,
@@ -4204,7 +4204,7 @@ async fn assert_reserves_held_until_final(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_custom_payout_mined_instead_of_a_warning_closes_both_trades_on_it() -> anyhow::Result<()>
 {
-    // DR-02, ADR-0006 D5 and D7, ADR-0004 D6 end to end on regtest: both traders signed a custom
+    // ADR-0006 D5 and D7, ADR-0004 D6 end to end on regtest: both traders signed a custom
     // payout, but the buyer, tired of waiting, posts its Warning Tx. The seller's close then
     // finds the node holding the conflicting Warning Tx, so the trade stays open with the
     // payout stored and queued. A miner takes the payout instead of the Warning Tx: the
@@ -4280,7 +4280,7 @@ async fn a_custom_payout_mined_instead_of_a_warning_closes_both_trades_on_it() -
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swap_tx_that_beats_a_sent_custom_payout_frees_the_buyers_payout_across_a_restart()
 -> anyhow::Result<()> {
-    // DR-02, ADR-0006 D5 and D7 end to end on regtest: after message E both traders sign a
+    // ADR-0006 D5 and D7 end to end on regtest: after message E both traders sign a
     // custom payout, the buyer from BuyerReadyToRelease. The seller then runs a backup taken
     // before it signed, releases and force-closes, so its Swap Tx is in the mempool. The buyer's
     // close sends the payout, which replaces the Swap Tx at its higher rate, and closes on it.
@@ -4436,8 +4436,8 @@ async fn a_sellers_warning_that_replaces_the_buyers_sent_custom_payout_is_answer
 /// Warning Tx with its Redirect Tx before the peer's claim, and both trades close on the
 /// Redirect Tx. The closer's wallet, which recorded the payout at its broadcast and syncs from
 /// compact block filters, which never report a tx evicted, forgets the payout once the Warning
-/// Tx confirmed, or it would count the payout's output as its own for good. BT-40 (viii) and
-/// (xii): no trade reads `warningObligationsEnded` true from the Warning Tx's block on.
+/// Tx confirmed, or it would count the payout's output as its own for good. No
+/// trade reads `warningObligationsEnded` true from the Warning Tx's block on.
 async fn peer_warning_replaces_a_sent_custom_payout(closer: Side) -> anyhow::Result<()> {
     use Side::{Buyer, Seller};
     let (poster, own_output, redirected) = match closer {
@@ -4785,7 +4785,7 @@ async fn a_redirect_below_the_relay_floor_confirms_with_its_reserve_child_across
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_warning_below_the_relay_floor_confirms_with_its_anchor_child() -> anyhow::Result<()> {
-    // RW-31 and RP-09 end to end on regtest, the Warning Tx's side of the test above: the node's
+    // End to end on regtest, the Warning Tx's side of the test above: the node's
     // mempool minimum is above the presigned rate when the seller posts its Warning Tx, so the
     // node refuses it alone. The daemon sends it with a child of its anchor and a coin of the
     // seller's wallet, the node takes the package, and a block takes both.
@@ -5260,7 +5260,7 @@ async fn stale_warning_penalised(stale: Side) -> anyhow::Result<()> {
     .await?;
     let rate = |tx: &Transaction| (escrow_value - tx.output[0].value) / tx.weight();
     assert_eq!(rate(&first), PREPARED_TX_FEE_RATE, "not urgent yet");
-    // BT-40 (ix), a Cooperative close with the peer key held, and (xii), the stale side's own
+    // A Cooperative close with the peer key held, and the stale side's own
     // Warning Tx: false while the Penalty Tx is due.
     let both = [penaliser, stale];
     assert_obligations_ended(&mut t, &env, &both, false, "the Warning Tx confirmed").await?;
@@ -5443,7 +5443,7 @@ async fn a_due_swap_tx_is_sent_and_confirmed_with_exact_amounts_across_a_restart
     let status = trade_status(t.daemon(Seller)?, TRADE_ID).await?;
     assert_eq!(status.state, "TradeClosed:Forced");
     assert_eq!(status.swap_due_tip, 0, "no obligation is left");
-    // BT-40 (xvi), Forced: the Swap Tx, in the tip's block, ends the Warning obligations of
+    // Forced: the Swap Tx, in the tip's block, ends the Warning obligations of
     // both once final; the seller classes its own Swap Tx as its payout sweep, so this asserts
     // the field, not the class.
     assert_obligations_end_once_final(&mut t, &env, &[Seller, Buyer]).await?;
@@ -5926,7 +5926,7 @@ async fn a_deposit_tx_mined_after_its_deadline_withdraws_the_reclaim_and_allows_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_sellers_due_swap_tx_loses_to_the_buyers_custom_payout_and_a_reorg_of_it()
 -> anyhow::Result<()> {
-    // DR-02, ADR-0006 A4 and ADR-0002 D4 end to end on regtest, the race of the test above with
+    // ADR-0006 A4 and ADR-0002 D4 end to end on regtest, the race of the test above with
     // the other winner and with no client force close: the seller runs a backup taken before it
     // signed the custom payout and releases F, and its own daemon sends the Swap Tx once it is
     // due and closes Forced. The buyer's close sends the payout, which replaces the Swap Tx at
@@ -6146,10 +6146,10 @@ async fn a_buyer_down_across_the_reorg_of_its_payout_onto_the_swap_tx_still_take
 async fn swap_tx_beats_the_refused_payout_and_a_reorg_onto_it(
     buyer_down_across_the_reorg: bool,
 ) -> anyhow::Result<()> {
-    // DR-02, ADR-0006 A4 and D5, ADR-0002 D4 and ADR-0004 D6 end to end on regtest, the other
+    // ADR-0006 A4 and D5, ADR-0002 D4 and ADR-0004 D6 end to end on regtest, the other
     // winner of the test above. The restored seller's daemon sends its due Swap Tx and closes
     // Forced. The buyer's payout pays less than the Swap Tx, so the node refuses it: the buyer's
-    // trade keeps it queued, with sendState REFUSED across a restart (SR-57). A miner that saw
+    // trade keeps it queued, with sendState REFUSED across a restart. A miner that saw
     // the payout first takes it, and the buyer closes Custom; then a reorg replaces that block
     // by one with the Swap Tx. The buyer's trade reads Reorged, then takes the seller's key share
     // from the Swap Tx, imports its payout key and moves once to TradeClosed:Forced with
@@ -6163,7 +6163,7 @@ async fn swap_tx_beats_the_refused_payout_and_a_reorg_onto_it(
     // With `buyer_down_across_the_reorg`, the buyer's daemon is down from after it closed Custom
     // until the Swap Tx's block replaced the payout's: it starts with no memory of the payout's
     // block, so it sets no Reorged, and must still find the Swap Tx, close Forced on it and take
-    // BP (RP-04).
+    // BP.
     use Side::{Buyer, Seller};
     use protocol::chain_watch::FINAL_DEPTH;
     let mut env = TestEnv::node_only()?;
@@ -6498,7 +6498,7 @@ async fn a_warning_that_replaces_a_forced_swap_tx_is_answered_across_a_restart()
     // `REGTEST_TIMING.message_grace`: one block past the Warning Tx's and past the tip the
     // daemon started at (ADR-0002 D5), so the start is at the Warning Tx's tip.
     acted_on_tip(t.daemon(Seller)?, &env).await?;
-    // BT-40 (viii), Forced as seller, and (xii), the buyer's own Warning Tx: false from the
+    // Forced as seller, and the buyer's own Warning Tx: false from the
     // Warning Tx's block on, through the grace, the Redirect Tx and a restart.
     let both = [Seller, Buyer];
     assert_obligations_ended(&mut t, &env, &both, false, "the Warning Tx confirmed").await?;
@@ -6583,7 +6583,7 @@ async fn restore_seller(
 
 /// The confirmed Warning Tx `warning_tx` of the seller is answered by the buyer's Penalty Tx, as
 /// the buyer holds the full key of the seller's escrow, and the buyer's closed trade closes
-/// Penalty on it. BT-40 (ix) and (xii): neither trader reads `warningObligationsEnded` true from
+/// Penalty on it. Neither trader reads `warningObligationsEnded` true from
 /// the Warning Tx's block on, also once the Penalty Tx is final, since a Penalty Tx spends an
 /// escrow and not a payout.
 async fn sellers_warning_penalised_by_the_buyer(
@@ -6614,7 +6614,7 @@ async fn sellers_warning_penalised_by_the_buyer(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sellers_warning_that_beats_a_reorged_swap_tx_is_penalised_by_the_forced_buyer()
 -> anyhow::Result<()> {
-    // BT-40 (ix), Forced as buyer with the peer key held, and the ADR-0004 D6 row of a buyer in
+    // Forced as buyer with the peer key held, and the ADR-0004 D6 row of a buyer in
     // TradeClosed(Forced) whose Swap Tx is reorged out: the seller releases F and its daemon
     // sends the due Swap Tx. The seller then runs from a backup taken before F and posts its
     // Warning Tx once valid, which the node refuses, as the Swap Tx holds SP. A block takes the
@@ -6675,7 +6675,7 @@ async fn a_sellers_warning_that_beats_a_reorged_swap_tx_is_penalised_by_the_forc
     // --- A block takes the Swap Tx, and the buyer closes Forced on it ---
     let swap_height = mine_exactly(&env, &[&swap_tx])?;
     wait_for_state(&mut t, Buyer, "TradeClosed:Forced").await?;
-    // SR-21 over the wire: a CloseTrade with the Swap Tx is refused and changes nothing.
+    // Over the wire: a CloseTrade with the Swap Tx is refused and changes nothing.
     let supplied = t
         .daemon(Buyer)?
         .musig
@@ -6713,7 +6713,7 @@ async fn a_sellers_warning_that_beats_a_reorged_swap_tx_is_penalised_by_the_forc
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sellers_warning_that_replaces_a_custom_payout_is_penalised_by_the_buyer_with_the_key()
 -> anyhow::Result<()> {
-    // BT-40 (ix), Custom with the peer key held, and the ADR-0004 D6 row of a trader in
+    // Custom with the peer key held, and the ADR-0004 D6 row of a trader in
     // TradeClosed(Custom) whose payout is not final when the peer's Warning Tx confirms: the
     // seller releases F to the buyer, then runs from a backup taken before F. Both sign a custom
     // payout and the buyer closes on it. The buyer's late CloseTrade with the seller's share is

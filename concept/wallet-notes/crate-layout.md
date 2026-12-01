@@ -1,6 +1,6 @@
 # Moving wallet logic out of `rpc`
 
-Status: Proposed, needs maintainer ratification. Task: RW-15 (plan only).
+Status: Proposed, needs maintainer ratification. Plan only.
 
 ## Now
 
@@ -14,4 +14,4 @@ Status: Proposed, needs maintainer ratification. Task: RW-15 (plan only).
 3. Move `BitcoinCoreChainApi` into `chain`, which adds `bdk_bitcoind_rpc` (already in the lockfile through `rpc`) to `chain/Cargo.toml`. This is a dependency change and needs maintainer approval.
 4. Settle where `TxConfidence` lives together with the legacy service note (`legacy-wallet-service.md`).
 
-Not done in WP-08: step 3 changes a manifest, and steps 1 and 2 are a large move of `rpc` while other work packages edit `rpc`. Each step is mechanical once those edits have landed.
+Not done yet: step 3 changes a manifest, and steps 1 and 2 are a large move of `rpc` while other changes edit `rpc`. Each step is mechanical once those edits have landed.

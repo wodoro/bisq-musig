@@ -282,7 +282,7 @@ async fn musigd_refuses_a_payment_while_its_trade_store_does_not_open() {
     );
 }
 
-/// RD-28, INV-0009-07: credentials come only from a file, and a partial one is refused, as is an
+/// INV-0009-07: credentials come only from a file, and a partial one is refused, as is an
 /// unknown option.
 #[test]
 fn musigd_refuses_partial_credentials_and_unknown_options_with_exit_78() {
@@ -452,7 +452,7 @@ impl Drop for Pid {
     }
 }
 
-/// INV-0009-07, -22, -35, SR-20: at `RUST_LOG=trace`, with the token sent and refused and the
+/// INV-0009-07, -22, -35: at `RUST_LOG=trace`, with the token sent and refused and the
 /// node polled with credentials from a file, the log holds neither the token, the instance id,
 /// the password nor the encoded credentials; the node gets the credentials from the file; and an
 /// HTTP/1.1 request gets no gRPC answer.

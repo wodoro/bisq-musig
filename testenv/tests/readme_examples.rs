@@ -1,4 +1,4 @@
-//! The examples of `README.md`, run as written there (TC-22), so that the README stays true.
+//! The examples of `README.md`, run as written there, so that the README stays true.
 
 use std::path::PathBuf;
 use std::time::Duration;

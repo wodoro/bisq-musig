@@ -1196,7 +1196,7 @@ fn partial_signatures(message: &PartialSignaturesMessage) -> [&[u8]; 5] {
 fn a_refused_peer_half_psbt_ends_the_setup_and_signs_nothing() -> Result<()> {
     // The peer's half PSBT is stored before the merge checks it, so the write-once rule keeps a
     // refused one: a corrected resend is a conflict, not a fresh start. The trade must then be
-    // aborted and its coins released (RP-04).
+    // aborted and its coins released.
     let mut trade = Trade::new(true)?;
     let [_, from_seller] = trade.exchange_nonce_shares()?;
     let receivers = receivers(from_seller.redirection_amount_msat);
@@ -1637,7 +1637,7 @@ fn presigned_txs_over_their_fee_budget_are_refused_before_any_nonce_is_used() ->
 
 #[test]
 fn the_nonce_shares_message_carries_the_half_psbt_and_redirection_amount() -> Result<()> {
-    // RD-27: the conversion takes every field, so none can be left at a placeholder value.
+    // The conversion takes every field, so none can be left at a placeholder value.
     let mut trade = Trade::new(true)?;
     let sent = trade.exchange_nonce_shares()?;
     for (message, trader) in sent.iter().zip([&trade.buyer, &trade.seller]) {
@@ -1654,7 +1654,7 @@ fn the_nonce_shares_message_carries_the_half_psbt_and_redirection_amount() -> Re
 
 #[test]
 fn client_amounts_and_fee_rates_out_of_bounds_are_refused() -> Result<()> {
-    // RP-14, with the provisional bounds.
+    // With the provisional bounds.
     use protocol::fees::{FEE_RATE_CAP as MAX_FEE_RATE, FEE_RATE_FLOOR as MIN_FEE_RATE};
     type SetFeeRate = fn(&mut TradeModel, FeeRate) -> Result<(), ProtocolErrorKind>;
     let model = || TradeModel::new("bounds".into(), Role::SellerAsMaker, Network::Regtest);
@@ -2813,7 +2813,7 @@ fn a_wallet_that_cannot_fund_the_reserve_is_refused_before_any_nonce() -> Result
     seller.get_nonce_shares(&trade.buyer_keys)?;
 
     // INV-0003-01: the refusal changed nothing that a retry of the same trade conflicts with, so
-    // once the wallet can fund the reserve the same request succeeds. RP-30, J9-S-2: one new
+    // once the wallet can fund the reserve the same request succeeds. One new
     // coin of exactly `missing` is enough, the fee of the input it adds included.
     trade.seller.wallet.add_confirmed_coin(missing)?;
     trade.seller.get_nonce_shares(&trade.buyer_keys)?;
@@ -3155,10 +3155,10 @@ fn package_confirms(
 
 #[test]
 fn low_fee_warning_and_redirect_txs_are_bumped_by_cpfp_children_on_regtest() -> Result<()> {
-    // RW-31 and ADR-0003 D4 (b): a Warning Tx presigned at the floor, refused alone once the
+    // ADR-0003 D4 (b): a Warning Tx presigned at the floor, refused alone once the
     // node's mempool minimum has risen above it, goes out and confirms with a child of its anchor
     // and a confirmed coin of the poster's wallet, at the target the bump policy computes. Then
-    // RW-25 and INV-0003-13 on a node that enforces BIP 431: the peer's version 3 Redirect Tx,
+    // INV-0003-13 on a node that enforces BIP 431: the peer's version 3 Redirect Tx,
     // refused alone as well, goes out and confirms with a version 3 child of its anchor.
     use anyhow::Context as _;
     use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
@@ -3585,11 +3585,12 @@ fn a_node_takes_a_claim_leaf_with_a_two_byte_csv_operand_exactly_at_its_lock() -
 
 #[test]
 fn an_unconfirmed_redirect_at_the_first_claim_tip_is_not_displaced_by_the_claim() -> Result<()> {
-    // SR-17 with both txs valid at tip h_W + C - 1 and the Redirect Tx already in the mempool:
-    // the Claim Tx, presigned at the same rate but the smaller tx, pays less and cannot replace
-    // it, and block h_W + C holds the Redirect Tx. This characterizes a node today. A Redirect
-    // Tx priced out by the market needs the reserve child of ADR-0003 D4 (e) (INV-0003-11, not
-    // built, a mainnet gate) to get into the mempool first; that race is the reserve's test.
+    // The race of the Redirect and Claim locks, with both txs valid at tip h_W + C - 1 and the
+    // Redirect Tx already in the mempool: the Claim Tx, presigned at the same rate but the smaller
+    // tx, pays less and cannot replace it, and block h_W + C holds the Redirect Tx. This
+    // characterizes a node today. A Redirect Tx priced out by the market needs the reserve child of
+    // ADR-0003 D4 (e) (INV-0003-11, not built, a mainnet gate) to get into the mempool first; that
+    // race is the reserve's test.
     use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
     let timelocks = protocol::timelocks::REGTEST_TIMELOCKS;
     let mut env = TestEnv::new()?;
@@ -4964,7 +4965,7 @@ async fn a_cooperative_close_releases_each_traders_reserve_at_the_next_sync() ->
 #[tokio::test(flavor = "multi_thread")]
 async fn the_chain_driver_redirects_a_peer_warning_after_the_grace_and_closes_on_it() -> Result<()>
 {
-    // INV-0001-21, INV-0002-10 through the driver on a mock chain (TC-01): without the key the
+    // INV-0001-21, INV-0002-10 through the driver on a mock chain: without the key the
     // buyer answers the seller's Warning Tx with its Redirect Tx once the grace for pending
     // messages has passed, sends it once, and closes when it confirms.
     let trade = Trade::set_up(true)?;
@@ -5048,7 +5049,7 @@ async fn the_penalty_pays_at_least_the_daemons_fee_estimate() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_chain_driver_penalises_a_stale_warning_and_bumps_the_penalty_in_the_urgent_window()
 -> Result<()> {
-    // INV-0001-20 and INV-0003-09 through the driver (TC-01): the buyer closed cooperatively and
+    // INV-0001-20 and INV-0003-09 through the driver: the buyer closed cooperatively and
     // holds the seller's escrow key, so a Warning Tx of the seller is answered at once with the
     // Penalty Tx; a block later, within the urgent window, it is signed anew at 1.5 times the
     // rate and replaces the first, and the trade closes on it.
@@ -5741,7 +5742,7 @@ async fn a_degraded_trade_without_a_stored_penalty_answers_with_its_redirect_tx(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reorged_peer_warning_sets_the_reorged_error_state() -> Result<()> {
-    // ADR-0004 D6 (RP-04): the state does not move back, the evidence is kept, and the error
+    // ADR-0004 D6: the state does not move back, the evidence is kept, and the error
     // state ends once the tx is final in the best chain again.
     let trade = Trade::set_up(true)?;
     let warning_tx = trade
@@ -6844,7 +6845,7 @@ async fn at_the_deposit_deadline(d: &Driven) -> (Vec<Txid>, &'static str, Option
 async fn a_buyers_early_e_does_not_stop_the_sellers_reclaim_but_a_release_of_its_own_does()
 -> Result<()> {
     // A buyer that withholds the Deposit Tx can send its partial Swap Tx signature (message E) at
-    // once, and SignSwapTx takes it with no check of the deposit (BT-01). The seller, moved to
+    // once, and SignSwapTx takes it with no check of the deposit. The seller, moved to
     // BuyerReadyToRelease by E alone, still reclaims at the deadline. A trader that moved the
     // trade on by its own step keeps its inputs for the Deposit Tx and reports no timeout: the
     // buyer that sent E, and the seller that released F.
@@ -6963,7 +6964,7 @@ async fn a_deposit_that_confirms_after_the_reclaim_was_queued_ends_the_timeout_w
 #[tokio::test(flavor = "multi_thread")]
 async fn a_confirmed_deposit_reads_no_timeout_before_the_driver_withdraws_its_reclaim() -> Result<()>
 {
-    // J9-A-2: the reclaim waits in the outbox and the Deposit Tx wins the block. Before the
+    // The reclaim waits in the outbox and the Deposit Tx wins the block. Before the
     // driver acts on that block (the engine synced, the clock not stopped yet, the reclaim still
     // queued), depositTimeout is already empty, as due_reclaim reads it, and a custom payout
     // signature passes the chain checks.
@@ -7449,7 +7450,7 @@ pub(crate) fn sign_custom_payout_on_both_sides(trade: &mut Trade) -> Result<Tran
 
 #[test]
 fn a_new_custom_payout_signature_drops_the_stored_send_outcome() -> Result<()> {
-    // SR-57: the outcome belongs to the payout it was seen for, not to the trade.
+    // The outcome belongs to the payout it was seen for, not to the trade.
     let mut trade = Trade::set_up(true)?;
     let seller = &mut trade.seller;
     seller.model.custom_payout_last_send = Some(crate::chain_engine::SendOutcome::Refused);
@@ -7599,7 +7600,7 @@ async fn a_signed_trade_closes_on_its_custom_payout_at_one_confirmation() -> Res
 #[tokio::test(flavor = "multi_thread")]
 async fn a_custom_payout_confirmed_instead_of_our_warning_closes_the_trade_with_the_conflict()
 -> Result<()> {
-    // DR-02, ADR-0006 D6: a trader whose peer stalled posts its own Warning Tx, and the payout
+    // ADR-0006 D6: a trader whose peer stalled posts its own Warning Tx, and the payout
     // signed before confirms instead. The own Warning state has no edge to the custom closure,
     // so the error state records the conflict and authorises the one jump.
     let mut trade = Trade::set_up(true)?;
@@ -7731,7 +7732,7 @@ async fn a_peer_warning_that_beats_a_sent_custom_payout_is_answered_by_the_redir
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_custom_payout_that_beats_a_restored_sellers_swap_tx_leaves_it_forced() -> Result<()> {
-    // DR-02, ADR-0006 A4, the other side of the Swap race: a seller restored from a backup taken
+    // ADR-0006 A4, the other side of the Swap race: a seller restored from a backup taken
     // before it signed the payout releases and force-closes, and the buyer's payout confirms
     // instead of its Swap Tx. The restored seller knows no payout, so `record_custom_payout`
     // leaves it in TradeClosed(Forced) with no error state; its payout share reached its own
@@ -7819,7 +7820,7 @@ async fn a_custom_payout_reorged_after_it_closed_the_trade_keeps_the_watch() -> 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swap_tx_that_beats_a_custom_payout_closes_the_buyer_forced_with_its_key() -> Result<()> {
-    // DR-02, ADR-0006 D5 and D7: the buyer signed a custom payout after message E. An honest
+    // ADR-0006 D5 and D7: the buyer signed a custom payout after message E. An honest
     // seller that signed it too cannot force-close; one that broadcasts its Swap Tx anyway (or
     // one that never signed) leaves the buyer the seller's key share for BP in the Swap Tx's
     // adaptor signature. The buyer closes Forced and imports its payout key, from
@@ -7918,7 +7919,7 @@ async fn a_swap_tx_that_beats_a_custom_payout_closes_the_buyer_forced_with_its_k
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_seller_that_signed_a_custom_payout_releases_no_f_and_sends_no_swap_tx() -> Result<()> {
-    // WP-06c with WP-09 (ADR-0002 D4, ADR-0006): a seller that signed a payout after message E
+    // ADR-0002 D4, ADR-0006: a seller that signed a payout after message E
     // is refused F in CustomPayoutSigned, once its payout is sent and closed, and once it is
     // confirmed, as neither state is comparable with SellerReadyToRelease. Its driver sends no
     // Swap Tx past the cutoff even with a t_F stored by hand: only SellerReadyToRelease opens the
@@ -7978,7 +7979,7 @@ async fn a_seller_that_signed_a_custom_payout_releases_no_f_and_sends_no_swap_tx
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restored_sellers_due_swap_tx_beats_a_custom_payout_and_closes_the_buyer_forced()
 -> Result<()> {
-    // DR-02 with the WP-06c driver (ADR-0006 A4, ADR-0002 D4): the seller runs a backup taken
+    // With the chain driver (ADR-0006 A4, ADR-0002 D4): the seller runs a backup taken
     // before it signed the payout and releases F, and no client force-closes: its own driver
     // sends the Swap Tx once due. That tx, mined, closes the buyer Forced with the seller's key
     // share, from CustomPayoutSigned, and from TradeClosed(Custom) with ConflictingSwap once the
@@ -8057,11 +8058,11 @@ fn send_state(d: &Driven) -> &'static str {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_custom_payouts_send_state_follows_its_signature_submissions_and_the_chain() -> Result<()>
 {
-    // RD-20 (stejbac-r2-9): the status tells signed, queued, sent and refused apart. Empty
+    // The status tells signed, queued, sent and refused apart. Empty
     // before a signature; SIGNED with our signature alone; a finalized payout QUEUED until a
     // submission, REFUSED while the node refuses it, SENT once a node took it (a later
     // submission whose outcome is unknown keeps that) and once the chain shows it; and BEATEN
-    // once another spend of BP or SP is in a block, so it can never confirm (J9-S-3).
+    // once another spend of BP or SP is in a block, so it can never confirm.
     use crate::chain_engine::SendOutcome;
     let mut trade = Trade::set_up(true)?;
     let deposit = deposit_of(&trade)?;
@@ -8146,7 +8147,7 @@ async fn a_custom_payouts_send_state_follows_its_signature_submissions_and_the_c
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_custom_payouts_send_state_survives_a_restart_and_unqueued_outcomes_go() -> Result<()> {
-    // SR-57: the driver stores the payout's last known send outcome in the trade record, so a
+    // The driver stores the payout's last known send outcome in the trade record, so a
     // restarted daemon reads REFUSED or SENT before its first resubmission, not QUEUED; a fresh
     // outcome of the running engine still comes first. The engine drops the outcome of a tx
     // that the outbox no longer holds once a whole resubmission has passed without it.
@@ -8206,7 +8207,7 @@ async fn a_custom_payouts_send_state_survives_a_restart_and_unqueued_outcomes_go
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_chain_driver_stores_a_custom_payouts_refusal_for_a_restart() -> Result<()> {
-    // SR-57 through the store: the refusal the driver saw is in the record a restarted daemon
+    // Through the store: the refusal the driver saw is in the record a restarted daemon
     // loads from disk, not only in the running daemon's model.
     use crate::durable_trades::DurableTrades;
     use crate::durable_trades::tests::StoreWallet;
@@ -8245,7 +8246,7 @@ async fn the_chain_driver_stores_a_custom_payouts_refusal_for_a_restart() -> Res
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_custom_payout_releases_each_traders_reserve_once_it_is_final() -> Result<()> {
-    // INV-0003-11 (2) for the custom closure (WP-06b): the payout ends every Warning obligation,
+    // INV-0003-11 (2) for the custom closure: the payout ends every Warning obligation,
     // but only at FINAL_DEPTH, as a reorg may still bring the peer's Warning Tx.
     use protocol::chain_watch::FINAL_DEPTH;
     let mut trade = Trade::set_up_with_reserves(true, 1)?;

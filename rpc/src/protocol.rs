@@ -116,7 +116,7 @@ pub struct TradeModel {
     /// `t_F` of ADR-0002 D4, the seller's only: the tip at which it released message F.
     released_tip: Option<u32>,
     /// The known outcome (sent or refused) of the last submission of the finalized custom
-    /// payout, stored so that its `sendState` survives a restart (RD-20, SR-57).
+    /// payout, stored so that its `sendState` survives a restart.
     custom_payout_last_send: Option<SendOutcome>,
 }
 
@@ -516,7 +516,7 @@ impl TradeModel {
     /// which is while we released nothing since the Deposit Tx was signed: in `Deposit`, or as a
     /// seller in `BuyerReadyToRelease`, which only the buyer's partial Swap Tx signature (message
     /// E) moves it to. A buyer that withholds the Deposit Tx may send E, and no step checks the
-    /// deposit's confirmation first (BT-01), so E alone must not end the timeout. A trade we moved
+    /// deposit's confirmation first, so E alone must not end the timeout. A trade we moved
     /// on ourselves (our own E or F, a Custom Payout, our Warning Tx) keeps its inputs for the
     /// Deposit Tx, and so does one whose Deposit Tx was seen in a block in this run.
     pub fn reclaim_deadline(&self) -> Option<u32> {
@@ -2224,14 +2224,15 @@ impl TradeModel {
             ClosureType::Forced if !self.am_buyer() => {
                 // `CloseTrade` queues the Swap Tx in the same step, before the closed state is
                 // committed: with a chain engine it is resubmitted until final, without one it is
-                // sent once per call (the retry contract of rpc.proto, RW-24).
+                // sent once per call (the retry contract of rpc.proto).
                 self.swap_tx.builder.signed_tx()?;
             }
             ClosureType::Cooperative => {
-                // TODO(RW-02): Neither this nor the release of our key share in SignSwapTx checks
-                //  that the deposit is confirmed; the trade state alone gates them, and the client
-                //  owns the confirmation check (BT-01). The daemon now sees the deposit through
-                //  the trade wallet, so the protocol ADR should decide whether it checks too.
+                // TODO(deposit confirmation check): Neither this nor the release of our key share
+                //  in SignSwapTx checks that the deposit is confirmed; the trade state alone gates
+                //  them, and the client owns the confirmation check. The daemon now sees the
+                //  deposit through the trade wallet, so the protocol ADR should decide whether it
+                //  checks too.
                 let prv_key = *self.keys.my_payout_ctx_mut().aggregated_key()?.prv_key()?;
                 self.signed_penalty_tx()?;
                 // Import before closing, so a failed import leaves the trade open for a retry.
@@ -2269,10 +2270,11 @@ impl TradeModel {
             &my_payout.prevout.script_pubkey,
         )?;
         let tap_tree = script_paths::deposit_payout_tap_tree(buyer_pub_key, seller_pub_key)?;
-        // TODO(Q-18): Each imported key gets a wallet database of its own, synced from that
-        //  wallet's own checkpoint, which on compact block filters can mean a scan from genesis.
-        // TODO(RW-27): The key cannot be derived from the seed, so until the payout is spent to an
-        //  HD address, a restore from the seed words alone does not recover it.
+        // TODO(one database per imported key): Each imported key gets a wallet database of its own,
+        //  synced from that wallet's own checkpoint, which on compact block filters can mean a scan
+        //  from genesis.
+        // TODO(payout key backup): The key cannot be derived from the seed, so until the payout is
+        //  spent to an HD address, a restore from the seed words alone does not recover it.
         match wallet.import_private_key(prv_key, Some(tap_tree)) {
             // A retried close finds the key already imported.
             Ok(()) | Err(WalletErrorKind::DuplicateKey) => Ok(()),
@@ -2281,7 +2283,7 @@ impl TradeModel {
     }
 
     /// The Custom Payout Tx that pays the seller `seller_amount` less half the fee at `fee_rate`,
-    /// unsigned and stored nowhere (RP-17), or why there is none: a rate outside the floor and
+    /// unsigned and stored nowhere, or why there is none: a rate outside the floor and
     /// cap, a fee above the presigned budget of BP + SP (ADR-0006 D3), or an output that would be
     /// dust or negative (D2).
     pub fn custom_payout_draft(
@@ -2335,7 +2337,7 @@ impl TradeModel {
     }
 
     /// The unsigned tx, fee and signed weight of [`Self::custom_payout_draft`], for
-    /// `PreviewCustomPayoutTx` (RP-17): in any state from `Deposit` on, as it signs and stores
+    /// `PreviewCustomPayoutTx`: in any state from `Deposit` on, as it signs and stores
     /// nothing.
     pub fn preview_custom_payout(
         &self,
@@ -2408,7 +2410,7 @@ impl TradeModel {
             builder: draft,
             signed_tx: None,
         };
-        // The stored send outcome was the replaced payout's (SR-57).
+        // The stored send outcome was the replaced payout's.
         self.custom_payout_last_send = None;
         Ok(psbt)
     }
@@ -2583,7 +2585,7 @@ fn check_payout_key(
 pub const REQUIRE_SWAP_TX_OUTPUTS_HASH: bool = true;
 
 // Only a build signed off for bisq2 peers without proto field 8 may remove this, and it must ship
-// after the bisq2 proto carries the field (WP-10).
+// after the bisq2 proto carries the field.
 const _: () = assert!(
     REQUIRE_SWAP_TX_OUTPUTS_HASH,
     "the buyer would sign a swap sighash it cannot check"
@@ -2598,7 +2600,7 @@ fn fee_of(tx: &Transaction, input_value: Amount) -> Result<Amount> {
         .ok_or(ProtocolErrorKind::MalformedPreparedTx("fee"))
 }
 
-/// Every fee rate a client passes in keeps the bounds of ADR-0003 D2 (RP-14).
+/// Every fee rate a client passes in keeps the bounds of ADR-0003 D2.
 fn check_fee_rate(fee_rate: FeeRate) -> Result<FeeRate> {
     fees::check_fee_rate(fee_rate).map_err(|_| ProtocolErrorKind::OutOfBounds("fee rate"))
 }
@@ -2663,7 +2665,7 @@ pub struct OwnWarningTx {
 const TOP_UP_INPUT_WEIGHT: Weight = Weight::from_wu(4 * 41 + 1 + 108);
 
 /// What one new coin must hold for a funding attempt that coin selection found `available` of
-/// `needed` short of to succeed (RP-30): the shortfall plus the fee, at the deposit's
+/// `needed` short of to succeed: the shortfall plus the fee, at the deposit's
 /// `fee_rate`, of the input that the coin adds.
 fn top_up(needed: Amount, available: Amount, fee_rate: FeeRate) -> Amount {
     let input_fee = fee_rate
@@ -2783,7 +2785,7 @@ mod tests {
         key.base_point_mul().serialize()[0] == 0x03
     }
 
-    /// RW-21: a panic while the store was locked made every later trade call panic too.
+    /// A panic while the store was locked made every later trade call panic too.
     #[test]
     fn the_trade_store_still_serves_after_a_panic_while_it_was_locked() {
         let store = TradeModelMemoryStore::default();

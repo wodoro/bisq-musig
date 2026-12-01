@@ -398,7 +398,7 @@ pub struct BMPWalletServiceImpl<S> {
     broadcaster: Option<Arc<dyn ChainApi>>,
     /// Serializes the operations that build or send txs (`send_to_address`, a trade tx's
     /// `publish`, `rebroadcast_transaction`, `abandon_transaction`), whose broadcasts run with
-    /// the wallet lock released (RW-13): an abandonment cannot release inputs while a
+    /// the wallet lock released: an abandonment cannot release inputs while a
     /// broadcast is still sending, and a payment is out before the next one is built. A
     /// password change takes it too, as it may close the wallet that a broadcast records into.
     /// A sync that runs while the lock is released does not undo a payment:
@@ -551,7 +551,7 @@ impl<S> BMPWalletServiceImpl<S> {
     }
 
     /// A panic while the map was locked leaves it usable: every sync rebuilds it from the wallet,
-    /// so the worst a half-done update leaves is a stale entry until the next sync (RD-26).
+    /// so the worst a half-done update leaves is a stale entry until the next sync.
     fn tx_confidence_map(&self) -> MutexGuard<'_, ObservableHashMap<Txid, TxConfidence>> {
         self.tx_confidence_map
             .lock()
@@ -1158,7 +1158,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         };
         drop(guard);
 
-        // With the wallet lock released (RW-13), so syncs and trade calls go on while the node
+        // With the wallet lock released, so syncs and trade calls go on while the node
         // answers. `transaction_broadcast` is a blocking network call, so it must not run
         // directly on an async worker thread.
         let txid = tx.compute_txid();
@@ -1253,7 +1253,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
 
 impl<S: ChainDataSource + Send + Sync + 'static> BMPWalletServiceImpl<S> {
     /// Takes back the record that `send_to_address` made of `tx` before the node refused it, so
-    /// that its coins count as unspent again (RW-07). The caller still holds `tx_operation`, so
+    /// that its coins count as unspent again. The caller still holds `tx_operation`, so
     /// no other payment spent the outputs of `tx` since; the wallet lock is taken afresh, and the
     /// wallet's own eviction is used, not [`BmpWalletService::abandon_transaction`], which would
     /// take `tx_operation` again. Fails closed: if the eviction is refused or not saved, `tx` is
@@ -1337,7 +1337,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> TradeWallet for BMPWalletServic
         // Broadcast before recording, unlike `send_to_address`: the peer supplies half the
         // signatures, so the node may reject the tx outright, and a rejected tx must not leave
         // our coins counted as spent. Nothing else can select them meanwhile, as the trade has
-        // them locked. The wallet lock is released meanwhile (RW-13).
+        // them locked. The wallet lock is released meanwhile.
         let txid = tx.compute_txid();
         let broadcast = task::block_in_place(|| broadcaster.transaction_broadcast(tx));
         let unknown_outcome = match broadcast {
@@ -1805,7 +1805,7 @@ impl From<WalletChange> for bmp_wallet::WalletEvent {
 /// type the daemon's own `INTERNAL_ERROR`.
 ///
 /// The description is the typed error's own text, never the `anyhow` context around it, which
-/// can name the wallet's directory (RW-22). An error that is the daemon's own is logged in full
+/// can name the wallet's directory. An error that is the daemon's own is logged in full
 /// here and described by its reason only.
 pub(crate) fn status_from(error: &anyhow::Error) -> Status {
     let (failure, txid) = wallet_failure(error);
@@ -1924,7 +1924,7 @@ pub struct BroadcastFailed {
 }
 
 impl BroadcastFailed {
-    /// Without the backend's error, whose text can name the node's URL or a local path (RW-22).
+    /// Without the backend's error, whose text can name the node's URL or a local path.
     pub fn description(&self) -> String {
         format!(
             "transaction {} was recorded by the wallet but broadcasting it failed (it may still \
@@ -1948,7 +1948,7 @@ pub struct BroadcastRejected {
 
 impl BroadcastRejected {
     /// With the node's own reject reason, which tells the user what to fix, but nothing of a
-    /// transport error, whose text can name the node's URL (RW-22).
+    /// transport error, whose text can name the node's URL.
     pub fn description(&self) -> String {
         let refused = format!(
             "transaction {} was refused by the node and not recorded",
@@ -1978,7 +1978,7 @@ pub struct RecordFailed {
 }
 
 impl RecordFailed {
-    /// Without the wallet's error, whose text can name the wallet's directory (RW-22).
+    /// Without the wallet's error, whose text can name the wallet's directory.
     pub fn description(&self) -> String {
         format!(
             "transaction {} was sent to the node, but the wallet failed to record it (it may be \
@@ -2077,7 +2077,7 @@ fn is_verdict_of_node(error: &ChainApiError) -> bool {
     rpc_error_code(error).is_some_and(|code| code != RPC_IN_WARMUP)
 }
 
-/// Creates the wallet directory and any missing parent owner-only (0700 on Unix, SR-65), so that
+/// Creates the wallet directory and any missing parent owner-only (0700 on Unix), so that
 /// it is not listable by others until the wallet tightens it at its first open. An existing
 /// directory keeps its mode here.
 fn create_wallet_dir(dir: &std::path::Path) -> std::io::Result<()> {
@@ -2422,7 +2422,7 @@ mod tests {
         assert!(!syncing.is_ready(), "no sync has run yet");
     }
 
-    /// SR-65: the wallet directory, and a parent it creates with it, are owner-only from their
+    /// The wallet directory, and a parent it creates with it, are owner-only from their
     /// creation, before the wallet's first open tightens them.
     #[cfg(unix)]
     #[test]
@@ -2437,9 +2437,9 @@ mod tests {
         }
     }
 
-    /// SR-65 through the daemon's own path: the `--wallet-dir` it creates, and one an earlier
-    /// version left readable, end up owner-only with every file in them. Each mode change is
-    /// logged once, with the path and both modes, and an open that changes nothing logs nothing.
+    /// The owner-only rule through the daemon's own path: the `--wallet-dir` it creates, and one an
+    /// earlier version left readable, end up owner-only with every file in them. Each mode change
+    /// is logged once, with the path and both modes, and an open that changes nothing logs nothing.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_wallet_dir_and_its_files_are_owner_only() {
@@ -3418,7 +3418,7 @@ mod tests {
         assert_eq!(service.utxos().await.unwrap().len(), 0);
     }
 
-    /// RD-26: a panic while the confidence map was locked must not make every later sync and
+    /// A panic while the confidence map was locked must not make every later sync and
     /// confirmation stream panic, which would end the sync task and with it the daemon.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_confidence_map_still_serves_after_a_panic_while_it_was_locked() {
@@ -3668,7 +3668,7 @@ mod tests {
         assert!(status.message().contains(&txid.to_string()));
     }
 
-    /// RW-22, INV-0009-09: every branch of `status_from` gets its reason, and no description
+    /// INV-0009-09: every branch of `status_from` gets its reason, and no description
     /// carries the `anyhow` context around the error, a local path, or the text of a backend
     /// error, which can name the node's URL with its credentials.
     #[test]
@@ -4125,7 +4125,7 @@ mod tests {
         assert_eq!(&service.full_balance().await.unwrap(), balance);
     }
 
-    /// RW-07: a payment the node definitely refused (-26, such as a fee below the mempool
+    /// A payment the node definitely refused (-26, such as a fee below the mempool
     /// minimum, or -25, missing inputs) is taken back, so its coins count as unspent again, in
     /// this session and after a reopen, and the next payment spends them.
     #[tokio::test(flavor = "multi_thread")]
@@ -4207,7 +4207,7 @@ mod tests {
         assert!(!holds_coin(&reopened, spent).await, "after a reopen");
     }
 
-    /// RW-07: only a definite refusal takes a payment back. A tx already confirmed (-27) was
+    /// Only a definite refusal takes a payment back. A tx already confirmed (-27) was
     /// sent; every unknown outcome keeps it recorded with its txid for a rebroadcast; a node
     /// that refused the credentials (401, 403) or is still starting up (-28) read no tx, and
     /// with no peers to try the payment went nowhere. The trailer comes with both errors: the
@@ -4310,7 +4310,7 @@ mod tests {
         }
     }
 
-    /// RW-07, fail closed: a refused payment whose take-back cannot be saved stays recorded, in
+    /// Fail closed: a refused payment whose take-back cannot be saved stays recorded, in
     /// this session as on disk, and is reported as of unknown outcome, never as not recorded.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_payment_whose_take_back_fails_stays_recorded_everywhere() {
@@ -5251,7 +5251,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_broadcast_leaves_the_wallet_to_others_but_not_the_next_payment() {
-        // RW-13: while the node answers, the wallet serves syncs and other calls; a second
+        // While the node answers, the wallet serves syncs and other calls; a second
         // payment waits until the first is out.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -5322,7 +5322,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_trade_tx_broadcast_leaves_the_wallet_lock_free() {
-        // RW-13 on the trade path.
+        // The same on the trade path.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (_dir, service, _coin, tx) = trade_tx_with([]).await;

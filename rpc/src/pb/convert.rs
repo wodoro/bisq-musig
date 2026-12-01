@@ -404,8 +404,9 @@ mod tests {
 
     #[test]
     fn peer_messages_with_a_field_of_the_wrong_length_are_refused() {
-        // SR-24, Rust side: every fixed-length field of a peer message is decoded at its exact
-        // length, so a truncated or padded field is an invalid argument, not a silent misread.
+        // Structural checks, Rust side: every fixed-length field of a peer message is decoded at
+        // its exact length, so a truncated or padded field is an invalid argument, not a silent
+        // misread.
         use musig2::secp::Scalar;
         type Field = fn(&mut PartialSignaturesMessage) -> &mut Vec<u8>;
 
@@ -524,7 +525,7 @@ mod tests {
                 },
             ))
         };
-        // Funding a trade from too few coins, as the half deposit PSBT does (RW-17).
+        // Funding a trade from too few coins, as the half deposit PSBT does.
         assert_eq!(code(P::Wallet(short())), Code::FailedPrecondition);
         assert_eq!(
             code(P::Transaction(TransactionErrorKind::Wallet(short()))),

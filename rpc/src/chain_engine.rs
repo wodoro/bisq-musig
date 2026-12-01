@@ -165,7 +165,7 @@ impl OutboxEntry {
 /// The write-ahead store of [`OutboxEntry`]s. Keyed by txid: putting an entry again replaces
 /// it, as a package with a new child replaces the old one. In a durable store, `put` is durable
 /// before it returns, so that a tx is never on the network unless a restart would find it here;
-/// [`MemoryOutbox`] is not durable, which is one reason trades stay off mainnet (WP-03). The
+/// [`MemoryOutbox`] is not durable, which is one reason trades stay off mainnet. The
 /// engine calls it from async code, so an implementation must not block for long.
 pub trait Outbox: Send + Sync {
     fn put(&self, entry: OutboxEntry) -> Result<(), ChainApiError>;
@@ -174,7 +174,7 @@ pub trait Outbox: Send + Sync {
 }
 
 /// An [`Outbox`] that does not survive a restart, so it keeps the write-ahead order only within
-/// one run; the durable one is WP-03's trade store.
+/// one run; the durable one is the trade store's.
 #[derive(Default)]
 pub struct MemoryOutbox(Mutex<BTreeMap<Txid, OutboxEntry>>);
 
@@ -403,7 +403,7 @@ struct Registry {
     unqueued_sends: BTreeSet<Txid>,
 }
 
-/// What the last submission of a tx tells of it, for a status (RD-20).
+/// What the last submission of a tx tells of it, for a status.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SendOutcome {
     /// A node took it, knew it already, or a peer was handed it.

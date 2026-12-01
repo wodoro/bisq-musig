@@ -184,9 +184,9 @@ async fn redacted_half_deposit_psbt_of_a_key_path_payout_still_signs() -> anyhow
 #[tokio::test]
 async fn a_cpfp_child_takes_only_unlocked_hd_coins_and_never_an_imported_one() -> anyhow::Result<()>
 {
-    // RW-31 on the trade wallet itself: an imported payout key holds a confirmed 1 BTC next to
-    // the HD wallet's 1 BTC. With the HD coin locked, as a trade's reserved inputs are, the child
-    // has nothing to take: the imported coin is in another sub-wallet, out of selection.
+    // CPFP funding on the trade wallet itself: an imported payout key holds a confirmed 1 BTC next
+    // to the HD wallet's 1 BTC. With the HD coin locked, as a trade's reserved inputs are, the
+    // child has nothing to take: the imported coin is in another sub-wallet, out of selection.
     let dir = tempfile::tempdir()?;
     let password: Password = PASSWORD.parse()?;
     let mut wallet = BMPWallet::new(

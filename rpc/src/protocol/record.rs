@@ -1390,7 +1390,7 @@ mod tests {
 
     #[test]
     fn a_custom_payouts_send_outcome_survives_a_record_round_trip() -> Result<()> {
-        // SR-57: only a known outcome of a finalized payout is kept; a record without the field,
+        // Only a known outcome of a finalized payout is kept; a record without the field,
         // or with a value this build does not know, loads with none rather than failing.
         let mut trade = Trade::set_up(true)?;
         assert!(

@@ -202,8 +202,9 @@ pub(crate) struct DurableTrades {
     reconciliation: Mutex<Option<Reconciliation>>,
     committed: Mutex<BTreeMap<String, Committed>>,
     /// Stored trades that are not served, with the reason.
-    // TODO(RP-03): never pruned, like the aborted rows (ADR-0004 D10): one entry per setup that a
-    // taker starts, so a cheap cycle of aborted setups grows it for the life of the process.
+    // TODO(prune unavailable entries): never pruned, like the aborted rows (ADR-0004 D10): one
+    // entry per setup that a taker starts, so a cheap cycle of aborted setups grows it for the
+    // life of the process.
     unavailable: Mutex<BTreeMap<String, Unavailable>>,
     /// Whether the trade id of a stored row cannot be read: it may be any that this run does not
     /// know, so every such id is [`Unavailable::Unloadable`]. A new trade under it would take the
@@ -625,7 +626,7 @@ impl DurableTrades {
     }
 
     /// Has the engine watch a reloaded trade from its start height, less the blocks a reorg may
-    /// have moved: the deposit may be in a block mined while the daemon was down (RP-03). Returns
+    /// have moved: the deposit may be in a block mined while the daemon was down. Returns
     /// false if the trade has no watch it should have.
     fn track(&self, model: &TradeModel) -> bool {
         let Some(engine) = self.engine.get() else {
@@ -2047,7 +2048,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_restart_serves_a_live_trade_again_and_aborts_a_setup() -> Result<()> {
-        // RP-03: the signed trade comes back as committed and is watched again, after every
+        // The signed trade comes back as committed and is watched again, after every
         // restart, and keeps its coin locks.
         let dir = tempfile::tempdir()?;
         let chain = Arc::new(chain::mock::MockChain::new());

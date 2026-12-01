@@ -1,4 +1,4 @@
-//! An in-memory chain with a mempool, for tests of the watcher and the daemon's engine (TC-01).
+//! An in-memory chain with a mempool, for tests of the watcher and the daemon's engine.
 //! It implements [`ChainSource`] and [`Broadcaster`], so it stands in for a real backend; tests
 //! drive it by mining, evicting, replacing and reorganising.
 //!

@@ -1,4 +1,4 @@
-//! The engine on the mock chain (TC-01): the deposit status across reorgs, a conflicted deposit,
+//! The engine on the mock chain: the deposit status across reorgs, a conflicted deposit,
 //! peer Warning and Swap spends reported with their tx, and the outbox with its fallbacks.
 
 use bdk_wallet::bitcoin::absolute::LockTime;
@@ -1477,7 +1477,7 @@ fn status_with(
 
 #[test]
 fn warning_obligations_end_with_a_final_terminal_spend_of_a_payout_only() {
-    // BT-40 (i): the payout arm of `reserve_release_due` without the own Warning Tx.
+    // The payout arm of `reserve_release_due` without the own Warning Tx.
     use Party::{Buyer, Seller};
     use WatchedOutput::{BuyerPayout, DepositInput, Escrow, SellerPayout};
     let terminal = [
@@ -1529,12 +1529,11 @@ fn warning_obligations_end_with_a_final_terminal_spend_of_a_payout_only() {
 
 #[test]
 fn any_alert_keeps_the_warning_obligations_open() {
-    // BT-40 (ii) and, as a unit test, (xvii): the predicate takes no alert at all, so each kind
-    // the engine raises vetoes a final terminal spend. The deep reorg of (xvii) is a unit case
-    // here, as the reorged spend and its alert stand together only on a status the engine
-    // publishes between the reorg and the spend's next final block; the engine test below shows
-    // the reorg on the mock chain, and `deep_reorg_of_a_final_sweep` in `test_trade_e2e.rs` on
-    // regtest.
+    // Any alert and, as a unit test, the deep reorg: the predicate takes no alert at all, so each
+    // kind the engine raises vetoes a final terminal spend. The deep reorg is a unit case here, as
+    // the reorged spend and its alert stand together only on a status the engine publishes between
+    // the reorg and the spend's next final block; the engine test below shows the reorg on the mock
+    // chain, and `deep_reorg_of_a_final_sweep` in `test_trade_e2e.rs` on regtest.
     let outpoint = OutPoint::new(Txid::from_byte_array([3; 32]), 1);
     let alerts = [
         STALE_ALERT.to_owned(),
@@ -1566,7 +1565,7 @@ fn any_alert_keeps_the_warning_obligations_open() {
 
 #[tokio::test]
 async fn a_final_payout_sweep_ends_the_warning_obligations_until_an_alert_or_a_deep_reorg() {
-    // BT-40 (xvii) and the stale alert on the engine: the seller's key-path spend of SP is its
+    // The deep reorg and the stale alert on the engine: the seller's key-path spend of SP is its
     // payout sweep. It reads true once final, false while syncs fail (the stale alert), false
     // after a reorg deeper than FINAL_DEPTH takes it out (the spend is gone and the reorg alert
     // stands), and true again once a block holds it FINAL_DEPTH deep.

@@ -528,7 +528,7 @@ impl MemDbHandle {
 
 /// The BIP86 descriptors (external, internal) that the code before 13c2921 (bisq-musig#218)
 /// derived from `mnemonic`: a master key from the mnemonic's raw entropy, not from its BIP39
-/// seed (RW-30). Test code only: no production path reads seed words by this rule.
+/// seed. Test code only: no production path reads seed words by this rule.
 pub fn pre_fix_descriptors(
     network: Network,
     mnemonic: &Mnemonic,

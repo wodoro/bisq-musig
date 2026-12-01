@@ -1,12 +1,12 @@
 # ADR-0007: Trade fee and burningman receivers
 
-Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001. Tasks: DS-01, BT-17, BT-20, BI-25 (duplicate of BT-17), RP-18, PM-12.
+Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001.
 
 ## Context
 
 This ADR settles how a MuSig trade pays its trade fee, where the burningman (BM) receiver list for the RedirectTx and for the trade fee comes from in bisq2, how both peers derive identical outputs from it, which caps apply, and whether a BM may trade. ADR-0001 leaves these points to this ADR (its Open point 7). Code was read at bisq-musig `feat/musig-completion` 54a56de (re-read at 41ba6e0, see the revision note) and bisq2 `feat/musig-completion` 2f866427ae. Unprefixed paths are bisq-musig paths. Chats and issues are cited as data. No code was built or run.
 
-Revision note (cross-ADR reconciliation, 2026-11-17): this revision reconciles the ADR with ADR-0001 to ADR-0006, ADR-0008 and ADR-0009; it is not a maintainer review. bisq-musig citations and HEAD statements were re-read at 41ba6e0 (WP-01 merged), so "HEAD" below means 41ba6e0 for bisq-musig. Changed: the facts on the protocol version in signed data and on the unbuilt Redirect changes, the setup guard and the rule for mapped versus contract values (D2), the reservation wording (Q1, D1), the DepositTx bump reference (D1), the error reason of the D6 checks, the coordinated version bump with the new contract field 11 (`tradeProtocolVersion`), INV-0007-08 and -13, and Open points 5 and 7. No decision changed its option.
+Revision note (cross-ADR reconciliation, 2026-11-17): this revision reconciles the ADR with ADR-0001 to ADR-0006, ADR-0008 and ADR-0009; it is not a maintainer review. bisq-musig citations and HEAD statements were re-read at 41ba6e0, so "HEAD" below means 41ba6e0 for bisq-musig. Changed: the facts on the protocol version in signed data and on the unbuilt Redirect changes, the setup guard and the rule for mapped versus contract values (D2), the reservation wording (Q1, D1), the DepositTx bump reference (D1), the error reason of the D6 checks, the coordinated version bump with the new contract field 11 (`tradeProtocolVersion`), INV-0007-08 and -13, and Open points 5 and 7. No decision changed its option.
 
 ### Trade fee at HEAD
 
@@ -28,7 +28,7 @@ Revision note (cross-ADR reconciliation, 2026-11-17): this revision reconciles t
 ### Facts this ADR relies on
 
 - RedirectTx weight. `SIGNED_REDIRECT_TX_BASE_WEIGHT` is 444 wu and includes the 330 sat P2TR anchor (`protocol/src/transaction.rs:35-38`, ADR-0001 INV-0001-15). One output weighs 4 x (8 + 1 + scriptPubKey length): P2WPKH 124 wu, P2SH 128 wu, P2PKH 136 wu, P2WSH and P2TR 172 wu. ADR-0001 D6 (e) caps the signed Redirect at 40,000 wu. With 172 wu per receiver, 229 receivers give 39,832 wu and 230 give 40,004 wu.
-- RP-18 boundary. The output count is a CompactSize: one byte up to 252, three bytes from 253. `total_output_cost_msat` counts the anchor and adds 8 wu above 252 outputs (`protocol/src/receiver.rs:35-52`), that is from the 252nd receiver on. `compute_receivers_from_shares` charges 11 instead of 9 bytes at index 251, also the 252nd receiver (`:64-67`), and so does Java (`DelayedPayoutTxReceiverService.java:113-116`). The defect is a magic constant that assumes exactly one non-receiver output.
+- Receiver count boundary. The output count is a CompactSize: one byte up to 252, three bytes from 253. `total_output_cost_msat` counts the anchor and adds 8 wu above 252 outputs (`protocol/src/receiver.rs:35-52`), that is from the 252nd receiver on. `compute_receivers_from_shares` charges 11 instead of 9 bytes at index 251, also the 252nd receiver (`:64-67`), and so does Java (`DelayedPayoutTxReceiverService.java:113-116`). The defect is a magic constant that assumes exactly one non-receiver output.
 - The trade ID is a hash of offer ID, taker pubkey hash and `takeOfferDate` (bisq2 `contract/src/main/java/bisq/contract/TradeId.java:62-67`). The taker chooses the date, between two hours before the offer date (`MuSigTakeOfferRequestValidator.java:171`) and two hours ahead of now (`common/.../NetworkDataValidation.java:48-52`).
 - `MuSigContract` has fields 1 to 8 (bisq2 `contract/src/main/proto/contract.proto:92-101`). A trade knows its protocol version (bisq2 `trade/.../Trade.java:80`), but no signed data carries it. `MuSigContract` has no version field, and the offer inside the `Contract` has `tradeProtocolVersion` (bisq2 `offer/src/main/proto/offer.proto:134`), but that field is excluded from the contract hash (`@ExcludeForHash`, bisq2 `offer/src/main/java/bisq/offer/Offer.java:74-76`). `MuSigArbitrationRequest` carries the `Contract` and no version of its own (`support/src/main/proto/support.proto:177-186`). The cross-ADR pass therefore adds `tradeProtocolVersion` to `MuSigContract` (field 11, Proto and wire), which is the trade's pinned version (ADR-0008 D5).
 - Bisq 1 precedent. The taker sends its burning man selection height, and the maker validates it and uses the taker's height (bisq#7395, alvasw, 2025-02-14). Peers one block apart can sit on adjacent grid heights: a trader at block height 134 selects height 120, and a trader at 135 selects 130 (bisq#7393 body, alvasw, 2025-02-13). bisq#7691 (HenrikJannsen, 2026-05-07) is known by its title only, "Do not allow 0 for burningManSelectionHeight".
@@ -60,7 +60,7 @@ Revision note (cross-ADR reconciliation, 2026-11-17): this revision reconciles t
 
 ## Options considered
 
-### Q1 Trade fee mechanism (DS-01)
+### Q1 Trade fee mechanism
 
 - A: a plain output in the DepositTx paying one BM address (HEAD). Atomic with the trade, implemented, no enforcement by mediators. But every DepositTx pays a reused, public BM address and is recognisable as Bisq (#165), and while the DepositTx is unconfirmed the selected BM, a third party, can hang descendants on the fee output and hinder a trader's fee bump.
 - B: a silent-payment output in the DepositTx (#27, `SPDepositTx.md`). A's atomicity without address reuse. But both traders contribute ECDH shares with proofs over all inputs (`SPDepositTx.md:27-36,83-95`), BMs need receiving wallets, and no code exists.
@@ -68,7 +68,7 @@ Revision note (cross-ADR reconciliation, 2026-11-17): this revision reconciles t
 - D: pre-signed fee transactions outside the trade (#166). A clean DepositTx with no third-party output. But it adds a transaction per trade, needs owned, releasable UTXO reservation (#59, #185; at 41ba6e0 only ownerless locks taken at coin selection exist) and inputs disjoint from the DepositTx, and moves enforcement to mediation, where a trader's deposit is the penalty for a fee that may be missing through a wallet fault or a peer's broadcast.
 - E: no trade fee in the first release. No DAO revenue; a product decision.
 
-### Q2 Fee amount and payer (BT-17)
+### Q2 Fee amount and payer
 
 - A: the seller pays one fee (HEAD semantics). No mapping, but it departs from the model the maintainers want (r2335488662).
 - B: Bisq 1 model, maker and taker each owe a fee. Java maps the buyer's part into the musigd parameters: buyer deposit plus f_b, trade amount minus f_b, one fee output of f_b + f_s in the seller half. No Rust or wire change, but musigd parameters differ from the contract, so every caller must use the same mapping.
@@ -82,7 +82,7 @@ Revision note (cross-ADR reconciliation, 2026-11-17): this revision reconciles t
 - C: split the fee over all BMs by share. Exact and not grindable, but many outputs in every DepositTx, and most BMs fall below the minimum output at typical fee sizes.
 - D: B with randomness from both sides. A maker nonce in message B, or a pick per offer, gives the last move to the maker. A commit-reveal needs the taker's reveal in message C, after the maker built its half PSBT with the fee output at message A. A nonce committed in the offer is revealed by the first aborted take.
 
-### Q4 Receiver data source (BT-20)
+### Q4 Receiver data source
 
 - A: oracle-authorized `AuthorizedBurningmanListByBlock` from the Bisq 1 bridge (bisq2#3542). Type, signature check and bridge exist and the data follows the DAO; the cost is trust in oracle keys.
 - B: each client runs a Bisq 1 DAO node. No oracle trust. HenrikJannsen names it as the only way to resolve the oracle weak spot (3273219782); no maintainer proposes it.
@@ -94,12 +94,12 @@ Revision note (cross-ADR reconciliation, 2026-11-17): this revision reconciles t
 - B: the taker names a snapshot (height plus content hash) in the contract, and the maker accepts only an identical authorized list it holds itself, within a tolerance (Bisq 1 precedent). Early, explicit failure and an auditable reference, for two contract fields and a version bump.
 - C: the peer sends the list. It violates driver 1.
 
-### Q6 Caps and the varint boundary (ADR-0001 D6 (e), RP-18)
+### Q6 Caps and the varint boundary (ADR-0001 D6 (e))
 
 - A: a weight check only, in Rust. Exact, but peers could truncate differently.
 - B: a count cap in Java's deterministic algorithm, derived from the worst-case output weight, plus the real-weight check in Rust before signing. Lists of light outputs are cut earlier than needed.
 
-### Q7 Remainder of shares, and the legacy BM (PM-12)
+### Q7 Remainder of shares, and the legacy BM
 
 The capped shares of the listed BMs need not sum to 1 (70bab1ae11 comment, bisq#6949), and filtering removes more.
 
@@ -160,12 +160,12 @@ Markers follow ADR-0001: "follows maintainer position (settled)", "follows maint
 - Everything in D2 to D7 that produces amounts or addresses (schedule, mapping, decoder, entry and list rules, hash, pick, receiver algorithm and its constants) is frozen per `MuSigProtocol.VERSION`. A behaviour change bumps the version, and whoever recomputes later uses the implementation of the trade's version. Marker: new proposal. The Java calculation has changed once already (stejbac 7832fbf23c, 2025-10-26).
 - The Redirect list and the fee receiver stay computed in Java. Each peer passes its own result to musigd, and Rust keeps its total check. Marker: follows maintainer position (settled) (stejbac #3856 body and 3273373984; HenrikJannsen 3273219782).
 
-### D6 Caps and RP-18: Q6 option B
+### D6 Caps and the varint boundary: Q6 option B
 
 - `MAX_REDIRECT_RECEIVERS = 229`, which is floor((40,000 - 444) / 172). Any list of allowed address types then stays within the 40,000 wu of ADR-0001 D6 (e), the output count stays one byte, and the fallback of D6 (g) gets the cap it asks for. Marker: new proposal (ADR-0001 Consequences asks ADR-0007 for this cap).
 - `computeReceivers` uses the computation order of D4 and stops including receivers at the count cap as well as at the existing economic limits. The remainder entry counts as a receiver. Marker: new proposal.
 - Before `sign_partial`, Rust rejects with a typed error (reason `INVALID_RECEIVER_LIST`, ADR-0009 D3): a receiver list that is empty or longer than 229, a receiver address of another type, a receiver amount below `min_output_amount(fee_rate)`, a computed signed weight above 40,000 wu, and a fee receiver whose amount is below its dust limit. The checks run in `check_redirect_tx_params` and `set_trade_fee_receiver` (`rpc/src/protocol.rs:281-290,506-519`). Marker: follows maintainer position (settled) for adding the check (stejbac 3273373984); the values are a new proposal.
-- RP-18 resolution: the boundary in Rust and Java is correct for one anchor. Replace `index == 251` and `num > 252` with named constants (`MAX_ONE_BYTE_COMPACT_SIZE = 252`, `NON_RECEIVER_OUTPUTS = 1`) in `receiver.rs` and `DelayedPayoutTxReceiverService.java`, and pin the boundary by tests (INV-0007-06). Marker: new proposal.
+- Varint boundary: the boundary in Rust and Java is correct for one anchor. Replace `index == 251` and `num > 252` with named constants (`MAX_ONE_BYTE_COMPACT_SIZE = 252`, `NON_RECEIVER_OUTPUTS = 1`) in `receiver.rs` and `DelayedPayoutTxReceiverService.java`, and pin the boundary by tests (INV-0007-06). Marker: new proposal.
 - Java's `computeReceivers` is the one production implementation. `compute_receivers_from_shares` stays a test oracle: it gets the named constants and no cap, order or remainder logic. Marker: new proposal.
 
 ### D7 Remainder and legacy addresses: Q7 option D, with a remainder entry once one is named
@@ -173,7 +173,7 @@ Markers follow ADR-0001: "follows maintainer position (settled)", "follows maint
 - Bound. A snapshot's weights must sum to at least `MIN_INCLUDED_SHARE_SUM` x 10,000, and the shares of the receivers included in a Redirect to at least `MIN_INCLUDED_SHARE_SUM`. Otherwise the list is unusable, or the setup is refused with a reason before any partial signature. Renormalisation over the included receivers stays (HEAD), so no receiver gets more than its share divided by the bound. Marker: new proposal. The value is not set here; tests are parameterised and use 0.9 (Open point 4). The cost: a small escrow at a high prepared rate is refused when the receivers below the minimum output hold more than the allowed rest.
 - Remainder entry. If `REMAINDER_RECEIVER` is set for the network, every usable snapshot gets one more entry with that address and the weight 10,000 minus the sum of the usable weights; its Redirect share is that weight divided by 10,000. It takes the cap gap of Bisq 1 and the shares of excluded entries, is used for the Redirect and the fee pick alike, and is otherwise an ordinary entry. Marker: follows maintainer position (contested). HenrikJannsen would hard-code a bin (3273219782; the gap fill in 70bab1ae11); stejbac's HEAD renormalises because the oracle data has none (#3856 body); pazza83 expects the legacy addresses to stop receiving trade funds (roles#80).
 - `REMAINDER_RECEIVER` is a per-network protocol constant in bisq2 `burningman`, covered by the version freeze of D5. This ADR names no mainnet address: the constant is empty there until maintainers ratify one or choose to deliver it with the oracle data (Q7 C). Until then the bound alone decides, with two consequences that make the question a release gate. If the cap gap of real lists exceeds 1 minus the bound, no mainnet trade is possible. And excluded entries count against the bound, so a BM with a large share could stop trading with an address that Bisq 1 accepts and this decoder excludes; whether such an address exists is unverified. Marker: new proposal (Open point 4).
-- PM-12 resolution. Until maintainers ratify a remainder receiver under Open point 4, the legacy donation addresses (the old burningman addresses HenrikJannsen lists on roles#80, 2025-02-09, among them 38bZ... and 34VL...) are not MuSig receivers: no MuSig path pays them through a constant, and nothing in the MuSig path uses `FeeReceiverService` (found by a source search of the effort's bisq2 branch; the bisq2 guard tests of PM-12 are not merged yet). What happens to the funds they already hold is operational, a matter of the role holder and the DAO on roles#80, not of protocol code. The bisq2 side is to be described in a section "Legacy donation addresses (PM-12)" of bisq2 `docs/specifications/trade/mu-sig/burningman-receivers.md`, not written yet. Marker: new proposal (effort decision 2026-11-21, awaiting maintainer ratification, PM-12).
+- Legacy donation addresses. Until maintainers ratify a remainder receiver under Open point 4, the legacy donation addresses (the old burningman addresses HenrikJannsen lists on roles#80, 2025-02-09, among them 38bZ... and 34VL...) are not MuSig receivers: no MuSig path pays them through a constant, and nothing in the MuSig path uses `FeeReceiverService` (found by a source search of the bisq2 MuSig branch; the bisq2 guard tests for it are not merged yet). What happens to the funds they already hold is operational, a matter of the role holder and the DAO on roles#80, not of protocol code. The bisq2 side is to be described in a section "Legacy donation addresses" of bisq2 `docs/specifications/trade/mu-sig/burningman-receivers.md`, not written yet. Marker: new proposal (2026-11-21, awaiting maintainer ratification).
 
 ### D8 Burningmen may trade: Q8 option B
 
@@ -228,7 +228,7 @@ Layers follow ADR-0001. bisq2 unit tests are Java; "runtime" means production co
 - INV-0007-03 (unit, bisq2; runtime): the maker accepts the taker's snapshot reference only if it holds a usable list at that height with the same hash and the height is one of its two newest usable heights. Otherwise `MuSigTakeOfferRequestValidator` rejects with the retryable reason, and no musigd call is made. With usable heights h1 < h2 < h3, a taker holding {h1, h2} and a maker holding {h2, h3}: h2 is accepted and h1 rejected. `MuSigContract.verify()` rejects height 0, a negative height and a hash that is not 32 bytes.
 - INV-0007-04 (unit and property, bisq2): `computeReceivers` is pure. For random usable snapshots up to 999 entries of all allowed types, random amounts and fee rates, the result has at most 229 receivers, its weight 444 + sum of output weights is at most 40,000 wu, every amount is at least max(1000, ceil(256 x rate / 1000)), and the total cost is within 999 msat of the available amount. The result is invariant under permutation of the input list. 230 equal-share P2TR entries with ample funds give exactly 229 receivers, and the dropped one is the last in the computation order.
 - INV-0007-05 (unit, rpc; runtime): with each other input valid, `get_partial_signatures` returns a typed error and produces no partial signature for 0 or 230 receivers, a receiver amount one sat below `min_output_amount`, a non-allowed script type, and a list whose computed signed weight is 40,001 wu or more. 229 P2TR receivers are accepted, and the signed RedirectTx then weighs 39,832 wu. `set_trade_fee_receiver` rejects an amount below the address's dust limit.
-- INV-0007-06 (unit, protocol and bisq2; RP-18): the constants are named and shared by `total_output_cost_msat` and `compute_receivers_from_shares`. For receiver counts 251, 252 and 253 with one anchor, the cost in msat equals the fee rate times (the real signed weight of the built RedirectTx minus 444 wu) plus the amounts, exactly. A variant with `NON_RECEIVER_OUTPUTS = 2` moves the step to 251 receivers. The Java test asserts the same vectors.
+- INV-0007-06 (unit, protocol and bisq2): the constants are named and shared by `total_output_cost_msat` and `compute_receivers_from_shares`. For receiver counts 251, 252 and 253 with one anchor, the cost in msat equals the fee rate times (the real signed weight of the built RedirectTx minus 444 wu) plus the amounts, exactly. A variant with `NON_RECEIVER_OUTPUTS = 2` moves the step to 251 receivers. The Java test asserts the same vectors.
 - INV-0007-07 (KAT, protocol and bisq2): one shared vector file (entries, available msat, fee rate, expected receivers) without share ties, below the count cap and without a remainder entry is asserted by the Java `computeReceivers` and the Rust test oracle. Ties, the cap and the remainder entry are Java vectors. The files are frozen per released `MuSigProtocol.VERSION`; a new version adds files.
 - INV-0007-08 (unit and property, bisq2): `MuSigTradeFee.compute` and `MuSigDepositParams.fromContract`.
   - Integers only, deterministic; zero rates give no fee output.
@@ -275,7 +275,7 @@ Ordered work items. Steps 1 to 5 need no wire change and can land separately; st
    - Should a remainder receiver exist? If so, which mainnet address, given roles#80, and is it a bisq2 constant (HenrikJannsen 3273219782) or oracle data the DAO can change? Without one the two limits of D7 apply.
    - The value of `MIN_INCLUDED_SHARE_SUM`, and whether refusing small trades is acceptable.
    - Real bridge output: do the shares sum below 1, and by how much? It was not measured here.
-   - PM-12 resolution: until a remainder receiver is ratified here, the legacy donation addresses are not MuSig receivers, and handling the funds they hold is operational (roles#80); see D7 and the PM-12 section of bisq2 `docs/specifications/trade/mu-sig/burningman-receivers.md`, not written yet.
+   - Legacy donation addresses: until a remainder receiver is ratified here, the legacy donation addresses are not MuSig receivers, and handling the funds they hold is operational (roles#80); see D7 and the section "Legacy donation addresses" of bisq2 `docs/specifications/trade/mu-sig/burningman-receivers.md`, not written yet.
 5. Staleness and rollout: the oracle's publication cadence, the value of `MAX_SNAPSHOT_AGE`, an absolute bound that needs a trusted chain height (ADR-0005; at 41ba6e0 `InitTrade` reports the trade wallet's synced tip, `rpc/src/server.rs:180-186`), and the minimum version before publication is enabled.
 6. Oracle trust: should a snapshot need matching lists from two oracle keys? Is a halt on conflicting lists (D4) wanted, next to the halt powers of ADR-0008?
 7. Cross-ADR assumptions, checked against the final texts in the cross-ADR pass:

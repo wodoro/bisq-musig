@@ -1,6 +1,6 @@
 # Mempool access over Tor, and the `mem` crate
 
-Status: Decided by the effort 2026-11-21 (option C), awaiting maintainer ratification. Task: RW-26.
+Status: Decided by the effort 2026-11-21 (option C), awaiting maintainer ratification.
 
 Code citations are at commit 4361cde.
 
@@ -22,7 +22,7 @@ Code citations are at commit 4361cde.
 - No mempool access in the first version. The first version accepts waiting for one confirmation for incoming payments. This is the maintainers' position on Discussion #138; #127 and #129 stay open as post-MVP work. Funding a trade needs confirmed coins anyway, and a mempool feed would add an untrusted input to a key-holding daemon for a display benefit.
 - Option C: the crate is removed by ab32c4c, merged as b45dd5a. It is one commit, so a maintainer who wants the crate back can revert it, or take the removal upstream as its own pull request. The design input stays in [mempool-with-ZMQ.md](../chainaccess/mempool-with-ZMQ.md); git keeps the code at e9b0ab8. The code there must not be wired as written.
 - Rule for any later mempool or other node, socket or peer feed: no `expect`, `assert` or `unwrap`, and no unchecked indexing, on data that a node, a socket or a peer supplies. A failure is a typed error and the daemon keeps running.
-- The user-visible gap is that an incoming payment shows only after one confirmation. The wallet event contract states it; the bisq2 receive screen is to get a one-line hint saying so (a bisq2 change under RW-26, not landed at this commit).
+- The user-visible gap is that an incoming payment shows only after one confirmation. The wallet event contract states it; the bisq2 receive screen is to get a one-line hint saying so (a bisq2 change, not landed at this commit).
 
 ## Revisit when
 

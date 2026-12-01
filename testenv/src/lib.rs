@@ -90,7 +90,7 @@ pub struct Config<'a> {
 }
 
 impl Config<'_> {
-    /// Opens the node's RPC to every interface and address (SR-22), so that a container, such as
+    /// Opens the node's RPC to every interface and address, so that a container, such as
     /// the explorer's, reaches it through podman's network. Only for a debugging session: any
     /// host that can reach this one can then try the RPC credentials, so the environment refuses
     /// to start with a [`Config::password`] given, which may be known, and takes a random one.
@@ -283,7 +283,7 @@ const START_LOCK_WAIT: Duration = Duration::from_secs(300);
 const START_WAIT: Duration = Duration::from_secs(60);
 
 /// Holds the start of a node and its electrs against the starts of other processes on this
-/// machine (SR-58): their ports are picked free and released before they bind them, so a start
+/// machine: their ports are picked free and released before they bind them, so a start
 /// in another test binary between the pick and the bind could take one. This narrows that race,
 /// not the one with other programs. The file is in `XDG_RUNTIME_DIR`, which is this user's,
 /// where one is set, so that a file of another user's in the shared temp dir neither holds nor
@@ -380,7 +380,7 @@ impl TestEnv {
     pub fn new_with_conf(config: Config) -> Result<Self> {
         anyhow::ensure!(
             !(config.rpc_open_to_containers && config.password.is_some()),
-            "an RPC open to containers takes a random password, not Config::password (SR-22)"
+            "an RPC open to containers takes a random password, not Config::password"
         );
         let guard = if config.runmultithreaded {
             None
@@ -678,7 +678,7 @@ impl TestEnv {
 
     /// Waits until the node's basic block filter index has the node's best block, at once on a
     /// node without that index. Bitcoin Core builds the index behind its tip, and v29 reads as
-    /// leaving a filter request for a block the index lacks unanswered (H2, from a summary of
+    /// leaving a filter request for a block the index lacks unanswered (from a summary of
     /// `ProcessGetCFHeaders`, not seen in a run), so a compact block filter node started before
     /// the index caught up could lose its peer.
     pub fn wait_for_filter_index(&self) -> Result<()> {
@@ -1236,7 +1236,7 @@ pub mod procs {
             .context("a test thread has its test's name")
     }
 
-    /// Ends this process when what it bounds outlives its bound (SR-58). A thread blocked on a
+    /// Ends this process when what it bounds outlives its bound. A thread blocked on a
     /// lock or in an unbounded call is not preempted, not even by a tokio timeout, and such a
     /// hang held a gate's build slot until the gate's timeout, naming no test. It prints the name
     /// of the thread that armed it (a test's), what it bounds, the stage reached and each
@@ -1379,7 +1379,7 @@ mod tests {
 
     #[test]
     fn the_node_rpc_is_open_to_other_hosts_only_on_request() {
-        // SR-22: without -rpcbind, Bitcoin Core binds its RPC on localhost only.
+        // Without -rpcbind, Bitcoin Core binds its RPC on localhost only.
         let open = |config: &Config<'_>| {
             config
                 .bitcoind
@@ -1399,7 +1399,7 @@ mod tests {
 
     #[test]
     fn a_given_password_is_refused_for_an_rpc_open_to_containers() {
-        // SR-22: the open RPC listens for any host, so its password must not be one others know.
+        // The open RPC listens for any host, so its password must not be one others know.
         let config = Config {
             password: Some("bitcoin".to_owned()),
             ..Config::default()
@@ -1673,7 +1673,7 @@ mod tests {
     #[test]
     fn wait_for_block_returns_for_a_block_electrs_indexed_before_the_wait() -> Result<()> {
         let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
-        // SR-58: a wait for a header notification after the block was indexed got none and
+        // A wait for a header notification after the block was indexed got none and
         // timed out; the wait is for electrs to serve the node's tip.
         let env = TestEnv::new()?;
         let address = env.new_address()?;
@@ -1701,7 +1701,7 @@ mod tests {
     #[test]
     fn wait_for_tx_sees_a_tx_outside_the_nodes_default_wallet() -> Result<()> {
         let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
-        // SR-58: the wait required the tx in the node's wallet, so it timed out for any other
+        // The wait required the tx in the node's wallet, so it timed out for any other
         // tx, which `broadcast` and `mine_blocks` hid.
         let mut env = TestEnv::new()?;
         env.mine_blocks(101)?;

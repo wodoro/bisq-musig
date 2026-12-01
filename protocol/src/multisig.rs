@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn a_partial_signature_of_another_session_is_refused() -> Result<()> {
-        // TC-03: a wrong peer partial signature is caught before it is stored, so the peer's
+        // A wrong peer partial signature is caught before it is stored, so the peer's
         // correct one can still be set.
         let key_ctxs = key_ctxs()?;
         let mut ctxs = sig_ctxs(&key_ctxs, None, None)?;
@@ -871,7 +871,7 @@ mod tests {
 
     #[test]
     fn signing_alone_with_both_shares_matches_the_aggregate_key() -> Result<()> {
-        // TC-03: the Penalty Tx path, a deterministic signature by the full key.
+        // The Penalty Tx path, a deterministic signature by the full key.
         let [mut key_ctx, peer] = key_ctxs()?;
         let peers_prv_key = *peer.my_key_share()?.prv_key()?;
         key_ctx.set_peers_prv_key(peers_prv_key)?;

@@ -983,7 +983,7 @@ mod tests {
         }
     }
 
-    /// RW-33: the block before Taproot activated on mainnet, as `bip157` ships it, and no floor
+    /// The block before Taproot activated on mainnet, as `bip157` ships it, and no floor
     /// on any other network.
     #[test]
     fn the_scan_floor_is_the_block_before_taproot_activated_on_mainnet_only() {

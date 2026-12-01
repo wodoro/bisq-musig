@@ -175,7 +175,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// SR-20, INV-0009-35: also at trace, and also when `RUST_LOG` names a transport module, the
+    /// INV-0009-35: also at trace, and also when `RUST_LOG` names a transport module, the
     /// transport crates, which may print request headers, log at info at most.
     #[test]
     fn the_transport_crates_never_log_below_info() {

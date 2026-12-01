@@ -347,7 +347,7 @@ public class TradeProtocolClient {
 
             // Buyer never got Message F from seller. Its daemon's chain engine sees the Swap Tx in a
             // block and closes the buyer's trade itself: a CloseTrade with the Swap Tx is refused
-            // with INVALID_ARGUMENT (SR-21).
+            // with INVALID_ARGUMENT.
         }
     }
 

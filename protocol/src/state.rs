@@ -199,8 +199,8 @@ impl TradeState {
         }
     }
 
-    /// The state with the given stored name. Both Penalty names of the time before RP-05 load as
-    /// `TradeClosed:Penalty` (ADR-0004 D9); an unknown name gives `None`.
+    /// The state with the given stored name. Both Penalty names of the time before they were merged
+    /// load as `TradeClosed:Penalty` (ADR-0004 D9); an unknown name gives `None`.
     pub fn from_stored_name(name: &str) -> Option<Self> {
         match name {
             "TradeClosed:BuyersPenaltyTx" | "TradeClosed:SellersPenaltyTx" => {
@@ -751,7 +751,7 @@ mod tests {
     /// The cases of INV-0001-21 (b) and (d) that the daemon cannot take, which would keep the
     /// chain watcher from answering a peer's Warning Tx (`chain_watch::ANSWERS_PEER_WARNINGS`,
     /// pinned by the test below). ADR-0004 closed most with edges of the order and the last two
-    /// with the `ConflictingWarning` jump, which the chain driver takes (WP-06).
+    /// with the `ConflictingWarning` jump, which the chain driver takes.
     const KNOWN_GAPS: [&str; 0] = [];
 
     /// The cases that only the `ConflictingWarning` jump closes: the order alone has no edge.

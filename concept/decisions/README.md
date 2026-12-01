@@ -9,25 +9,23 @@ Decision records for the bisq-musig trade protocol and its integration. Each ADR
 
 An ADR stays "Proposed (needs maintainer ratification)" until maintainers accept it. No ADR is ratified yet. ADR-0001 is tier 1: every other ADR builds on it. ADR-0002 to ADR-0009 are tier 2.
 
-All nine ADRs were reconciled with each other on 2026-11-17. Their bisq-musig code citations are at commit 41ba6e0 (`feat/musig-completion`, WP-01 merged), their bisq2 citations at 2f866427ae. In every ADR, a statement about the bisq-musig code "at HEAD" describes 41ba6e0, as each revision note says, not the code at 8996871 or later; amendments name their own commits. For example, ADR-0001 gives the Redirect lock as ZERO in its transaction table and has the Redirect rows of INV-0001-07 fail at HEAD; the lock is one block at 8996871, which `the_redirect_lock_is_one_block_and_shorter_than_the_claim_lock_on_every_network` in `protocol/src/transaction.rs` asserts on every network. Likewise INV-0006-01 is tagged "fails at HEAD", but since ADR-0006 A3 `CustomCloseTrade` checks the peer's PSBT in full. Each ADR has a revision note that lists what the reconciliation changed.
+All nine ADRs were reconciled with each other on 2026-11-17. Their bisq-musig code citations are at commit 41ba6e0 (`feat/musig-completion` with the real trade wallet wired in), their bisq2 citations at 2f866427ae. In every ADR, a statement about the bisq-musig code "at HEAD" describes 41ba6e0, as each revision note says, not the code at 8996871 or later; amendments name their own commits. For example, ADR-0001 gives the Redirect lock as ZERO in its transaction table and has the Redirect rows of INV-0001-07 fail at HEAD; the lock is one block at 8996871, which `the_redirect_lock_is_one_block_and_shorter_than_the_claim_lock_on_every_network` in `protocol/src/transaction.rs` asserts on every network. Likewise INV-0006-01 is tagged "fails at HEAD", but since ADR-0006 A3 `CustomCloseTrade` checks the peer's PSBT in full. Each ADR has a revision note that lists what the reconciliation changed.
 
-Task IDs refer to the MuSig completion task list, which is kept outside this repository.
-
-After the reconciliation, the implementation added provisional decisions and notes to seven ADRs. They are listed under [Amendments and provisional decisions](#amendments-and-provisional-decisions). Each is Proposed and needs the same ratification as the ADR it changes. This index was last checked against commit 14f58e0 (`feat/musig-completion` with E2E-musig merged; before that against 8996871).
+After the reconciliation, the implementation added provisional decisions and notes to seven ADRs. They are listed under [Amendments and provisional decisions](#amendments-and-provisional-decisions). Each is Proposed and needs the same ratification as the ADR it changes. This index was last checked against commit 14f58e0 (`feat/musig-completion` with the end-to-end tests merged; before that against 8996871).
 
 ## Index
 
-| Number | Title | Status | Depends on | Tasks it decides |
-|---|---|---|---|---|
-| [0001](0001-transaction-set-model.md) | Final transaction-set model: ClaimTx, RedirectTx delay, SwapTx signing, PenaltyTx, CSV leaves, pinning | Proposed (needs maintainer ratification) | none (tier 1). Cites by name: ADR-0002 (W, R, C, `swap_due`), ADR-0004 (durability, erasure), ADR-0005 (`FINAL_DEPTH`), ADR-0008 (supported version set), ADR-0009 (cookie token) | RP-11, SR-15, RP-09; parts of SR-17 (Redirect lock), RW-31 (package rule, TRUC Redirect), RP-10 (Penalty re-signing), RP-13 (builder hardening: erroring write-once setters and the standard-weight check), SR-44 (claim-leaf key argument) |
-| [0002](0002-timelocks.md) | Timelock values, seller release cutoff and response timing per network | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0003, ADR-0004, ADR-0005, ADR-0006, ADR-0008, ADR-0009 | RP-08 (SR-17 is merged into it, except the Redirect lock), RP-07 (timing parts) |
-| [0003](0003-fees.md) | Fees and fee-rate sourcing | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0009 | RW-01, BT-21, RP-14 (fee-rate bounds); parts of RP-10 (fee sourcing, CPFP funding) and RW-31 (CPFP child, reserve, escalation); the TRUC question of #187 |
-| [0004](0004-trade-state-persistence.md) | Trade state and key persistence in the daemon | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002, ADR-0003, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0009 | RP-03, RP-05, RW-08; parts of RP-04 (state side: `TradeErrorState`) and RP-07 (key import, closure commitments) |
-| [0005](0005-chain-observation-broadcast.md) | Chain observation and broadcast API: watchers, confirmation depth, reorgs, package broadcast and response selection | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002, ADR-0003, ADR-0004, ADR-0006, ADR-0008, ADR-0009 | RW-02, RP-02, RD-19 (RW-24 is its duplicate), RW-06, RW-07; parts of RP-04 (chain side) and RP-07 (SwapTx broadcast) |
-| [0006](0006-dispute-custom-payouts.md) | Dispute and custom payouts: mediated custom payout, arbitration through the Redirect, payout validation and evidence | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002, ADR-0003, ADR-0004, ADR-0005, ADR-0007, ADR-0008, ADR-0009 | DR-01, DR-02, DR-08, DR-12, DR-22, RP-17; part of RP-07 (CustomPayoutTx commitment) |
-| [0007](0007-trade-fee-burningman.md) | Trade fee and burningman receivers | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0003, ADR-0004, ADR-0005, ADR-0006, ADR-0008, ADR-0009 | DS-01, BT-17 (BI-25 is its duplicate), BT-20, RP-18, PM-12 |
-| [0008](0008-limits-deposits-activation.md) | Trade limits, security deposits and the MuSig activation gate | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002 to ADR-0007 and ADR-0009 (its release criteria need all of them) | PM-01 (BI-26 is its duplicate), PM-02, BT-24, DR-04 (BT-18 is its duplicate) |
-| [0009](0009-daemon-transport-errors-distribution.md) | Daemon transport, errors and distribution | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002 to ADR-0008 | SR-23, SR-06, RD-22, RD-24, PM-90 |
+| Number | Title | Status | Depends on |
+|---|---|---|---|
+| [0001](0001-transaction-set-model.md) | Final transaction-set model: ClaimTx, RedirectTx delay, SwapTx signing, PenaltyTx, CSV leaves, pinning | Proposed (needs maintainer ratification) | none (tier 1). Cites by name: ADR-0002 (W, R, C, `swap_due`), ADR-0004 (durability, erasure), ADR-0005 (`FINAL_DEPTH`), ADR-0008 (supported version set), ADR-0009 (cookie token) |
+| [0002](0002-timelocks.md) | Timelock values, seller release cutoff and response timing per network | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0003, ADR-0004, ADR-0005, ADR-0006, ADR-0008, ADR-0009 |
+| [0003](0003-fees.md) | Fees and fee-rate sourcing | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002, ADR-0004, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0009 |
+| [0004](0004-trade-state-persistence.md) | Trade state and key persistence in the daemon | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002, ADR-0003, ADR-0005, ADR-0006, ADR-0007, ADR-0008, ADR-0009 |
+| [0005](0005-chain-observation-broadcast.md) | Chain observation and broadcast API: watchers, confirmation depth, reorgs, package broadcast and response selection | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002, ADR-0003, ADR-0004, ADR-0006, ADR-0008, ADR-0009 |
+| [0006](0006-dispute-custom-payouts.md) | Dispute and custom payouts: mediated custom payout, arbitration through the Redirect, payout validation and evidence | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002, ADR-0003, ADR-0004, ADR-0005, ADR-0007, ADR-0008, ADR-0009 |
+| [0007](0007-trade-fee-burningman.md) | Trade fee and burningman receivers | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0003, ADR-0004, ADR-0005, ADR-0006, ADR-0008, ADR-0009 |
+| [0008](0008-limits-deposits-activation.md) | Trade limits, security deposits and the MuSig activation gate | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002 to ADR-0007 and ADR-0009 (its release criteria need all of them) |
+| [0009](0009-daemon-transport-errors-distribution.md) | Daemon transport, errors and distribution | Proposed (needs maintainer ratification) | ADR-0001. Cites: ADR-0002 to ADR-0008 |
 
 ## Amendments and provisional decisions
 
@@ -46,43 +44,43 @@ Every entry is Proposed (needs maintainer ratification). An ADR that names a com
 | ADR-0004 | A `degraded` trade still takes chain-driven closes (the buyer's close on a Swap Tx, the seller's keyless forced close) | D3 `degraded`, INV-0004-16 | 934fff4 |
 | ADR-0005 | Implementation of the seller's Swap Tx rule and the deposit deadline, with its provisional choices | D7, Implementation bullet | d07ea46 |
 | ADR-0005 | Deposit timeout residuals | Open point 15 | 8800b36 |
-| ADR-0005 | RW-07: the in-memory send outcome and INV-0005-11, the wallet record of trade txs as a display aid, the abandon guard (INV-0005-16), the payment path, and the effort decision on #186 and #235 | D8, Executable invariants, Open point 10 | 951fa49 |
-| ADR-0005 | SR-21: `CloseTradeRequest.swapTx` refused in every build | Implementation step 4 | 7b645f1 |
-| ADR-0001, ADR-0004, ADR-0008, ADR-0009 | SR-21: the passages on the client-supplied SwapTx match its refusal | ADR-0001 implementation step 5, ADR-0004 D7 table, ADR-0008 Context, ADR-0009 D4 table | 1e7c0ce |
-| ADR-0005 | RW-07: limits of the payment path's refusal rule (same txid, -25) | D8, payment path | d77a961 |
-| ADR-0005 | BT-40: bound and record of the maker's payload release | Open point 8 | 1c788e8 |
-| ADR-0005, ADR-0009 | BT-40: the maker's `PublishDepositTx` would be a rebroadcast at bisq2 HEAD and is not implemented | ADR-0005 D6 and Open point 8, ADR-0009 D4 table | 168e41f |
-| ADR-0004, ADR-0001 | BT-40: `TradeStatus.warningObligationsEnded`, the D6 table against `record_peers_warning`, client data retention | ADR-0004 D6, ADR-0001 D4 | 168e41f |
-| ADR-0004 | BT-40: residuals of a client that erases data on `warningObligationsEnded` (non-monotonic reading, reorg deeper than `FINAL_DEPTH`) | D6 implementation note | 73cc416, 580ca27 |
-| ADR-0009 | BT-02: Open point 13 binds any FSM that drives musigd | Open point 13 | 0c0752e; the scope document marked as to be added in 3538962, 3ab4148 |
-| ADR-0009 | SR-65: the owner-only wallet directory and files | D2, INV-0009-41 | cc7de6e |
+| ADR-0005 | The in-memory send outcome and INV-0005-11, the wallet record of trade txs as a display aid, the abandon guard (INV-0005-16), the payment path, and the effort decision on #186 and #235 | D8, Executable invariants, Open point 10 | 951fa49 |
+| ADR-0005 | `CloseTradeRequest.swapTx` refused in every build | Implementation step 4 | 7b645f1 |
+| ADR-0001, ADR-0004, ADR-0008, ADR-0009 | The passages on the client-supplied SwapTx match its refusal | ADR-0001 implementation step 5, ADR-0004 D7 table, ADR-0008 Context, ADR-0009 D4 table | 1e7c0ce |
+| ADR-0005 | Limits of the payment path's refusal rule (same txid, -25) | D8, payment path | d77a961 |
+| ADR-0005 | Bound and record of the maker's payload release | Open point 8 | 1c788e8 |
+| ADR-0005, ADR-0009 | The maker's `PublishDepositTx` would be a rebroadcast at bisq2 HEAD and is not implemented | ADR-0005 D6 and Open point 8, ADR-0009 D4 table | 168e41f |
+| ADR-0004, ADR-0001 | `TradeStatus.warningObligationsEnded`, the D6 table against `record_peers_warning`, client data retention | ADR-0004 D6, ADR-0001 D4 | 168e41f |
+| ADR-0004 | Residuals of a client that erases data on `warningObligationsEnded` (non-monotonic reading, reorg deeper than `FINAL_DEPTH`) | D6 implementation note | 73cc416, 580ca27 |
+| ADR-0009 | Open point 13 binds any FSM that drives musigd | Open point 13 | 0c0752e; the scope document marked as to be added in 3538962, 3ab4148 |
+| ADR-0009 | The owner-only wallet directory and files | D2, INV-0009-41 | cc7de6e |
 | ADR-0009 | Behaviour changes of `SendToAddress` and `CloseTrade`; field registry rows for `TradeStatus` field 10 and the kept `CloseTradeRequest` field 3 | D5 | 081a94d, 3538962 |
-| ADR-0008 | PM-01: effort decision on the BETA values, the date rule, release criteria 9 to 11 and the consent step criterion of bisq2 `activation.md` (cited by content, as that file has no number for it yet) | Open point 1 | 770a3ec; the consent step renumbered 13 in 35b0f99 (N14), then cited by content in d85d9dd |
-| ADR-0007 | PM-12: until a remainder receiver is ratified, the legacy donation addresses are not MuSig receivers, and the funds they hold are an operational matter (roles#80) | D7, Open point 4 | 6b5daf9 |
-| ADR-0007 | PM-12 review: the bisq2 section on the legacy donation addresses is named as not written yet, the `FeeReceiverService` statement as a source search, and the marker as awaiting maintainer ratification | D7, Open point 4 | 5544064 |
-| ADR-0005 | RW-07: the limits of the payment refusal rule as the harness node answers them in a test, the take-back of every other RPC error answer; the release case of the abandon guard; the bisq2 commit for "no client sends swapTx" | D8, INV-0005-16, Implementation step 4 | 42c11ae |
-| ADR-0004 | BT-40: the tested and the reasoned part of the daemon's answer after a deep reorg, and the named E2E tests | D6 implementation note | c34a948 |
-| ADR-0009 | SR-65: the mode change warning, the way forward when a mode cannot be set, the trust in a directory others could write; the -27 answer of `SendToAddress` and the bisq2 commit read | D2, D5 | 29bab92 |
-| ADR-0005 | RW-07: the bound of a payment take-back (a retry from other coins can pay twice) and the question of narrowing the take-back codes | D8, Open point 16 | 357eb25 |
-| ADR-0004 | BT-40: the Redirect reserve released at the same final spend, and the question of when to release it | D6 implementation note, Open point 13 | e1fb1dd |
-| ADR-0004, ADR-0002, ADR-0005, ADR-0009 | RP-04, MAINT BT-04 action 6 (H1 review R2F-1): the abort of a setup that `SignDepositTx` did not commit and the release of its coins by the new `AbortTradeSetup`, at `SETUP_TTL` and at a restart; the client contract of the call; the new reason `TRADE_COMMITTED`; the divergence of D5's record order; ADR-0004 Open point 10 answered with a proposal | ADR-0004 D5 implementation note, D7, INV-0004-04, Open point 10; ADR-0002 D2; ADR-0005 D7; ADR-0009 D3, D4, D5 | 38490a6, 60bfe35, 4133e62, 84b7960; review round 1 fixes 4d11aa9 to c30d749; review round 2 fixes a37a4a0, 1a4625b and the docs commit that lists them here; second review fix a66f3ce and the docs commit that lists it here |
-| ADR-0008 | BT-28: BETA and GA allow BTC/fiat markets only, DEV every market with a Bitcoin leg; GA altcoin markets stay excluded for now; the bisq2 code follows the GA half only with the BT-28 policy change; why DEV may stay open | D1, INV-0008-07, Open point 12, Implementation note 1 | ef52e4c, b3ef3cb |
-| ADR-0008 | BU-30: bisq2 `take-offer.md` is cited by section, not by line | Context, Already stated by maintainers, Q4, D1, D4 | ef52e4c, 99e048b, 84c216e; pinned to bisq2 08206f39ed in 29dad8b |
-| ADR-0008 | DR-17: where each D4 factor is read, the Bisq 1 signed witness system, the Fiat Payment Witness and burned BSQ not adopted, the read Discussion #4164 comments, the rejected Q4 option E, the questions to the owner, and the objection to a rate limit that passes when no oracle answers | D4, Q4, Already stated by maintainers, Open point 3 | 84c216e, 79cd20c, 85e6ee3 |
-| ADR-0008 | BT-44: proposals#478 and bisq-musig#4 as inputs; no rail-specific rule until the tiers are ratified | Open point 3 | 84c216e |
-| ADR-0002 | BT-44: proposals#297 and discussion #3582 as inputs, and what a per-market W would need | Open point 1 | a61ea45, b6e00a6 |
-| ADR-0006 | DR-08: why Q6 option B does not exist on this contract, with the daemon tests of both directions, for an unmodified seller daemon | D7 | 3b2a6fc, b433c12 |
-| ADR-0006 A1 | `PreviewCustomPayoutTx` and the RP-17 readjustment before the signature | Amendments | 53659a1 |
+| ADR-0008 | Effort decision on the BETA values, the date rule, release criteria 9 to 11 and the consent step criterion of bisq2 `activation.md` (cited by content, as that file has no number for it yet) | Open point 1 | 770a3ec; the consent step renumbered 13 in 35b0f99, then cited by content in d85d9dd |
+| ADR-0007 | Until a remainder receiver is ratified, the legacy donation addresses are not MuSig receivers, and the funds they hold are an operational matter (roles#80) | D7, Open point 4 | 6b5daf9 |
+| ADR-0007 | The bisq2 section on the legacy donation addresses is named as not written yet, the `FeeReceiverService` statement as a source search, and the marker as awaiting maintainer ratification | D7, Open point 4 | 5544064 |
+| ADR-0005 | The limits of the payment refusal rule as the harness node answers them in a test, the take-back of every other RPC error answer; the release case of the abandon guard; the bisq2 commit for "no client sends swapTx" | D8, INV-0005-16, Implementation step 4 | 42c11ae |
+| ADR-0004 | The tested and the reasoned part of the daemon's answer after a deep reorg, and the named E2E tests | D6 implementation note | c34a948 |
+| ADR-0009 | The mode change warning, the way forward when a mode cannot be set, the trust in a directory others could write; the -27 answer of `SendToAddress` and the bisq2 commit read | D2, D5 | 29bab92 |
+| ADR-0005 | The bound of a payment take-back (a retry from other coins can pay twice) and the question of narrowing the take-back codes | D8, Open point 16 | 357eb25 |
+| ADR-0004 | The Redirect reserve released at the same final spend, and the question of when to release it | D6 implementation note, Open point 13 | e1fb1dd |
+| ADR-0004, ADR-0002, ADR-0005, ADR-0009 | The abort of a setup that `SignDepositTx` did not commit and the release of its coins by the new `AbortTradeSetup`, at `SETUP_TTL` and at a restart; the client contract of the call; the new reason `TRADE_COMMITTED`; the divergence of D5's record order; ADR-0004 Open point 10 answered with a proposal | ADR-0004 D5 implementation note, D7, INV-0004-04, Open point 10; ADR-0002 D2; ADR-0005 D7; ADR-0009 D3, D4, D5 | 38490a6, 60bfe35, 4133e62, 84b7960; review fixes 4d11aa9 to c30d749; review fixes a37a4a0, 1a4625b and the docs commit that lists them here; second review fix a66f3ce and the docs commit that lists it here |
+| ADR-0008 | BETA and GA allow BTC/fiat markets only, DEV every market with a Bitcoin leg; GA altcoin markets stay excluded for now; the bisq2 code follows the GA half only with the market policy change; why DEV may stay open | D1, INV-0008-07, Open point 12, Implementation note 1 | ef52e4c, b3ef3cb |
+| ADR-0008 | Bisq2 `take-offer.md` is cited by section, not by line | Context, Already stated by maintainers, Q4, D1, D4 | ef52e4c, 99e048b, 84c216e; pinned to bisq2 08206f39ed in 29dad8b |
+| ADR-0008 | Where each D4 factor is read, the Bisq 1 signed witness system, the Fiat Payment Witness and burned BSQ not adopted, the read Discussion #4164 comments, the rejected Q4 option E, the questions to the owner, and the objection to a rate limit that passes when no oracle answers | D4, Q4, Already stated by maintainers, Open point 3 | 84c216e, 79cd20c, 85e6ee3 |
+| ADR-0008 | Proposals#478 and bisq-musig#4 as inputs; no rail-specific rule until the tiers are ratified | Open point 3 | 84c216e |
+| ADR-0002 | Proposals#297 and discussion #3582 as inputs, and what a per-market W would need | Open point 1 | a61ea45, b6e00a6 |
+| ADR-0006 | Why Q6 option B does not exist on this contract, with the daemon tests of both directions, for an unmodified seller daemon | D7 | 3b2a6fc, b433c12 |
+| ADR-0006 A1 | `PreviewCustomPayoutTx` and the readjustment of the payout amounts to the actual fee before the signature | Amendments | 53659a1 |
 | ADR-0006 A2 | D1 in the daemon: the states and chain conditions in which a signature is taken | Amendments | 53659a1 |
 | ADR-0006 A3 | D5 order and storage: verify, store, queue, send, then close | Amendments | 53659a1 |
 | ADR-0006 A4 | Conflicting spends: `ConflictingCustomPayout` and `ConflictingSwap` | Amendments | 53659a1, 802eb21 |
 | ADR-0006 A5 | No new `TradeState` substates; Redirect receivers come from the client, also in the test-only driver | Amendments | 53659a1 |
-| ADR-0006 A6 | `TradeStatus.customPayout` and its `sendState`, whose last known submission outcome the trade record keeps across a restart (`TradeRecord.custom_payout_last_send`, SR-57) | Amendments | 53659a1, ffac900; the restart rule changed in 4d33814 (SR-57) |
+| ADR-0006 A6 | `TradeStatus.customPayout` and its `sendState`, whose last known submission outcome the trade record keeps across a restart (`TradeRecord.custom_payout_last_send`) | Amendments | 53659a1, ffac900; the restart rule changed in 4d33814 |
 | ADR-0006 | Custom payout fee floor | Open point 10 | da26830 |
 | ADR-0009 | `BumpFee` in the replay table, error rows for the fee wire, `FEES_TOO_HIGH`, `DEPOSIT_RECLAIMING`, the proto field registry (`feeRateNegotiation`, `reserveShortfall`) and INV-0009-10 | D3, D4, D5, Executable invariants | 4fdabfa, dbf9aa2, a92cb82, 5640e2a, 3764e74 |
-| ADR-0006, ADR-0008 | MM05 round 2: the D7 exclusion holds for a daemon that keeps its state (a restored seller is the A4 case), the devMode residual before the `GetInfo` report, criterion 8 of `activation.md` must list the consent step, an oracle quorum for a pass in Open point 3 (e) and its (b) lead-in, and the rule 7 scope of the `ProtocolSubStates.md` note | ADR-0006 D7, ADR-0008 D1, Open points 1 and 3 | b703a1a, 4ffac23, 8335039, d1f3b1c, 0bbd45f |
-| ADR-0006, ADR-0004, ADR-0009 | The 60 s in which a `SignCustomPayoutTx` may make a new signature and what a status without a payout tells, with the premises; the status `unsettled`, what settles it, the restart that is needed and the one that does harm; API minor 1 and the required minor | ADR-0006 D4, ADR-0004 D7, ADR-0009 D3 and D5, Executable invariants of ADR-0004 and ADR-0006 | 8b18be2; review round 1 fixes 63cd9b7, d366d52, ac50a43; review round 2 fix b27b56f (ADR-0004 D7, the causes of the status), second review fix bae8516 (ADR-0004 D7, the copy before the restart), second review fix 04a6d04 (ADR-0009 D3, when the status shows an open outcome) |
-| ADR-0004, ADR-0005 | No answer and no due tx of the engine waits for the commit of a chain fact (3d5b00a, with b1a2b43 and aa2e3ee): the commit rule, the restart that is needed and what does not wait for it with its limits, INV-0004-28; the reclaim that a restart can bring while the stop of the deposit clock is refused (15bf4eb) | ADR-0004 D3 and D7, ADR-0005 D4 and D7, Executable invariants of ADR-0004 and ADR-0005 | cc9dfdb, 970bd7e (ADR-0004 D7 and INV-0004-28), review round 1 fix 0a7988c, second review fix 7f88d76 (ADR-0004 D7, ADR-0005 D4 and D7, INV-0004-28, INV-0005-26 and INV-0005-28) |
+| ADR-0006, ADR-0008 | The D7 exclusion holds for a daemon that keeps its state (a restored seller is the A4 case), the devMode residual before the `GetInfo` report, criterion 8 of `activation.md` must list the consent step, an oracle quorum for a pass in Open point 3 (e) and its (b) lead-in, and the rule 7 scope of the `ProtocolSubStates.md` note | ADR-0006 D7, ADR-0008 D1, Open points 1 and 3 | b703a1a, 4ffac23, 8335039, d1f3b1c, 0bbd45f |
+| ADR-0006, ADR-0004, ADR-0009 | The 60 s in which a `SignCustomPayoutTx` may make a new signature and what a status without a payout tells, with the premises; the status `unsettled`, what settles it, the restart that is needed and the one that does harm; API minor 1 and the required minor | ADR-0006 D4, ADR-0004 D7, ADR-0009 D3 and D5, Executable invariants of ADR-0004 and ADR-0006 | 8b18be2; review fixes 63cd9b7, d366d52, ac50a43; review fix b27b56f (ADR-0004 D7, the causes of the status), second review fix bae8516 (ADR-0004 D7, the copy before the restart), second review fix 04a6d04 (ADR-0009 D3, when the status shows an open outcome) |
+| ADR-0004, ADR-0005 | No answer and no due tx of the engine waits for the commit of a chain fact (3d5b00a, with b1a2b43 and aa2e3ee): the commit rule, the restart that is needed and what does not wait for it with its limits, INV-0004-28; the reclaim that a restart can bring while the stop of the deposit clock is refused (15bf4eb) | ADR-0004 D3 and D7, ADR-0005 D4 and D7, Executable invariants of ADR-0004 and ADR-0005 | cc9dfdb, 970bd7e (ADR-0004 D7 and INV-0004-28), review fix 0a7988c, second review fix 7f88d76 (ADR-0004 D7, ADR-0005 D4 and D7, INV-0004-28, INV-0005-26 and INV-0005-28) |
 | ADR-0004, ADR-0008, ADR-0009, ADR-0005 | A trade past the write-ahead marker stays until the daemon gives its word that nothing was committed (the status `aborted`, the answer `SETUP_ABORTED` of a step or the answer OK of `AbortTradeSetup`): the status `setup` is no such word, the abort call is made before the client gives the trade up, and the word of R1 may move it to `FAILED`; the mark that the Deposit Tx was seen in a block lives in one run, and the reclaim test binds "in one run" to the stop of the deposit clock | ADR-0004 D7 and INV-0004-28, ADR-0008 D6, ADR-0009 D3 R1 and INV-0009-13, INV-0005-26, the `AbortTradeSetup` and `depositDeadline` comments of `rpc.proto` | c0bbc8c, fa30e56; the docs commit that lists them here |
 | ADR-0004 | A stored row that cannot be read quarantines its own trade and no other (8d241da, e12c864; the setup row 866d655, the record in another trade's row 91b7720, the number of a setup row c849ed7, the outbox b08250e, db86548, 6845083, de42664, 4fef81f, the txid in the log 5ffdbb1, a row kept beside its tx queued anew 559a258, 4b3dabb, 5f7d918, the child of a Redirect Tx queued anew 7a9dc64; the Redirect reserve 43a2024, d92285f, 41f22dc, 891422b; the retry of an open 7f92d95; the answer for an unknown id d1d02f9): its coins, the trade id that is not known, what of it is still sent, and the faults that still fail the open of the store (2f8c10b); the log says that the restart over a newer row loads no queued tx whose row cannot be read (1059638) | ADR-0004 D3 implementation note, D5 implementation note, D7, INV-0004-14, INV-0004-16, the `TradeStatus` and `AbortTradeSetup` comments of `rpc.proto` | 15cbac4, 743725b, 737e366, 3f0172d; the docs commit that lists them here |
 | ADR-0009, ADR-0004, ADR-0006 | A call waits for the wallet at most 50 s from its arrival and is then refused with nothing done (e3e20a5, the text of the refusal 61451da); a setup sweep has one such limit and ends at its first refusal (8b34914); the daemon logs how long a sync and a password change hold the wallet (e18c507). What is bound, what is not, and what a client loses by it | ADR-0009 D3 and D4, INV-0009-42, ADR-0004 D5 and D7, ADR-0006 D4 | 652f93b, 4d00b61 |
@@ -93,43 +91,30 @@ Every commit that changed an ADR between the reconciliation (75b235a) and 14f58e
 
 | ADR | Commits |
 |---|---|
-| ADR-0001 | f4f41fb |
+| ADR-0001 | F4f41fb |
 | ADR-0002 | 6e4996f, d07ea46, 8800b36, 0ca0206 |
-| ADR-0003 | f4f41fb, 4fdabfa, ff59492, dbf9aa2, b2a7793, aa2e5fb, 3831b9d |
+| ADR-0003 | F4f41fb, 4fdabfa, ff59492, dbf9aa2, b2a7793, aa2e5fb, 3831b9d |
 | ADR-0004 | 934fff4 |
-| ADR-0005 | d07ea46, 8800b36, 0ca0206, 7ec531e |
+| ADR-0005 | D07ea46, 8800b36, 0ca0206, 7ec531e |
 | ADR-0006 | 53659a1, 407843f, da26830, 05105a4, 321c953, 802eb21, 0812702, 5640e2a, ffac900, 4d33814 |
 | ADR-0009 | 4fdabfa, dbf9aa2, d07ea46, a92cb82, 5640e2a, 3764e74 |
 
-ADR-0007 and ADR-0008 are unchanged since the reconciliation. 4d33814 (SR-57) changes provisional decision A6 of ADR-0006: the last known submission outcome of the custom payout (sent or refused) is now stored in the trade record (`TradeRecord.custom_payout_last_send`, field 21 of `rpc/proto/trade_store.proto`), so after a restart `sendState` reads as before it, with an outcome of the running daemon first; before, the outcome was kept in the engine's memory only, and a restarted daemon reported `QUEUED`, or `SENT` once closed, until the next resubmission. The fixes of stale paths in ADR-0003, ADR-0004 and ADR-0006 (90b6914) and the SR-21 wording of the ADR-0005 implementation plan (7b9f409), made on this branch after 8996871, change no decision.
+ADR-0007 and ADR-0008 are unchanged since the reconciliation. 4d33814 changes provisional decision A6 of ADR-0006: the last known submission outcome of the custom payout (sent or refused) is now stored in the trade record (`TradeRecord.custom_payout_last_send`, field 21 of `rpc/proto/trade_store.proto`), so after a restart `sendState` reads as before it, with an outcome of the running daemon first; before, the outcome was kept in the engine's memory only, and a restarted daemon reported `QUEUED`, or `SENT` once closed, until the next resubmission. The fixes of stale paths in ADR-0003, ADR-0004 and ADR-0006 (90b6914) and the wording on the refused `CloseTradeRequest.swapTx` in the ADR-0005 implementation plan (7b9f409), made on this branch after 8996871, change no decision.
 
-## Task mapping notes
+## Topics split across ADRs
 
-Duplicates, each closed with its original:
+A topic that two or more ADRs decide in parts is settled only when every part is ratified:
 
-- RW-24 is a duplicate of RD-19 (ADR-0005).
-- BI-26 is a duplicate of PM-01 (ADR-0008).
-- BT-18 is a duplicate of DR-04 (ADR-0008).
-- BI-25 is a duplicate of BT-17 (ADR-0007).
-
-Single owners where two ADRs touch one task:
-
-- DR-04 belongs to ADR-0008 D3 only. ADR-0006 D2 cites it for its pot check and decides nothing about it.
-- DR-08 belongs to ADR-0006 D7.
-- BT-21 belongs to ADR-0003 D7 only. ADR-0006 D3 cites it and keeps the fee bound and the payout checks.
-
-Split tasks. Each one closes only when every part is ratified:
-
-| Task | Parts |
+| Topic | Parts |
 |---|---|
-| SR-17 | ADR-0001 D2 fixes the Redirect lock (1 block). ADR-0002 D2 sets the warning and claim locks and documents the race; there it is merged into RP-08. |
-| RP-04 | ADR-0004 D6 owns the state side (`TradeErrorState`, edges, closure-type changes). ADR-0005 D2, D4 and D7 own the chain side (spend classes, reorgs, response selection). |
-| RP-07 | ADR-0002 D4 and D6 own the timing (`swap_due`, zones, unsupported closure types). ADR-0004 D4 and D8 own the durability and the key import. ADR-0005 D7 and D8 own the SwapTx broadcast and "seen on the network". ADR-0006 D5 owns the CustomPayoutTx commitment. |
-| RP-10 | ADR-0001 D4 owns Penalty re-signing at broadcast time. ADR-0003 D1 to D4 own fee sourcing, agreement, CPFP and its funding. |
-| RW-31 | ADR-0001 D6 (d) and (e) own the package rule and the TRUC Redirect. ADR-0003 D4 owns the CPFP child, the reserve and the escalation. ADR-0005 D6 supplies the broadcast path. |
-| RP-13 | One task with two parts, both needed: erroring write-once setters (ADR-0001 D3 (b) and INV-0001-14 for the signature inputs; the builder setters that ADR-0004 D7 and ADR-0006 D4 rely on) and the standard-weight check (ADR-0001 INV-0001-15). |
-
-Partly done in code at 41ba6e0 (WP-01): RP-01 (real trade wallet), RD-19 (deposit broadcast, real tip and confirmation stream; SwapTx and custom payout broadcast are open), RW-05 (sync retry; backoff is open), RW-08 (import persists; the error split is open), RD-23 (key-share log redaction).
+| Redirect lock and the other locks | ADR-0001 D2 fixes the Redirect lock (1 block). ADR-0002 D2 sets the warning and claim locks and documents the race. |
+| Conflicting and replaced transactions | ADR-0004 D6 owns the state side (`TradeErrorState`, edges, closure-type changes). ADR-0005 D2, D4 and D7 own the chain side (spend classes, reorgs, response selection). |
+| Forced and custom closures | ADR-0002 D4 and D6 own the timing (`swap_due`, zones, unsupported closure types). ADR-0004 D4 and D8 own the durability and the key import. ADR-0005 D7 and D8 own the SwapTx broadcast and "seen on the network". ADR-0006 D5 owns the CustomPayoutTx commitment. |
+| Penalty re-signing and fees | ADR-0001 D4 owns Penalty re-signing at broadcast time. ADR-0003 D1 to D4 own fee sourcing, agreement, CPFP and its funding. |
+| Package relay and CPFP | ADR-0001 D6 (d) and (e) own the package rule and the TRUC Redirect. ADR-0003 D4 owns the CPFP child, the reserve and the escalation. ADR-0005 D6 supplies the broadcast path. |
+| Builder hardening | Erroring write-once setters (ADR-0001 D3 (b) and INV-0001-14 for the signature inputs; the builder setters that ADR-0004 D7 and ADR-0006 D4 rely on) and the standard-weight check (ADR-0001 INV-0001-15). |
+| Deposit amounts and the pot check | ADR-0008 D3 decides the deposit amounts. ADR-0006 D2 cites them for its pot check and decides nothing about them. |
+| Fee bound of payouts | ADR-0003 D7 decides it. ADR-0006 D3 cites it and keeps the fee bound and the payout checks. |
 
 ## Single owners of shared names
 

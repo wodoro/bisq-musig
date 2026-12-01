@@ -1,4 +1,4 @@
-//! The end of a trade setup that its own `SignDepositTx` did not commit (ADR-0004 D5, RP-04):
+//! The end of a trade setup that its own `SignDepositTx` did not commit (ADR-0004 D5):
 //! the abort and the release of the coins the setup reserved, on the client's `AbortTradeSetup`
 //! and at `SETUP_TTL` (ADR-0002 D2).
 //!
@@ -729,7 +729,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hostile_cycle_of_aborted_setups_leaves_no_reservation_behind() -> Result<()> {
-        // H1 review R2F-1: a taker that starts setups and ends each at once must not hold the
+        // A taker that starts setups and ends each at once must not hold the
         // maker's coins. The maker has one coin, which each setup needs whole.
         let t = Traders::new(None);
         for round in 0..6 {

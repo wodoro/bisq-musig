@@ -44,9 +44,9 @@ pub fn create_half_deposit_psbt(
         recipients.push((wallet.new_address()?.script_pubkey(), reserve));
     }
 
-    // TODO(RW-09): The BMP wallet selects with `AlwaysSpendImportedFirst`, so every unlocked
-    //  imported coin (such as an earlier trade's payout) becomes a required input, and
-    //  unconfirmed coins are not excluded. Trade funding needs its own policy.
+    // TODO(trade coin selection): The BMP wallet selects with `AlwaysSpendImportedFirst`, so
+    //  every unlocked imported coin (such as an earlier trade's payout) becomes a required input,
+    //  and unconfirmed coins are not excluded. Trade funding needs its own policy.
     let mut psbt = wallet.create_psbt(recipients, fee_rate)?;
 
     // Calculate tx fee overpay unconditionally, as this performs additional checks on the PSBT:
@@ -124,9 +124,9 @@ fn half_deposit_placeholder_spk<R: RngCore + ?Sized>(rng: &mut R) -> ScriptBuf {
 /// The daemon releases these locks when it aborts a setup that its own `SignDepositTx` did not
 /// commit (ADR-0004 D5): on the client's `AbortTradeSetup`, at `SETUP_TTL` and at a restart.
 ///
-/// TODO(RP-04): Nothing releases the locks of a committed trade that never spends its coins,
-///  besides the deposit timeout's reclaim (ADR-0005 D7): one closed cooperatively before its
-///  deposit was published, or moved on by its own step before its deposit confirmed.
+/// TODO(trade error states): Nothing releases the locks of a committed trade that never spends
+///  its coins, besides the deposit timeout's reclaim (ADR-0005 D7): one closed cooperatively
+///  before its deposit was published, or moved on by its own step before its deposit confirmed.
 pub fn reserve_inputs(wallet: &mut (impl ProtocolWalletApi + ?Sized), psbt: &Psbt) -> Result<()> {
     let mut locked = Vec::new();
     for outpoint in prevout_set(psbt) {
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn merged_halves_keep_every_input_and_output() -> Result<()> {
-        // TC-03: no input or output of either half is lost or added, and the placeholders lead.
+        // No input or output of either half is lost or added, and the placeholders lead.
         let [buyer, seller] = halves()?;
         let merged = merge_psbt_halves(&buyer, &seller, FEE_RATE, 0)?;
         assert_eq!(
@@ -721,7 +721,7 @@ mod tests {
 
     #[test]
     fn halves_that_do_not_fit_together_are_refused() -> Result<()> {
-        // TC-03 and TC-06: what a peer could send instead of a proper half.
+        // What a peer could send instead of a proper half.
         let [buyer, seller] = halves()?;
         let refused = |seller: &Psbt, fee_rate| {
             matches!(
@@ -793,7 +793,7 @@ mod tests {
     #[test]
     fn merged_halves_with_receivers_lose_no_value_and_give_a_rounding_sat_to_a_change() -> Result<()>
     {
-        // TC-03, TC-06: the seller's half carries the trade fee receivers, so the seller's change
+        // The seller's half carries the trade fee receivers, so the seller's change
         // follows them.
         //noinspection SpellCheckingInspection
         let addresses = [

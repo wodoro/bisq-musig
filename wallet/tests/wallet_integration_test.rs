@@ -361,7 +361,7 @@ async fn restore_and_find_the_funds_of_the_original(reopen: bool) -> anyhow::Res
 }
 
 /// A node with mature coins to pay from, so that no funding mines blocks, and a scan floor at its
-/// tip (RW-33): the scans of wallets at genesis start with the next block, as on mainnet they
+/// tip: the scans of wallets at genesis start with the next block, as on mainnet they
 /// start after `taproot_floor`.
 fn node_with_a_floor_at_its_tip() -> anyhow::Result<(TestEnv, HashCheckpoint)> {
     let mut env = TestEnv::node_only()?;
@@ -389,7 +389,7 @@ fn at_node_tip(wallet: &BMPWallet, env: &TestEnv) -> anyhow::Result<bool> {
     Ok(u64::from(tip.height()) == env.block_count()? && tip.hash() == env.best_block_hash()?)
 }
 
-/// RW-33: a restore that scans from a floor finds the funds of the original mined after it, also
+/// A restore that scans from a floor finds the funds of the original mined after it, also
 /// past both lookaheads (the repeated pass starts at the floor too), and its chain connects.
 #[tokio::test]
 async fn a_restore_from_a_scan_floor_finds_the_funds_mined_after_it() -> anyhow::Result<()> {
@@ -422,7 +422,7 @@ async fn a_restore_from_a_scan_floor_finds_the_funds_mined_after_it() -> anyhow:
     Ok(())
 }
 
-/// RW-33: a new wallet's first sync from a floor finds its funds and connects. Reopened, it
+/// A new wallet's first sync from a floor finds its funds and connects. Reopened, it
 /// syncs from its own checkpoint and not from a floor: given a floor at the block of the next
 /// payment, it still finds that payment, which a scan from the floor would skip.
 #[tokio::test]
@@ -451,7 +451,7 @@ async fn a_new_wallet_syncs_from_a_scan_floor_and_then_from_its_checkpoint() -> 
     Ok(())
 }
 
-/// RW-33: a new wallet whose revealed addresses run past the gap is scanned from the floor with
+/// A new wallet whose revealed addresses run past the gap is scanned from the floor with
 /// its revealed scripts plus the lookahead, as a sync from genesis would be, so it finds funds on
 /// the last revealed address and on one in the lookahead past it.
 #[tokio::test]
@@ -478,7 +478,7 @@ async fn a_new_wallet_finds_funds_beyond_the_gap_through_the_scan_floor() -> any
     Ok(())
 }
 
-/// RW-33: funds mined at or below the floor are not found, by a restore or a new wallet: the scan
+/// Funds mined at or below the floor are not found, by a restore or a new wallet: the scan
 /// starts with the block after it. On mainnet that block is the first with Taproot active.
 #[tokio::test]
 async fn funds_at_or_below_the_scan_floor_are_not_found() -> anyhow::Result<()> {

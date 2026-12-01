@@ -35,7 +35,7 @@ pub trait TradeWallet: Send + Sync {
     /// wallet, and a trade call fails, not applied and retryable.
     ///
     /// The wait has no bound here: a sync holds the same lock, and the wallet's database writes
-    /// block the worker thread they run on (Q-18). A broadcast does not hold it (RW-13).
+    /// block the worker thread they run on. A broadcast does not hold it.
     /// A client's call waits through [`lock_by`], which bounds the wait. A sync of the chain
     /// driver waits at most `DRIVER_WALLET_WAIT`, once, after it sent every tx that needs no
     /// wallet. The trade store loads without it.

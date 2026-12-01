@@ -537,7 +537,7 @@ fn set_aside_end(txid: &[u8; 32]) -> Vec<u8> {
 }
 
 /// Runs store work that waits for the disk, so that it holds up no other task of the async
-/// runtime (Q-18). `block_in_place` needs the multi-threaded runtime, which musigd runs; on a
+/// runtime. `block_in_place` needs the multi-threaded runtime, which musigd runs; on a
 /// current-thread runtime, as in most tests, the work runs as it is. It nests. The one place to
 /// change for a blocking pool.
 pub(crate) fn blocking<T>(write: impl FnOnce() -> T) -> T {

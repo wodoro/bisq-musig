@@ -34,7 +34,7 @@ fn main() -> Result<()> {
     })
     .expect("Error setting shutdown signal handler");
 
-    // A random RPC password per run (SR-22), printed below with the other connection details.
+    // A random RPC password per run, printed below with the other connection details.
     let env = TestEnvBuilder::new(None)
         .with_data_dir(args.data_dir.clone())
         .build()?;

@@ -73,7 +73,7 @@ use crate::wallet::{TxConfidence, WalletService};
 /// the trade wallet; without one (see [`Self::with_trade_wallet`]), or with one on a network
 /// where [`trades_allowed_on`] is false, every trade fails with `FAILED_PRECONDITION`.
 ///
-/// Every step runs on the blocking pool (RD-31): it does wallet and signing work that must not
+/// Every step runs on the blocking pool: it does wallet and signing work that must not
 /// stall the async workers, and it runs to its end once started, also when its client cancels
 /// or times out, so that a retry finds the step completed and replays it (ADR-0009 D4). A step
 /// that waits for the wallet has not started: past [`WALLET_STEP_WAIT_LIMIT`] it is refused, with
@@ -201,7 +201,7 @@ impl MusigImpl {
             return Ok(self.trade_wallet.as_ref().and_then(|w| w.tip_height()));
         };
         let tip = engine.tip_height().await.map_err(|e| {
-            // The backend's text can name the node's URL (RW-22).
+            // The backend's text can name the node's URL.
             error!(error = %e, "The chain backend gave no tip.");
             error::status(
                 Reason::ChainBackendUnavailable,
@@ -277,7 +277,7 @@ impl MusigImpl {
     /// already, so the retry contract of `CloseTrade` and `CustomCloseTrade` is this: with a
     /// chain engine the tx stays queued and is resubmitted at every block until it is final;
     /// without one (ADR-0005 D8) it goes out once per call, and a client that got an error with
-    /// an unknown outcome must call again, or nothing sends it (RW-24).
+    /// an unknown outcome must call again, or nothing sends it.
     async fn broadcast_closing_tx(&self, trade_id: String, tx: Transaction) -> Result<Txid> {
         let trade_wallet = Arc::clone(self.trade_wallet()?);
         let engine = self.chain_engine.clone();
@@ -704,7 +704,7 @@ fn is_sellers_keyless_forced_close(request: &CloseTradeRequest, model: &TradeMod
         && model.peer_private_key_share_for_my_output().is_none()
 }
 
-/// Refuses `CloseTradeRequest.swapTx` in every build (SR-21), before the replay lookup and any
+/// Refuses `CloseTradeRequest.swapTx` in every build, before the replay lookup and any
 /// change. The chain engine reads the seller's share from the Swap Tx it sees on chain itself;
 /// a client-supplied one let a seller with the buyer's share close Forced, with a Swap Tx on
 /// chain, where a key-path cooperative close was possible. The field stays in the message so
@@ -946,9 +946,9 @@ fn check_trade_id(trade_id: &str) -> Result<()> {
 ///
 /// Do not allow [`Network::Bitcoin`] until:
 /// - the trade store of ADR-0004 is complete: a trade's state and the outbox survive a restart once
-///   musigd runs with `--wallet-dir` (RP-03, WP-03), but the client cannot yet reconcile its view
-///   with the daemon's (`ReconcileTrade` and the unreconciled gate of D7), so a store restored from
-///   an older copy is not detected (no `StaleStore`; the chain driver sets only `Reorged` and
+///   musigd runs with `--wallet-dir`, but the client cannot yet reconcile its view with the
+///   daemon's (`ReconcileTrade` and the unreconciled gate of D7), so a store restored from an older
+///   copy is not detected (no `StaleStore`; the chain driver sets only `Reorged` and
 ///   `ConflictingWarning`); a retried call gets its stored response only within one run, as the
 ///   step store is not in the trade record (D3); closed trades are never erased and aborted setup
 ///   rows never pruned (D10, `SETUP_TTL`); and a migration makes no copy of the store first (D9);
@@ -966,20 +966,19 @@ fn check_trade_id(trade_id: &str) -> Result<()> {
 ///   (the seed words give its key, not its contents), so the user needs a documented backup, and a
 ///   store that is gone must be told from a new install instead of starting empty;
 /// - `PublishDepositTx` returns once the deposit is durable and submits it in the background
-///   (ADR-0005 D5); it still waits for the node, and no work package owns this yet (WP-07, which
-///   was to, left it open);
-/// - the reserved coins of a committed trade that never spends them are released (RP-04): a setup
-///   that its own `SignDepositTx` did not commit is released by `AbortTradeSetup`, at `SETUP_TTL`
-///   and at a restart (ADR-0004 D5), and a maker's deposit inputs by the deposit timeout's reclaim,
-///   but those of a trade closed cooperatively before its deposit was published, or moved on by its
-///   own step before its deposit confirmed, stay locked; and the aborted setup rows and their
-///   in-memory marks, one per setup a taker starts, are never pruned (D10);
+///   (ADR-0005 D5); it still waits for the node, which is not done yet;
+/// - the reserved coins of a committed trade that never spends them are released: a setup that its
+///   own `SignDepositTx` did not commit is released by `AbortTradeSetup`, at `SETUP_TTL` and at a
+///   restart (ADR-0004 D5), and a maker's deposit inputs by the deposit timeout's reclaim, but
+///   those of a trade closed cooperatively before its deposit was published, or moved on by its own
+///   step before its deposit confirmed, stay locked; and the aborted setup rows and their in-memory
+///   marks, one per setup a taker starts, are never pruned (D10);
 /// - a replaced or dropped deposit is noticed, reported to the client, and its wallet record and
-///   coin reservation released (RW-02);
+///   coin reservation released;
 /// - the daemon checks the deposit's confirmation before it releases a key share, or the protocol
-///   ADR records that the client owns that check (BT-01);
-/// - trade funding uses only confirmed coins and does not force in imported ones (RW-09), and trade
-///   addresses are never handed out twice (RW-03, RW-04);
+///   ADR records that the client owns that check;
+/// - trade funding uses only confirmed coins and does not force in imported ones, and trade
+///   addresses are never handed out twice;
 /// - the network of the Bitcoin Core node is checked against the wallet's;
 /// - ADR-0001 open points 1 and 6 are signed off (Redirect Tx nSequence 1 and version 3), the
 ///   fee-bumping child of the Redirect Tx anchor is built as a TRUC child (version 3, at most 1000
@@ -989,7 +988,7 @@ fn check_trade_id(trade_id: &str) -> Result<()> {
 ///   (a)), not only behind `--chain-watch` on a Bitcoin Core node, and that backend gives
 ///   `PublishWarningTx` and `SignCustomPayoutTx` a relay floor, or the maintainers decide on a
 ///   static one: without a floor the steps refuse every Warning Tx and every new custom payout
-///   signature (`CHAIN_BACKEND_UNAVAILABLE`, WP-04b, ADR-0006 D4);
+///   signature (`CHAIN_BACKEND_UNAVAILABLE`, ADR-0006 D4);
 /// - the Redirect reserve of ADR-0003 D4 (e) is proven on the default compact-filter backend: the
 ///   reserve child confirms through `submitpackage` on a Bitcoin Core node (INV-0003-11), and a
 ///   Core node takes the chain driver's replacement of that child while its parent is in the
@@ -1006,23 +1005,22 @@ fn check_trade_id(trade_id: &str) -> Result<()> {
 ///   exist, with no automatic exit, beside the deposit inputs that stay locked for the same reason:
 ///   the case of a trader that moved the trade on before the Deposit Tx confirmed (its own E or F,
 ///   a Custom Payout, its own Warning Tx), which sends no reclaim (ADR-0005 D7), and of a trade
-///   signed without a deposit clock (a build with WP-06b but not WP-06c, never shipped); the
-///   release is stored for good, so a reorg deeper than `FINAL_DEPTH` that undoes the releasing
-///   spend and lets the Deposit Tx confirm leaves its reserve unheld; the child's output does not
-///   inherit the reservation; the reserve does not bump a stuck Deposit Tx (D4 (e) "Use", which the
-///   ADR calls fund-safe without it); and a daemon without a chain engine pays and holds no
-///   reserve, as nothing would spend or release it, while a hold taken under an engine stays until
-///   a daemon with one opens the store again;
-/// - the custom payout of ADR-0006 is run past the maintainers and bisq2 (WP-12e, WP-14): a daemon
-///   without a chain engine signs it without seeing the Deposit Tx confirmed or BP and SP unspent
-///   (D1), as it has no chain view; the fee rate is the request's, within the floor, the cap, the
-///   presigned budget and the node's relay floor, not the prepared rate of D3 (RP-17, ADR-0006
-///   amendment), so both clients must send the same one or their txids differ, and nothing binds it
-///   to the live fee estimate (ADR-0006 Open point 10); the peer's PSBT is verified against our own
-///   signed PSBT only, and a trader that never calls `CustomCloseTrade` closes at one confirmation,
-///   with no alert while the payout is unconfirmed past the warning lock (D5 residual risk); and no
-///   RPC lets an arbitrator see a trade's chain (`GetTxStatus`, ADR-0005 D9, ADR-0006 D9), whose
-///   gate stays closed;
+///   signed without a deposit clock (a build with the reserve but not the deposit timeout, never
+///   shipped); the release is stored for good, so a reorg deeper than `FINAL_DEPTH` that undoes the
+///   releasing spend and lets the Deposit Tx confirm leaves its reserve unheld; the child's output
+///   does not inherit the reservation; the reserve does not bump a stuck Deposit Tx (D4 (e) "Use",
+///   which the ADR calls fund-safe without it); and a daemon without a chain engine pays and holds
+///   no reserve, as nothing would spend or release it, while a hold taken under an engine stays
+///   until a daemon with one opens the store again;
+/// - the custom payout of ADR-0006 is run past the maintainers and bisq2: a daemon without a chain
+///   engine signs it without seeing the Deposit Tx confirmed or BP and SP unspent (D1), as it has
+///   no chain view; the fee rate is the request's, within the floor, the cap, the presigned budget
+///   and the node's relay floor, not the prepared rate of D3 (ADR-0006 amendment), so both clients
+///   must send the same one or their txids differ, and nothing binds it to the live fee estimate
+///   (ADR-0006 Open point 10); the peer's PSBT is verified against our own signed PSBT only, and a
+///   trader that never calls `CustomCloseTrade` closes at one confirmation, with no alert while the
+///   payout is unconfirmed past the warning lock (D5 residual risk); and no RPC lets an arbitrator
+///   see a trade's chain (`GetTxStatus`, ADR-0005 D9, ADR-0006 D9), whose gate stays closed;
 /// - the Swap Tx's CPFP child is bumped again as the market moves, by the chain driver or by
 ///   `BumpFee` (which needs a Swap Tx kind, a proto addition for the bisq2 sync), or the
 ///   maintainers accept the residual (ADR-0002 D4): today the driver builds the child once, at the
@@ -1038,10 +1036,10 @@ fn check_trade_id(trade_id: &str) -> Result<()> {
 ///   what replaces the Deposit Tx, so a taker that signs and withholds it costs the maker about the
 ///   Deposit Tx's fee per trade (a first reclaim at the market rate and a rebuild at the
 ///   replace-rate on `Conflict` or `FeeTooLow` needs that same rebuild);
-/// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8, WP-10), without
-///   which a buyer refuses every trade;
+/// - bisq2 sends the Swap Tx outputs hash (`PartialSignaturesMessage` field 8), without which a
+///   buyer refuses every trade;
 /// - a trade negotiates its fee rates only when bisq2 sets `feeRateNegotiation` (ADR-0003 D2,
-///   INV-0003-02, INV-0003-03; WP-12 carries the ranges and rates in its setup messages), and a
+///   INV-0003-02, INV-0003-03; bisq2 carries the ranges and rates in its setup messages), and a
 ///   trade without it takes any rate within the bounds, which `InitTrade` refuses on mainnet (a
 ///   unit test of `negotiate_fee_rates` pins it, as `trades_allowed_on` stops `InitTrade` first:
 ///   opening mainnet adds the same test over a mainnet trade wallet); of the budgets only the
@@ -1053,9 +1051,9 @@ fn check_trade_id(trade_id: &str) -> Result<()> {
 /// - `BumpFee` bounds neither the steps a client creates (one per tx kind and target) nor the coins
 ///   it locks: a replacement takes the coins of the child it replaces first, and when it needs
 ///   others the replaced child's stay locked until a later sync of the chain driver, or the store's
-///   next open, releases them (RP-04);
+///   next open, releases them;
 /// - the child of our Warning Tx is re-bumped by the daemon as the market and the deadline move
-///   (`should_bump`, `bump_target`, WP-10): it is built by `PublishWarningTx` and rebuilt only on a
+///   (`should_bump`, `bump_target`): it is built by `PublishWarningTx` and rebuilt only on a
 ///   client's `BumpFee` (within the spend cap, unlike the manual bump of ADR-0003 D4 (h)); a queued
 ///   package whose child can no longer be mined (its coin spent by another instance on the seed or
 ///   reorged out, as a child may take a coin of one confirmation) goes out as its parent alone only
@@ -1080,10 +1078,10 @@ fn check_trade_id(trade_id: &str) -> Result<()> {
 ///   a restore migration or a per-record policy, as a stored trade whose locks do not fit the
 ///   running binary's margins loads `degraded`: watched and answered with its stored txs, but every
 ///   step that signs or releases a key share is refused (ADR-0004 D3);
-/// - the trade flow shows users the presence the locks rest on (bisq2, WP-10): a trader is online,
-///   with its node synced, within `C - 1 - response_margin` blocks of a peer's Warning Tx (about
-///   nine days on mainnet), or the peer's Claim Tx can take the escrow; a seller who goes away
-///   after releasing its key share (message F) past `h_D + W` can lose the escrow or keep only the
+/// - the trade flow shows users the presence the locks rest on (bisq2): a trader is online, with
+///   its node synced, within `C - 1 - response_margin` blocks of a peer's Warning Tx (about nine
+///   days on mainnet), or the peer's Claim Tx can take the escrow; a seller who goes away after
+///   releasing its key share (message F) past `h_D + W` can lose the escrow or keep only the
 ///   Redirect Tx (ADR-0002); and a seller who releases F at or after the cutoff (zones B and C of
 ///   ADR-0002 D4) races the buyer's Warning Tx with its Swap Tx and can lose its funds the same
 ///   way, so bisq2 warns before such a release.
@@ -1132,7 +1130,7 @@ impl musig_server::Musig for MusigImpl {
                 if let Some(response) = init_trade_replay(&steps, &trade_models, &request)? {
                     return Ok(response);
                 }
-                // TODO(RP-04): Nothing caps the number of trades.
+                // TODO(cap open trades): Nothing caps the number of trades.
                 let mut wallet = durable.lock_reconciled(
                     &trade_models,
                     &*trade_wallet,
@@ -1363,8 +1361,7 @@ impl musig_server::Musig for MusigImpl {
             // is the runtime's, not the request's, so that a cancelled call cannot split the
             // broadcast from keeping the signatures the network accepted (INV-0009-11).
             // TODO(ADR-0005 D5): Return once the outbox entry is durable and submit in the
-            //  background; the synchronous answer codes the tests pin change with it. No work
-            //  package owns this yet: WP-07 left it open.
+            //  background; the synchronous answer codes the tests pin change with it.
             let publish = tokio::spawn(publish_deposit_tx(
                 Arc::clone(&trade_wallet),
                 self.chain_engine.clone(),
@@ -2301,8 +2298,9 @@ fn deposit_step_failed(trade_id: &str, txid: Txid, failure: &Status) -> Status {
 /// The trade wallet's view of `txid`, as a stream of statuses that ends only when the client
 /// drops it. Nothing is sent while the wallet doesn't know the tx.
 ///
-/// TODO(RW-02): A reorg can take `num_confirmations` back to 0, and a tx the wallet drops (say,
-///  evicted or replaced) just stops producing events. Clients must not read silence as pending.
+/// TODO(report reorged and dropped txs): A reorg can take `num_confirmations` back to 0, and a tx
+///  the wallet drops (say, evicted or replaced) just stops producing events. Clients must not read
+///  silence as pending.
 fn tx_confirmation_status_stream(
     trade_wallet: Arc<dyn TradeWallet>,
     trade_id: String,
@@ -2575,8 +2573,8 @@ fn spent_by(status: &TradeChainStatus, txid: Txid) -> bool {
     status.spends.iter().any(|spend| spend.txid == txid)
 }
 
-/// The child our Warning Tx goes out with, if any, decided before the trade changes (RW-31,
-/// ADR-0003 D4 (b)). None when the Warning Tx pays the target. A child that the wallet cannot fund
+/// The child our Warning Tx goes out with, if any, decided before the trade changes
+/// (ADR-0003 D4 (b)). None when the Warning Tx pays the target. A child that the wallet cannot fund
 /// or that would pass the spend cap leaves the Warning Tx alone if it pays the relay floor, as a
 /// node then takes it (ADR-0003 D4 (f)); a client's `BumpFee` attaches one later.
 /// Without a relay floor nothing tells whether the Warning Tx alone would be taken, so it is
@@ -2713,8 +2711,7 @@ fn bumpable_tx(
         // driver sends it with a child from the trade's reserve or else wallet coins, and replaces
         // that child as the target grows (D4 (d)); a client bump would need the competing-spend
         // check of the Redirect Tx's own input, as `check_warning_inputs_unspent` knows the
-        // Warning Tx's only, and must not race the driver's replacement. No work package owns
-        // this yet.
+        // Warning Tx's only, and must not race the driver's replacement. Not done yet.
         TxKind::Redirect => Err(error::status(
             Reason::IllegalState,
             "BumpFee bumps no Redirect Tx: the chain driver sends it, with a child from its \
@@ -2947,7 +2944,7 @@ mod tests {
         assert_eq!(detail.cause.as_deref(), Some("lock poisoned"));
     }
 
-    /// RD-26: a panic in a step answers the call instead of dropping the connection.
+    /// A panic in a step answers the call instead of dropping the connection.
     #[tokio::test]
     async fn a_panicking_step_is_an_internal_error_of_unknown_outcome() {
         let status = run_blocking::<()>(|| panic!("a bug in a step"))
@@ -3014,7 +3011,7 @@ mod tests {
         error::detail(status).map(|d| d.reason())
     }
 
-    /// RD-26, INV-0009-36 through a real step: a panicking handler answers `INTERNAL_ERROR`, its
+    /// INV-0009-36 through a real step: a panicking handler answers `INTERNAL_ERROR`, its
     /// trade answers `TRADE_QUARANTINED` from then on, and the other trades go on.
     #[tokio::test]
     async fn a_panicking_handler_quarantines_its_trade_only() {
@@ -3423,7 +3420,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_close_with_a_supplied_swap_tx_is_refused_and_changes_nothing() {
-        // SR-21: refused in every build, with or without a peer share next to it, before the
+        // Refused in every build, with or without a peer share next to it, before the
         // trade is looked up, so that the request leaves the trade and the step store as they
         // were. A present but empty Swap Tx is refused too: served as a close without it, it
         // would be the dropped field that the refusal exists to prevent.
@@ -3486,7 +3483,7 @@ mod tests {
             panic!("no stream without an engine");
         };
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
-        // Compact block filters are the regtest default since WP-04b, so the text names both
+        // Compact block filters are the regtest default, so the text names both
         // ways to get an engine.
         for way in ["--chain-watch", "--wallet-peer"] {
             assert!(status.message().contains(way), "{}", status.message());
@@ -3668,7 +3665,7 @@ mod tests {
 
     #[tokio::test]
     async fn publish_deposit_tx_is_refused_only_past_the_deadline_with_the_deposit_in_no_block() {
-        // ADR-0005 D7, decision 11 of WP-06c: DEPOSIT_TIMED_OUT needs the engine's view of the
+        // ADR-0005 D7: DEPOSIT_TIMED_OUT needs the engine's view of the
         // Deposit Tx in no block, not the deadline alone, so a retried PublishDepositTx of a
         // deposit in a block goes on succeeding, here with the clock still set as no chain
         // driver ran. Nothing is refused before the deadline, before the first sync, or without
@@ -3747,7 +3744,7 @@ mod tests {
 
     #[tokio::test]
     async fn warning_obligations_ended_is_read_from_the_snapshot_of_a_live_trade_only() {
-        // BT-40 (iii): false without an engine, before the first snapshot and for a setup or
+        // False without an engine, before the first snapshot and for a setup or
         // degraded trade; true for a live trade whose snapshot holds a final terminal spend,
         // here the buyer's key-path sweep of BP in the seller's view.
         let trade = crate::protocol::trade_tests::Trade::set_up(false).unwrap();
@@ -3997,7 +3994,7 @@ mod tests {
         reason = "one scenario: the driver's close, then the late G before and after a restart"
     )]
     async fn a_late_g_after_the_drivers_own_forced_close_is_illegal_state_and_stays_forced() {
-        // RP-29, WP-06c decision 5, which bisq2 WP-12e relies on: once the chain driver sent the
+        // bisq2 relies on this: once the chain driver sent the
         // seller's due Swap Tx and closed the trade Forced, the buyer's late G gets ILLEGAL_STATE,
         // permanent, the same on a repeat and after a restart, and the trade stays Forced. The
         // share is kept all the same (a received secret is committed before the transition is
@@ -4049,7 +4046,7 @@ mod tests {
         assert!(chain.submissions().is_empty(), "not due yet");
         chain.mine();
         driver.sync_once().await.unwrap();
-        // J9-S-5: the close is the driver's own send of the due Swap Tx, no CloseTrade's: the one
+        // The close is the driver's own send of the due Swap Tx, no CloseTrade's: the one
         // tx sent is the one that reveals the seller's share to the buyer, and it is queued.
         let sent: Vec<_> = chain
             .submissions()
@@ -4416,7 +4413,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_warning_below_the_relay_floor_goes_out_in_a_package_after_its_state_is_set() {
-        // RW-31: the Warning Tx, presigned at 2,500 sat/kwu, under a floor of 10,000.
+        // The Warning Tx, presigned at 2,500 sat/kwu, under a floor of 10,000.
         let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
         let response = musig
             .publish_warning_tx(publish_warning())
@@ -4474,8 +4471,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_warning_package_goes_out_whole_on_a_p2p_backend_that_only_relays_it() {
-        // A compact block filter backend takes packages but only answers `Relayed` or `Unknown`
-        // (WP-04b). A package no peer fetched is an unknown outcome and stays queued; the retry
+        // A compact block filter backend takes packages but only answers `Relayed` or `Unknown`.
+        // A package no peer fetched is an unknown outcome and stays queued; the retry
         // submits it again, never the parent below the floor alone.
         let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
         chain.script_outcome(Some(chain::observe::BroadcastOutcome::Unknown(
@@ -4530,7 +4527,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_trader_whose_peer_stalls_after_both_signed_a_custom_payout_posts_its_warning() {
-        // DR-02, ADR-0006 D6: nothing automatic follows a stalled custom payout, and the own
+        // ADR-0006 D6: nothing automatic follows a stalled custom payout, and the own
         // Warning Tx stays the way out of `CustomPayoutSigned`. Once posted, the trade takes no
         // custom close and signs no other payout; the signed one only replays (ADR-0009 D4).
         let (musig, chain, _) = seller_to_post_a_warning(Some(kwu(1_000)), SPARE).await;
@@ -5297,7 +5294,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_timing_out_deposit_refuses_a_new_custom_payout_signature_until_it_is_settled() {
-        // WP-06c with WP-09 (ADR-0005 D7, ADR-0006 D1, J9-S-1): past its deadline, or with our
+        // ADR-0005 D7, ADR-0006 D1: past its deadline, or with our
         // own input spent by our reclaim, a Deposit Tx in no block may still confirm (the peer
         // holds it), so the refusal is DEPOSIT_RECLAIMING, retryable. Once that spend is final
         // the deposit can never confirm: DEPOSIT_TIMED_OUT, permanent, as for PublishDepositTx.
@@ -5492,7 +5489,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_low_fee_warning_goes_out_with_its_child_through_the_rpc_on_regtest()
     -> anyhow::Result<()> {
-        // RW-31 end to end: PublishWarningTx on a daemon whose chain engine is a Bitcoin Core
+        // End to end: PublishWarningTx on a daemon whose chain engine is a Bitcoin Core
         // node (CoreRpcChain) whose mempool minimum has risen above the presigned rate. The
         // handler reads the node's relay floor, builds the child, queues the package and the
         // engine submits it with `submitpackage`; both confirm in the next block.
@@ -5586,7 +5583,7 @@ mod tests {
     )]
     async fn a_bump_gets_a_warning_package_evicted_from_the_mempool_confirmed_on_regtest()
     -> anyhow::Result<()> {
-        // RW-25, RW-31 end to end on a Bitcoin Core node: BumpFee replaces the child of the
+        // End to end on a Bitcoin Core node: BumpFee replaces the child of the
         // package PublishWarningTx sent while it is in the mempool; then the package is evicted
         // when the mempool minimum rises past it, so it is stuck, and BumpFee above the new
         // minimum rebuilds the child from the same coin, the engine submits the package again,
@@ -5767,7 +5764,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_an_engine_a_forced_close_publishes_the_swap_tx_on_every_call() {
-        // RW-24, ADR-0005 D8: the engine is optional. Without one nothing resubmits a closing
+        // ADR-0005 D8: the engine is optional. Without one nothing resubmits a closing
         // tx, so each CloseTrade publishes it through the trade wallet, and the client retries
         // one whose outcome is unknown.
         let mut trade = crate::protocol::trade_tests::trade_with_signed_swap_tx().unwrap();
@@ -5940,7 +5937,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_swap_tx_releases_no_f_once_the_seller_signed_a_custom_payout() {
-        // J9-S-6, the SignSwapTx contract: a seller with the buyer's Swap Tx signature that then
+        // The SignSwapTx contract: a seller with the buyer's Swap Tx signature that then
         // signed a custom payout gets ILLEGAL_STATE, permanent, for sellerReadyToRelease, and no
         // key share; the trade stays CustomPayoutSigned, also on a repeat.
         let mut trade = crate::protocol::trade_tests::Trade::set_up(true).unwrap();
@@ -7583,7 +7580,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_custom_payout_tx_builds_before_it_stores_and_signs_one_version_only() {
-        // INV-0006-03, RP-17: a request that does not build or whose rate is out of bounds fails
+        // INV-0006-03: a request that does not build or whose rate is out of bounds fails
         // and leaves the trade as it was, so a readjusted one signs its own values, which the
         // preview showed. Once signed, the same values replay the stored PSBT, also on a restart
         // over a wallet without the trade's keys, which could not sign it again, and any other
@@ -8094,7 +8091,7 @@ mod tests {
 
     #[tokio::test]
     async fn negotiated_fee_rates_go_from_the_takers_ranges_to_both_nonce_rounds() {
-        // RP-10, INV-0003-02 and -03 through the daemon steps: e_m = 1.3 x e_t is accepted at
+        // INV-0003-02 and -03 through the daemon steps: e_m = 1.3 x e_t is accepted at
         // e_m, and both GetNonceShares take exactly the rates of B.
         let taker = negotiating_daemon(0, 1_000).await;
         let maker = negotiating_daemon(1, 1_300).await;
@@ -8380,7 +8377,7 @@ mod tests {
             refused.message().contains(&reserve.to_string()),
             "{refused}"
         );
-        // RP-30: R and the shortfall, structured. The coins fund the half without the reserve,
+        // R and the shortfall, structured. The coins fund the half without the reserve,
         // so what is missing is part of R.
         let shortfall = error::detail(&refused)
             .and_then(|d| d.reserve_shortfall)
@@ -8576,7 +8573,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bump_replaces_the_queued_child_and_a_retry_or_a_lower_target_changes_nothing() {
-        // RW-25, RW-31: the package of a Warning Tx posted under a relay floor of 10,000 is
+        // The package of a Warning Tx posted under a relay floor of 10,000 is
         // dropped from the mempool, and rebuilt at 20,000 from the coin locked for its first
         // child, which the new one replaces in the queue. The mock takes no replacement in its
         // mempool; the fees that a node asks of one are the wallet's tests.
@@ -8878,7 +8875,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_bumps_in_a_row_each_replace_the_queue_and_an_earlier_retry_agrees_with_it() {
-        // RW-25: the second replacement pays what a replacement of the first one must, from the
+        // The second replacement pays what a replacement of the first one must, from the
         // same coin, and a replay of the first target is answered with what is queued and sent.
         let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
         let posted = musig
@@ -9120,7 +9117,7 @@ mod tests {
                 Some("targetFeeRate".to_owned())
             )
         );
-        // RW-31 and ADR-0009 D3: at the cap rate the package passes the spend cap. The cap and the
+        // ADR-0009 D3: at the cap rate the package passes the spend cap. The cap and the
         // target are fixed by the trade and the request, so the same request fails again. The cap
         // is a quarter of what the Warning Tx spends; the wallet's tests pin the comparison.
         let err = musig

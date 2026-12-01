@@ -192,7 +192,7 @@ enum Reason {
   // floor. The same request can succeed once the fee market falls: PublishWarningTx, whose target
   // follows the market. BumpFee, whose target is the client's, answers INVALID_REQUEST instead.
   REASON_FEES_TOO_HIGH = 43;
-  // 44 and 45 are taken by WP-06b.
+  // 44 and 45 are unused: they were set aside for Redirect reserve reasons.
   // FAILED_PRECONDITION, permanent: PublishDepositTx from the deposit deadline on
   // (TradeStatus.depositDeadline) with the Deposit Tx in no block, when the daemon reclaims this
   // trader's deposit inputs instead; SignCustomPayoutTx for a new signature once

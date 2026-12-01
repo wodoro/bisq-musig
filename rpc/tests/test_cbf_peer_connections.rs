@@ -1,4 +1,4 @@
-//! The connections of the wallet's compact block filter syncs to their peer (H2): a sync leaves
+//! The connections of the wallet's compact block filter syncs to their peer: a sync leaves
 //! no connection, task or thread behind, whatever way it ends. And a race only a proxy can
 //! stage: a block reorganized out while a sync waits for it.
 
@@ -89,11 +89,10 @@ const SYNC_THREAD: &str = "cbf-wallet-sync";
 /// far below the one runtime per sync that a leak would leave.
 const OTHER_SYNC_THREADS: usize = 16;
 
-/// T1 and T2: before H2, every sync left its peer task connected and spinning, so a daemon
-/// polling every second filled the node's 114 inbound slots within two minutes and then locked
-/// itself out. Each of 150 syncs in a row leaves no connection open. The tasks the syncs spawn
-/// on this test's runtime, which no other test shares, all end, and so do the threads of the
-/// syncs' own runtimes.
+/// Until 2026-11-21, every sync left its peer task connected and spinning, so a daemon polling
+/// every second filled the node's 114 inbound slots within two minutes and then locked itself out.
+/// Each of 150 syncs in a row leaves no connection open. The tasks the syncs spawn on this test's
+/// runtime, which no other test shares, all end, and so do the threads of the syncs' own runtimes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wallet_sync_leaves_no_connection_to_its_peer_open() -> Result<()> {
     const SYNCS: usize = 150;
@@ -664,10 +663,10 @@ async fn reorganized_while_its_block_is_fetched(held_past_the_timer: bool) -> Re
     no_relayed_connections(&proxy).await
 }
 
-/// T3 (c): the peer closes the connection in the middle of a sync. Before H2 the wallet's node
-/// fell back to its address book and dialed the peer again every 10 ms, without end, while the
-/// sync held the wallet lock. Now the sync fails at once, without a second dial, and the next
-/// one, once the peer is back, succeeds.
+/// The peer closes the connection in the middle of a sync. Until 2026-11-21 the wallet's
+/// node fell back to its address book and dialed the peer again every 10 ms, without end, while the
+/// sync held the wallet lock. Now the sync fails at once, without a second dial, and the next one,
+/// once the peer is back, succeeds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wallet_sync_whose_peer_drops_fails_at_once_without_redialing() -> Result<()> {
     let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
@@ -1389,7 +1388,7 @@ async fn a_wallet_sync_outlasting_the_maximum_connection_time_loses_its_peer() -
     no_inbound_peers(&env).await
 }
 
-/// T3 (b): the peer stops answering in the middle of a sync, with the connection open. The sync
+/// The peer stops answering in the middle of a sync, with the connection open. The sync
 /// fails once the peer has not answered within the node's response timeout, instead of hanging
 /// with the wallet lock held, and leaves no connection behind; the next sync succeeds.
 #[tokio::test(flavor = "multi_thread")]
@@ -1422,7 +1421,7 @@ async fn a_wallet_sync_whose_peer_stops_answering_fails_and_the_next_one_succeed
     no_inbound_peers(&env).await
 }
 
-/// T3 (b), the wallet: a sync whose peer stopped answering holds the wallet only to copy what its
+/// The wallet: a sync whose peer stopped answering holds the wallet only to copy what its
 /// scan reads and to apply what it found, not during the scan, so a call that needs the wallet, as
 /// the chain driver's tick and trade calls do, does not wait for the stalled scan. The scan still
 /// ends at its stall timeout: the next sync dials the peer again before `bip157`'s response
@@ -1516,7 +1515,7 @@ async fn a_call_takes_the_wallet_during_a_stalled_scan_which_ends_at_its_stall_t
     no_inbound_peers(&env).await
 }
 
-/// T4: a peer that takes 7 s to send the filter headers, longer than `bip157`'s default
+/// A peer that takes 7 s to send the filter headers, longer than `bip157`'s default
 /// response timeout of 5 s, still serves the sync.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wallet_sync_rides_out_a_peer_that_answers_slowly() -> Result<()> {
@@ -1538,7 +1537,7 @@ async fn a_wallet_sync_rides_out_a_peer_that_answers_slowly() -> Result<()> {
     no_inbound_peers(&env).await
 }
 
-/// T3 (b), the stall bound: a peer that stops answering is noticed by the sync's own stall
+/// The stall bound: a peer that stops answering is noticed by the sync's own stall
 /// timeout, here 3 s, before `bip157`'s response timeout, and the node is shut down then too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wallet_sync_without_progress_fails_at_its_stall_timeout() -> Result<()> {
@@ -1571,7 +1570,7 @@ async fn a_wallet_sync_without_progress_fails_at_its_stall_timeout() -> Result<(
     no_inbound_peers(&env).await
 }
 
-/// T4: a sync started right after a burst of blocks, while Bitcoin Core's filter index may still
+/// A sync started right after a burst of blocks, while Bitcoin Core's filter index may still
 /// lag its tip and leave a filter request unanswered. It succeeds, or fails within the response
 /// timeout and the next sync succeeds; it never hangs. It does not show that the race is handled:
 /// no sync failed in the dev container, so the race was not met there. The deterministic stand-in
@@ -1632,10 +1631,10 @@ async fn engine_synced_to(chain: &CbfChain, hash: BlockHash, within: Duration) -
     }
 }
 
-/// T3 (a): the chain engine's node needs both of its peers. When one is cut, the node stops, and
-/// so does its connection to the other peer: before H2 that connection stayed open and its task
-/// spun, one more at each restart. While the peer is cut the node is started again at most once
-/// per pause, and once the peer is back it syncs a new block.
+/// The chain engine's node needs both of its peers. When one is cut, the node stops, and
+/// so does its connection to the other peer: until 2026-11-21 that connection stayed open and its
+/// task spun, one more at each restart. While the peer is cut the node is started again at most
+/// once per pause, and once the peer is back it syncs a new block.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_engine_node_stops_cleanly_when_a_peer_drops_and_comes_back_with_it() -> Result<()> {
     let _watchdog = procs::Watchdog::for_test(TEST_BOUND);

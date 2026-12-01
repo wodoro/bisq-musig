@@ -1,6 +1,6 @@
 # Wallets created before the BIP39 seed fix
 
-Status: Decided by the effort 2026-11-21 (option A), awaiting maintainer ratification. Task: RW-30.
+Status: Decided by the effort 2026-11-21 (option A), awaiting maintainer ratification.
 Code citations are at commit d31e2a6.
 
 ## Now
@@ -13,7 +13,7 @@ Code citations are at commit d31e2a6.
 
 ## History
 
-As recorded in the effort's RW-30 verification and not re-read upstream for this note: #199 asked that the fix preserve existing wallets. On #218, on 2026-10-19, a review comment raised it as a finding (such a wallet shows its balance but cannot sign) and offered two ways: a derivation marker with the old rule for unmarked wallets, or a loud failure with a dedicated error that names the cause and the remedy. A second review comment the same day did not raise it, citing a project decision of 2026-10-08 that "there is no legacy, no previous wallets"; no primary source for that decision was found. sdmg15 answered with 3c34b45 (2026-10-20, this commit checked locally), the descriptor check that makes such a wallet fail closed at signing, without a marker or a migration.
+As recorded in the effort's verification and not re-read upstream for this note: #199 asked that the fix preserve existing wallets. On #218, on 2026-10-19, a review comment raised it as a finding (such a wallet shows its balance but cannot sign) and offered two ways: a derivation marker with the old rule for unmarked wallets, or a loud failure with a dedicated error that names the cause and the remedy. A second review comment the same day did not raise it, citing a project decision of 2026-10-08 that "there is no legacy, no previous wallets"; no primary source for that decision was found. sdmg15 answered with 3c34b45 (2026-10-20, this commit checked locally), the descriptor check that makes such a wallet fail closed at signing, without a marker or a migration.
 
 ## Options
 

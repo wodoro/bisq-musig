@@ -102,7 +102,7 @@ fn test_cli_no_connection() {
         .stderr(str::contains("ConnectError"));
 }
 
-/// The CLI is refused without the daemon's token (SR-23).
+/// The CLI is refused without the daemon's token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn test_cli_wrong_token() {
     let (port, listener) = TestEnv::get_bound_port().await.expect("listener");

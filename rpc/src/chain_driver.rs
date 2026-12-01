@@ -208,7 +208,7 @@ impl ChainDriver {
     /// the engine's stale alert until a sync succeeds.
     pub(crate) async fn tick(&self, failed_syncs: &mut u32) {
         // The stored trades are watched from the first tick after the wallet opens, also with
-        // no `Musig` call (RP-03), and also while the wallet is held.
+        // no `Musig` call, and also while the wallet is held.
         if let Some(trade_wallet) = &self.trade_wallet {
             if let Err(e) = self.durable.load(&self.trade_models, &**trade_wallet).await {
                 debug!(error = %e, "The trade store is not open yet.");
@@ -750,7 +750,7 @@ impl ChainDriver {
     }
 
     /// Commits the outcome of the finalized custom payout's last submission once it changed, so
-    /// that its `sendState` survives a restart (SR-57). The engine keeps an outcome for at least
+    /// that its `sendState` survives a restart. The engine keeps an outcome for at least
     /// one sync after its tx left the outbox, so this sees outcomes of dropped txs too.
     fn store_payout_send(&self, model: &mut TradeModel) -> Result<(), Status> {
         let Some((tx, _, true)) = model.custom_payout() else {
@@ -1569,7 +1569,7 @@ impl ChainDriver {
         if !model.closes_on_swap_tx() || !model.reveals_sellers_share(swap_tx) {
             return;
         }
-        // The key import writes the wallet's database, which blocks (Q-18), as publishing does.
+        // The key import writes the wallet's database, which blocks, as publishing does.
         let closed = task::block_in_place(|| model.close_on_swap_tx(swap_tx, block, wallet))
             .map_err(Status::from);
         match self.durable.finish(&mut model, closed) {
@@ -1839,14 +1839,14 @@ fn dead_custom_payout(
         .map(|s| (payout, Arc::clone(&s.tx)))
 }
 
-/// `CustomPayoutStatus.sendState` (RD-20), empty without a signed payout. `BEATEN` once another
+/// `CustomPayoutStatus.sendState`, empty without a signed payout. `BEATEN` once another
 /// spend of BP or SP is in a block, so the payout can never confirm; `REFUSED` while the node
 /// refused its last submission, which is resubmitted; `SENT` once the chain shows it, or a node
 /// or peer took its last submission, or the trade closed on it (a custom close follows a send
 /// that reached the network, ADR-0006 A3); `SIGNED` while only our signature exists; `QUEUED`
 /// for a finalized payout otherwise, which the engine resubmits at every block, or without an
 /// engine the next `CustomCloseTrade` sends. The outcome of this run's last submission comes
-/// first; without one, the outcome the trade record kept (SR-57), so a restart reads as before
+/// first; without one, the outcome the trade record kept, so a restart reads as before
 /// it.
 pub(crate) fn custom_payout_send_state(
     model: &TradeModel,

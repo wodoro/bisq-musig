@@ -125,7 +125,7 @@ impl StepRequest for SwapTxSignatureRequest {
 impl StepRequest for CloseTradeRequest {
     /// The branch is peer share if the request has one, else forced, as in the handler; it uses
     /// its own field and the Penalty Tx fee rate. A request with a Swap Tx is refused before the
-    /// lookup (SR-21).
+    /// lookup.
     fn step(&self) -> (Step, sha256::Hash) {
         let branch = if self.my_output_peers_prv_key_share.is_some() {
             CloseBranch::PeerShare

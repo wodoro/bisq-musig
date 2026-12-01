@@ -23,7 +23,7 @@ pub const DETAIL_TYPE_URL: &str = "type.googleapis.com/musigd.ErrorDetail";
 pub const MAX_DESCRIPTION_BYTES: usize = 512;
 
 /// The description of a failure whose outcome is unknown: its own text is the daemon's and can
-/// name local paths or backend internals (RW-22), so it goes to the log only.
+/// name local paths or backend internals, so it goes to the log only.
 const DAEMON_FAULT_DESCRIPTION: &str = "the step failed inside the daemon";
 const WALLET_FAULT_DESCRIPTION: &str = "the trade wallet failed";
 const UNCLASSIFIED_DESCRIPTION: &str = "the daemon failed without classifying the failure";
@@ -139,7 +139,7 @@ impl DaemonError {
         self
     }
 
-    /// The Redirect reserve R and what the wallet lacks besides it (RP-30), for
+    /// The Redirect reserve R and what the wallet lacks besides it, for
     /// `INSUFFICIENT_FUNDS` from `GetNonceShares`.
     #[must_use]
     pub fn with_reserve_shortfall(
@@ -379,7 +379,7 @@ pub(crate) const fn wallet_reason(error: &WalletErrorKind) -> Reason {
         W::AlreadyReserved(_) => Reason::IllegalState,
         // A trade's tx, which the outbox may still resubmit: the same request fails again.
         W::TransactionHeldByTrade(_) => Reason::IllegalState,
-        // Stored seed words that do not give the wallet's descriptors (RW-30): no signing works
+        // Stored seed words that do not give the wallet's descriptors: no signing works
         // until the wallet is recreated, and the text says so.
         W::SeedDescriptorMismatch => Reason::IllegalState,
         W::NotTaprootAddress => Reason::InvalidRequest,
@@ -650,7 +650,7 @@ mod tests {
             .insert("x-broadcast-failed-txid", "00".parse().unwrap());
         let status = with_detail(status);
         assert_eq!(status.code(), Code::InvalidArgument);
-        // Its own text went to the log: nothing classified it, so nothing vetted it (RW-22).
+        // Its own text went to the log: nothing classified it, so nothing vetted it.
         assert_eq!(status.message(), UNCLASSIFIED_DESCRIPTION);
         assert!(!format!("{:?}", status.details()).contains("/home"));
         assert!(status.metadata().get("x-broadcast-failed-txid").is_some());
@@ -676,7 +676,7 @@ mod tests {
         assert_eq!(detail(&wrong_code), None);
     }
     /// The description a failure of `reason` must have: a fixed text when its outcome is unknown
-    /// (RW-22), else its own.
+    /// or else its own.
     fn assert_described(status: &Status, reason: Reason, own: &str) {
         if class(reason).1 == Outcome::MaybeApplied {
             assert!(
@@ -994,7 +994,7 @@ mod tests {
         }
     }
 
-    /// RW-30: a wallet whose stored seed words do not give its descriptors can never sign, so the
+    /// A wallet whose stored seed words do not give its descriptors can never sign, so the
     /// refusal is a permanent `ILLEGAL_STATE` that carries its own cause and remedy, on the trade
     /// path and on the wallet service path, and names no local path or table.
     #[test]

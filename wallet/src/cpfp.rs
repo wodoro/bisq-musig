@@ -258,7 +258,7 @@ pub fn plan_child(
 
 /// [`plan_child`], from the coins of the child that [`CpfpRequest::replaces`] first: they are
 /// locked for that child already, so a bump they fund locks no coin beyond them, and the set of
-/// locked coins stays the same across bumps (RP-04 releases none). The new child may leave one
+/// locked coins stays the same across bumps (no bump releases one). The new child may leave one
 /// of them out, which then stays locked unused. Only when they cannot fund the replacement are
 /// all `coins` planned with, also past the spend cap: another coin may fund it with fewer inputs,
 /// so a lighter child with a lower fee.
@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn a_replacement_pays_the_old_fee_plus_the_floor_and_a_higher_rate() {
-        // RW-25, ADR-0003 D4 (b): BIP 125 rules 3, 4 and 6 on the new child's own size.
+        // ADR-0003 D4 (b): BIP 125 rules 3, 4 and 6 on the new child's own size.
         let parent = parent(Version::TWO, &wallet().1);
         let req = request(&parent, 12_500, CpfpFunding::WalletCoins);
         let weight = child_weight(2);

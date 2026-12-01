@@ -917,7 +917,7 @@ fn a_stopped_node_is_started_again_but_not_within_the_pause_after_its_start() {
 
 #[tokio::test]
 async fn the_engine_node_does_not_run_without_a_runtime_of_its_own() {
-    // H2: on the ambient runtime the node's peer tasks would outlive it, so without a runtime of
+    // On the ambient runtime the node's peer tasks would outlive it, so without a runtime of
     // its own the node fails closed: its requester is stopped and it is not started again before
     // the restart pause. On this test's runtime a node run as before would still be running at
     // the check, as the test does not yield. Only `is_running` and the build count tell the two

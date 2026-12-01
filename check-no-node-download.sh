@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fails if the daemon's build pulls in a crate that downloads or starts a Bitcoin node or electrs
-# (RW-29: no Bisq build bundles, downloads or supervises a bitcoind). These crates belong to the
+# (no Bisq build bundles, downloads or supervises a bitcoind). These crates belong to the
 # test harness (testenv), a dev-dependency only. Normal and build dependencies are checked, for
 # every target and feature, since a downloading build script runs at build time.
 # Usage: ./check-no-node-download.sh [package], default rpc.

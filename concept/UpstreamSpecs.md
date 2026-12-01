@@ -1,6 +1,6 @@
 # Upstream specs and the implemented protocol
 
-Two documents outside this repository describe the MuSig trade protocol: the original proposal [proposals#456](https://github.com/bisq-network/proposals/issues/456) and the bisq2 spec of the mediated custom payout. This page relates both to the implemented protocol at bisq-musig 8996871 and to the ADRs in [decisions](decisions/README.md) that decide each point. It was re-checked at 14f58e0 (E2E-musig merged): no row changed; in scope, only `CustomPayoutStatus.sendState` changed, which now survives a restart (SR-57, ADR-0006 A6). Every ADR is Proposed and needs maintainer ratification, so the right-hand column says what the code does and which proposal decides it, not what is agreed.
+Two documents outside this repository describe the MuSig trade protocol: the original proposal [proposals#456](https://github.com/bisq-network/proposals/issues/456) and the bisq2 spec of the mediated custom payout. This page relates both to the implemented protocol at bisq-musig 8996871 and to the ADRs in [decisions](decisions/README.md) that decide each point. It was re-checked at 14f58e0: no row changed; in scope, only `CustomPayoutStatus.sendState` changed, which now survives a restart (ADR-0006 A6). Every ADR is Proposed and needs maintainer ratification, so the right-hand column says what the code does and which proposal decides it, not what is agreed.
 
 ## proposals#456, Single Transaction Multisig Protocol (2024)
 

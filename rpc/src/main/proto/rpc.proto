@@ -18,17 +18,17 @@ service Musig {
   // let the buyer take its output while the seller's own Swap Tx obligation never opens.
   rpc SignSwapTx (SwapTxSignatureRequest) returns (SwapTxSignatureResponse);
 
-  // Closes the trade and sends its closing tx, if it has one (RW-24). With a chain engine the tx
+  // Closes the trade and sends its closing tx, if it has one. With a chain engine the tx
   // is queued in the same step and resubmitted at every block until it is final. Without one
   // (neither --chain-watch nor, on regtest, compact block filters with --wallet-peer) it is sent
   // once per call: after an error whose outcome is unknown, the client must call again with the
   // same request, or nothing sends the tx. Once the daemon itself sent the seller's due Swap Tx
   // and closed the trade Forced, a late peer key share is ILLEGAL_STATE, permanent, also on a
-  // repeat and after a restart: the trade is done (RP-29).
+  // repeat and after a restart: the trade is done.
   rpc CloseTrade (CloseTradeRequest) returns (CloseTradeResponse);
 
   // The Custom Payout Tx that SignCustomPayoutTx would build from the same request, signed by
-  // nobody and stored nowhere (RP-17): a client may try splits and rates until one builds and
+  // nobody and stored nowhere: a client may try splits and rates until one builds and
   // suits both traders, as often as it likes, in any state once the deposit is set up. Refused as
   // SignCustomPayoutTx refuses values: INVALID_REQUEST for a rate outside the floor and cap or a
   // fee above the presigned budget (5% of both deposit payouts), PAYOUT_NOT_BUILDABLE for an
@@ -50,7 +50,7 @@ service Musig {
   // the payout's virtual size, rounded up (FEE_TOO_LOW, field feeRate), and a node that gives no
   // floor, or a chain status marked stale, is CHAIN_BACKEND_UNAVAILABLE (retryable).
   // INTERNAL_ERROR if the wallet's own signature does not verify. A request that fails changes
-  // nothing, so a corrected split or rate may follow (RP-17), except that the signature of one
+  // nothing, so a corrected split or rate may follow, except that the signature of one
   // that fails with STORE_FAILURE may be stored (see TradeStatus.status): a refusal of its repeat
   // does not say that it is not. Once signed, in any later state, a request with the same values
   // returns the stored PSBT, also after a restart, and one with other values is
@@ -76,12 +76,12 @@ service Musig {
   // Tx meanwhile keeps its state, and the chain decides. An answer without error therefore means
   // that the tx was sent, not that the trade closed: GetTradeStatus tells. With a chain engine the queued tx is
   // resubmitted at every block until a spend of the deposit payouts is final; without one it is
-  // sent once per call (RW-24). A repeated call returns the same bytes; one with other peer
+  // sent once per call. A repeated call returns the same bytes; one with other peer
   // signatures is CONFLICTING_REPLAY. A trader that never calls it closes once the payout has
   // one confirmation.
   rpc CustomCloseTrade (CustomCloseTradeRequest) returns (CustomCloseTradeResponse);
 
-  // Posts the trader's own Warning Tx (RW-31, ADR-0003 D4 (b)): the trade moves to its own
+  // Posts the trader's own Warning Tx (ADR-0003 D4 (b)): the trade moves to its own
   // Warning state, which ends every normal close, and the Warning Tx goes to the chain engine's
   // outbox, with a CPFP child of its anchor when it pays less than the bump target. The child
   // spends confirmed coins of the trade wallet, which stay locked for it. A Warning Tx that pays
@@ -103,7 +103,7 @@ service Musig {
   rpc PublishWarningTx (PublishWarningTxRequest) returns (PublishWarningTxResponse);
 
   // Rebuilds the CPFP child of our posted Warning Tx at a higher package rate, for a package
-  // stuck below the market or dropped from mempools (RW-25, RW-31, ADR-0003 D4 (b)). The new
+  // stuck below the market or dropped from mempools (ADR-0003 D4 (b)). The new
   // child spends the same anchor, takes the coins of the child it replaces first, and pays what a
   // node asks of a BIP 125 replacement: that child's fee plus 1 sat/vB on its own size, at a
   // higher rate. A Warning Tx queued alone gets its first child. A target the queued package pays
@@ -153,7 +153,7 @@ service Musig {
   rpc SetFeeRateEstimate (SetFeeRateEstimateRequest) returns (SetFeeRateEstimateResponse);
 
   // Ends a trade setup that its own SignDepositTx has not committed, and releases the coins it
-  // reserved (ADR-0004 D5, RP-04): the client calls it as soon as it gives up a trade with no
+  // reserved (ADR-0004 D5): the client calls it as soon as it gives up a trade with no
   // successful SignDepositTx answer, for a refused take, a peer gone, a user cancel, or a refused
   // SignDepositTx (ADR-0004 D7). Past its write-ahead marker the client calls it before it gives up
   // the trade, once SignDepositTx was refused for good while GetTradeStatus reads "setup": of the
@@ -428,7 +428,7 @@ message CustomPayoutStatus {
   uint64 feeRate = 4; // sats per kwu
   // Whether CustomCloseTrade verified the peer's signatures and stored the signed tx.
   bool finalized = 5;
-  // Where the payout stands (RD-20): "SIGNED" while only this trader's signature exists;
+  // Where the payout stands: "SIGNED" while only this trader's signature exists;
   // "QUEUED" once finalized and not known sent, which the daemon resubmits at every block with
   // a chain engine, and the next CustomCloseTrade sends without one; "SENT" once the chain shows
   // it in a mempool or a block, a node took its last submission or handed it to peers (which
@@ -490,7 +490,7 @@ message SwapTxSignatureResponse {
 message CloseTradeRequest {
   string tradeId = 1;
   optional bytes myOutputPeersPrvKeyShare = 2;
-  // Refused in every build (SR-21): a request that sets it is INVALID_ARGUMENT with reason
+  // Refused in every build: a request that sets it is INVALID_ARGUMENT with reason
   // INVALID_REQUEST and changes nothing. The daemon reads the Swap Tx from the chain itself. The
   // field stays so that such a request is refused, not read as a close without it.
   optional bytes swapTx = 3;

@@ -28,7 +28,7 @@ use crate::{custom_payout, psbt, timelocks};
 /// on ADR-0001 open point 6; revert it here.
 // TODO(ADR-0001 open point 6): no code builds the fee-bumping child of the Redirect Tx anchor
 //  yet. It must be version 3 and at most 1000 vB, or nodes refuse the package; the wallet crate
-//  owns it, for the chain watcher (WP-06) to broadcast.
+//  owns it, for the chain watcher to broadcast.
 pub const REDIRECT_TX_VERSION: Version = Version(3);
 /// The version that makes a tx TRUC (BIP 431), whatever version the Redirect Tx has.
 pub const TRUC_TX_VERSION: Version = Version(3);
@@ -1313,7 +1313,7 @@ mod tests {
 
     #[test]
     fn a_deposit_tx_with_a_peer_output_nodes_would_not_relay_is_refused() -> Result<()> {
-        // RP-14, SR-19: a change output of the peer's half with a nonstandard script.
+        // A change output of the peer's half with a nonstandard script.
         let mut rng = ChaCha20Rng::from_seed([0x96; 32]);
         let mut builder = DepositTxBuilder::default();
         builder
@@ -1398,7 +1398,7 @@ mod tests {
     //noinspection SpellCheckingInspection
     #[test]
     fn redirect_tx_fee_matches_its_weight_at_the_output_count_boundary() -> Result<()> {
-        // RP-18: from 253 outputs on, that is 252 receivers and the anchor, the output count takes
+        // From 253 outputs on, that is 252 receivers and the anchor, the output count takes
         // three bytes instead of one.
         use crate::receiver::REDIRECT_TX_EXTRA_OUTPUTS;
         let warning_tx_builder = filled_warning_tx_builder(&filled_deposit_tx_builder(false)?)?;
@@ -1650,7 +1650,7 @@ mod tests {
 
     #[test]
     fn a_forwarding_tx_builder_refuses_what_it_cannot_build() -> Result<()> {
-        // TC-06: missing fields, an input too small for the fee, a dust payout and a retry with
+        // Missing fields, an input too small for the fee, a dust payout and a retry with
         // another value.
         let warning_tx_builder = filled_warning_tx_builder(&filled_deposit_tx_builder(false)?)?;
         let escrow = warning_tx_builder.escrow()?;

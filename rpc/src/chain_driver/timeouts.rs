@@ -164,7 +164,7 @@ impl ChainDriver {
             return None;
         }
         let rate = reclaim_rate(&due, market);
-        // A wallet that persists writes its database, which blocks (Q-18).
+        // A wallet that persists writes its database, which blocks.
         match task::block_in_place(|| wallet.build_reclaim_tx(&due.coins, rate)) {
             Ok(tx) => Some(BuiltReclaim { tx, due, rate }),
             Err(e) => {

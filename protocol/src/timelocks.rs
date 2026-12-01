@@ -2,7 +2,7 @@
 //! network (ADR-0002). This is the single source of every lock value: the builders, the claim
 //! leaf and the deadline functions below all read a [`TimelockParams`].
 //!
-//! # The Redirect and Claim race (SR-17, ADR-0002 D5)
+//! # The Redirect and Claim race (ADR-0002 D5)
 //!
 //! A Warning Tx confirmed at height `h_W` creates an escrow that two presigned txs spend: the
 //! peer's Redirect Tx (relative lock R) and the poster's Claim Tx (relative lock C, also the CSV
@@ -195,7 +195,7 @@ impl TimelockParams {
     /// Checks lock values received from outside, which are only ever compared with the local
     /// ones and never adopted (ADR-0002 D3 (a)): a peer-chosen claim lock of one block would be a
     /// theft window. No message carries them yet; a later one that does must use this.
-    // TODO(WP-10): no caller until a message carries lock values.
+    // TODO(lock values in messages): no caller until a message carries lock values.
     pub fn check_received(&self, received: &Self) -> Result<(), TimelockError> {
         received.check()?;
         for (lock, local, received) in [

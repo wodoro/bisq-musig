@@ -231,7 +231,7 @@ mod tests {
         Ok((mem_storage, wallet))
     }
 
-    /// RW-30: the stored words of a wallet created before the standard BIP39 seed (13c2921,
+    /// The stored words of a wallet created before the standard BIP39 seed (13c2921,
     /// bisq-musig#218) still give its keys by the old rule, so its funds are not lost, while the
     /// standard rule, and so a BIP39 restore of the words, gives another wallet (#199). The manual
     /// recovery in `concept/wallet-notes/pre-fix-seeds.md` checks itself against this test.
@@ -306,7 +306,7 @@ mod tests {
             .count()
     }
 
-    /// RW-30: a wallet whose stored words do not give its descriptors loads with its balance,
+    /// A wallet whose stored words do not give its descriptors loads with its balance,
     /// its addresses and its words, and every signing refuses with the typed error before
     /// anything is recorded.
     #[tokio::test]
@@ -372,7 +372,7 @@ mod tests {
         Ok(())
     }
 
-    /// RW-30: the refusal comes before any input is signed, so a PSBT that spends an imported
+    /// The refusal comes before any input is signed, so a PSBT that spends an imported
     /// coin of such a wallet comes back as it went in.
     #[test]
     fn a_pre_fix_wallet_refuses_before_it_signs_an_imported_input() -> anyhow::Result<()> {
@@ -406,7 +406,7 @@ mod tests {
         Ok(())
     }
 
-    /// RW-30: loading such a wallet logs one error, which points to the note, and nothing it
+    /// Loading such a wallet logs one error, which points to the note, and nothing it
     /// logs at load or while it is used holds a seed word, a key or descriptor text.
     #[tokio::test]
     async fn a_pre_fix_wallet_logs_one_error_at_load_and_no_secret() -> anyhow::Result<()> {
@@ -493,7 +493,7 @@ mod tests {
         Ok(())
     }
 
-    /// RW-30: the check comes before the load steps that can still fail, so a wallet that does
+    /// The check comes before the load steps that can still fail, so a wallet that does
     /// not load names the cause as well, here with an imported key row that does not parse.
     #[test]
     fn a_pre_fix_wallet_that_fails_to_load_still_logs_the_cause() -> anyhow::Result<()> {
@@ -980,7 +980,7 @@ mod tests {
         assert_eq!(loaded.merkle_root(), Some(merkle_root));
         assert_eq!(loaded_wallet.imported_keys(), bmp_wallet.imported_keys());
 
-        // RW-20: the secret never shows in a key's Debug output, which logs and panics use.
+        // The secret never shows in a key's Debug output, which logs and panics use.
         let shown = format!("{loaded:?} {loaded:#?}");
         let secret = pk.serialize();
         assert!(!shown.contains(&secret.to_lower_hex_string()), "{shown}");
@@ -1093,7 +1093,7 @@ mod tests {
     #[test]
     fn an_imported_keys_database_is_encrypted_and_an_old_plaintext_one_is_on_load()
     -> anyhow::Result<()> {
-        // RW-19: the wallet database of an imported key holds its descriptor and history.
+        // The wallet database of an imported key holds its descriptor and history.
         let dir = tempfile::tempdir()?;
         let storage: DBStorage = dir.path().into();
         let mut wallet = BMPWallet::new(storage.clone(), &test_password(), Network::Regtest)?;
@@ -2390,7 +2390,7 @@ mod tests {
 
     #[test]
     fn the_turn_of_unused_addresses_goes_on_after_a_restart() -> anyhow::Result<()> {
-        // RW-04: once the gap is full, a restarted wallet goes on after the address it showed
+        // Once the gap is full, a restarted wallet goes on after the address it showed
         // last, instead of showing the first unused one to every new payer.
         let mem_storage = MemDbHandle::new()?;
         let mut wallet = BMPWallet::new(
@@ -2588,7 +2588,7 @@ mod tests {
         );
     }
 
-    // --- restore from seed words (RW-27) ----------------------------------------------------
+    // --- restore from seed words ------------------------------------------------------------
 
     #[test]
     fn restore_recreates_the_wallet_of_the_seed_words() -> anyhow::Result<()> {
@@ -2794,7 +2794,7 @@ mod tests {
         Ok(())
     }
 
-    /// SR-65: the wallet's directory and files hold its encrypted seed and keys and the salt of
+    /// The wallet's directory and files hold its encrypted seed and keys and the salt of
     /// their key, so no other local user may read them. New files are created owner-only, and
     /// files an earlier version left readable are tightened when the wallet opens.
     #[cfg(unix)]
@@ -2838,7 +2838,7 @@ mod tests {
         Ok(())
     }
 
-    /// SR-65: a wallet file that cannot be made owner-only keeps the wallet closed, and the error
+    /// A wallet file that cannot be made owner-only keeps the wallet closed, and the error
     /// names the file, so that the operator can fix its owner or the directory. Of the three
     /// sources of [`PersistenceError::OwnerOnly`] this reaches the create of the database file;
     /// a refused mode change needs a file of another user, which a test cannot make.
@@ -2861,7 +2861,7 @@ mod tests {
         Ok(())
     }
 
-    /// SR-65 with RW-19: a plaintext imported-key database that an earlier version left readable
+    /// A plaintext imported-key database that an earlier version left readable
     /// by others is encrypted into an owner-only file, as the wallet tightens it before the
     /// encrypted copy takes its mode.
     #[cfg(unix)]
@@ -3363,7 +3363,7 @@ mod tests {
         Ok(())
     }
 
-    /// RW-28, the payout exit: a wallet whose only confirmed coin is a trade payout under an
+    /// The payout exit: a wallet whose only confirmed coin is a trade payout under an
     /// imported key pays an address outside the wallet with it, through `send_to_address`, the
     /// path of `SendToAddress`. A pending payout of a second key, the larger coin, stays unspent
     /// (as with HD coins at hand in `a_pending_imported_coin_is_not_spent`).
@@ -3698,7 +3698,7 @@ mod tests {
             "a freshly built tx is unconfirmed"
         );
         assert_eq!(spend.block_height, None);
-        // Dated when the wallet first saw it, not 0, which clients show as 1970 (RW-17).
+        // Dated when the wallet first saw it, not 0, which clients show as 1970.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
@@ -4654,7 +4654,7 @@ mod tests {
         );
     }
 
-    /// INV-0005-16 (RW-07): a tx that spends a coin a trade holds is not abandoned, whether the
+    /// INV-0005-16: a tx that spends a coin a trade holds is not abandoned, whether the
     /// coin is reserved (the Redirect reserve) or only locked (a deposit input at HEAD), and the
     /// wallet and its database stay as they were.
     #[tokio::test]
@@ -4683,8 +4683,8 @@ mod tests {
     }
 
     /// INV-0005-16: the guard holds only while a trade holds the coin. Once the trade released
-    /// its reservation or its lock (RW-02 for a dropped deposit, the daemon's start for a stray
-    /// lock), the tx is abandoned like any other.
+    /// its reservation or its lock (the chain watcher for a dropped deposit, the daemon's start
+    /// for a stray lock), the tx is abandoned like any other.
     #[tokio::test]
     async fn abandon_takes_a_tx_whose_coin_the_trade_released() -> anyhow::Result<()> {
         for reserved in [true, false] {
@@ -4770,7 +4770,7 @@ mod tests {
     }
 
     /// A tx recorded again after an abandon is pending again, even with a `last_seen` that the
-    /// eviction did not pass (RW-07): a refused payment that is retried unchanged, or recorded
+    /// eviction did not pass: a refused payment that is retried unchanged, or recorded
     /// again because its eviction could not be saved, must not stay evicted while it is sent.
     #[tokio::test]
     async fn a_tx_recorded_again_after_its_abandon_is_pending_again() -> anyhow::Result<()> {

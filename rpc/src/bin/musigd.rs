@@ -168,7 +168,7 @@ async fn core_rpc_chain_engine(
 /// Whether the chain engine may watch the trades of a wallet on `wallet` on `node`. It must be on
 /// the wallet's chain, and it must keep every block: the engine rescans from the start height of
 /// the oldest open trade (ADR-0005 D4) and fetches each block it scans, so a block a pruned node
-/// deleted would fail every sync and leave every trade unwatched (RW-29). Any pruning node is
+/// deleted would fail every sync and leave every trade unwatched. Any pruning node is
 /// refused, not only one whose prune height is above an open trade's start, since its pruning
 /// can overtake a running daemon.
 fn check_node(wallet: Network, node: NodeChain) -> Result<(), Failure> {
@@ -294,7 +294,7 @@ enum ChainBackend {
 
 /// Whether a compact block filter node can download every header and filter from genesis at
 /// each start. `bip157` keeps no headers on disk, so on any other network than regtest
-/// trade calls would wait for that download (RW-02 follow-up: a recent checkpoint or persisted
+/// trade calls would wait for that download (a later change: a recent checkpoint or persisted
 /// headers, after which this goes).
 const fn genesis_sync_is_cheap(network: Network) -> bool {
     matches!(network, Network::Regtest)
@@ -835,7 +835,7 @@ mod tests {
         }
     }
 
-    /// RW-29: a node on the wallet's network that keeps every block is watched; a pruned one
+    /// A node on the wallet's network that keeps every block is watched; a pruned one
     /// and one on another network are configuration errors (exit 78).
     #[test]
     fn the_chain_engine_refuses_a_pruned_node_and_one_on_another_network() {

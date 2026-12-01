@@ -20,7 +20,7 @@ use crate::transaction::{
 
 /// The locks of this test-only driver (ADR-0002 D7): small values so that its regtest test runs a
 /// forced close in a few blocks. They are not the locks of a trade, which come from
-/// [`crate::timelocks::profile`]; RP-16 replaces the driver.
+/// [`crate::timelocks::profile`]; a later change replaces the driver.
 const DRIVER_WARNING_LOCK_TIME: relative::LockTime = relative::LockTime::ZERO;
 const DRIVER_REDIRECT_LOCK_TIME: relative::LockTime = relative::LockTime::from_height(1);
 const DRIVER_CLAIM_LOCK_TIME: relative::LockTime = relative::LockTime::from_height(2);
@@ -109,7 +109,7 @@ pub struct BMPContext {
     pub seller_amount: Amount,
     pub buyer_amount: Amount,
     /// The Redirect Tx receivers (the DAO's burning men) and their shares of the escrow, as the
-    /// caller supplies them (DR-22): the daemon takes them from the client in the same way
+    /// caller supplies them: the daemon takes them from the client in the same way
     /// (`redirectionReceivers`).
     redirect_receivers: Vec<(Address, f64)>,
 }

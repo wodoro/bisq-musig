@@ -91,7 +91,7 @@ service Wallet {
     // valid mnemonic of the English word list fail with INVALID_ARGUMENT, whose message names the
     // problem but never a word; a password breaking the rules fails with INVALID_ARGUMENT too.
     // The ADR-0009 reasons (WALLET_ALREADY_EXISTS, INVALID_REQUEST, WEAK_PASSWORD) are planned:
-    // the daemon sends only the gRPC code until the status detail lands (WP-07). These are checked before anything is written; a restore that fails later,
+    // the daemon sends only the gRPC code until the status detail lands. These are checked before anything is written; a restore that fails later,
     // while writing the wallet, removes what it wrote, so it can be retried.
     // The restored wallet holds the keys of the seed words only: keys imported for trade payouts
     // are not part of them and come back from the trade store (see `importedKeysRestored`).

@@ -924,7 +924,7 @@ impl Bip157Node {
             event_rx,
         } = client;
         // A node that stops for want of peers leaves its other peers' tasks connected and
-        // spinning, one more set at each restart, unless their runtime goes with it (H2). So
+        // spinning, one more set at each restart, unless their runtime goes with it. So
         // without a runtime of its own the node does not run: its requester is returned
         // stopped, its calls fail, and the next start is due after `RESTART_PAUSE`.
         let runtime = match (self.new_runtime)("cbf-engine") {

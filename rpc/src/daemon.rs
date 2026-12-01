@@ -240,7 +240,7 @@ mod tests {
         server.abort();
     }
 
-    /// RD-29: an open wallet without a chain to sync with is open but never synced (ADR-0005).
+    /// An open wallet without a chain to sync with is open but never synced (ADR-0005).
     #[tokio::test(flavor = "multi_thread")]
     async fn get_info_reports_an_open_wallet_that_has_not_synced() {
         let dir = tempfile::tempdir().unwrap();

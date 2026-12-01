@@ -49,7 +49,7 @@ pub enum PersistenceError {
     MissingMemorySalt { name: String },
     #[error("no staged salt is available to commit")]
     MissingStagedSalt,
-    /// SR-65: a wallet file or directory whose mode cannot be set, such as one owned by another
+    /// A wallet file or directory whose mode cannot be set, such as one owned by another
     /// user. The wallet does not open, as its files might be readable by others.
     #[error("cannot make {path:?} owner-only (mode {mode:o}): {source}")]
     OwnerOnly {
@@ -151,7 +151,7 @@ impl DBStorage {
         }
     }
 
-    /// Opens `db_name` with the raw `SQLCipher` key `key` (RW-19). A file that an earlier version
+    /// Opens `db_name` with the raw `SQLCipher` key `key`. A file that an earlier version
     /// wrote in plaintext is encrypted first, into a new file that then replaces it; a file that
     /// neither `key` nor plaintext opens is an error, and is left as it is. The connection is
     /// never a plaintext one. In-memory test databases are not encrypted.
@@ -425,7 +425,7 @@ impl DBStorage {
 }
 
 /// Makes `dir` and the files of the database `db_name` in it owner-only, 0700 and 0600, as they
-/// hold the encrypted seed and keys and the salt of their key (SR-65). The database file is
+/// hold the encrypted seed and keys and the salt of their key. The database file is
 /// created here if it is missing, as `SQLite` would create it with the process umask; its
 /// journals get its mode from `SQLite`. A file that an earlier version left readable by others
 /// is tightened, and so is `dir`, whatever directory it is, each change with a warning that names
@@ -503,7 +503,7 @@ fn tighten(
 }
 
 /// Changes nothing: off Unix the wallet files have the access that the ACL of their directory
-/// gives, which the daemon does not check (SR-65 is Unix only).
+/// gives, which the daemon does not check (the owner-only rule is Unix only).
 #[cfg(not(unix))]
 fn restrict_to_owner(_dir: &Path, _db_name: &str) -> Result<()> {
     Ok(())
@@ -1063,7 +1063,7 @@ mod tests {
         Ok(())
     }
 
-    /// SR-65: a filesystem that accepts a mode change and keeps its own mode leaves the file
+    /// A filesystem that accepts a mode change and keeps its own mode leaves the file
     /// readable by others, so the wallet does not open. A test cannot mount such a filesystem
     /// without root, so the mode change here does nothing instead.
     #[test]

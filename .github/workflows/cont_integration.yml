@@ -155,7 +155,7 @@ jobs:
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-      # RW-29: no crate that downloads or starts a Bitcoin node or electrs outside the
+      # No crate that downloads or starts a Bitcoin node or electrs outside the
       # dev-dependencies of the daemon, where only the test harness may use one.
       - name: No node-downloading dependency
         run: ./check-no-node-download.sh
@@ -211,8 +211,8 @@ jobs:
   # (libsqlite3-sys-0.28.0/build.rs:66-75,149-166,196-200), which ADR-0009 D7 does not allow for
   # a release (follow-up: a vendored or static libcrypto). The library layout under the runner's
   # preinstalled OpenSSL is unverified. Drop continue-on-error once the job is green. A red probe
-  # does not fail the workflow, so read its result by hand; the libcrypto follow-up is tracked
-  # under RW-33.
+  # does not fail the workflow, so read its result by hand; the libcrypto follow-up is still
+  # open.
   windows-daemon:
     name: Build wallet and rpc on Windows (probe)
     permissions:

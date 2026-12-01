@@ -57,7 +57,7 @@ use crate::wallet_info::{PubAddressInfo, TxInfo, TxInputInfo, TxOutputInfo, Utxo
 /// the right script pubkey, and what [`BMPWallet::imported_utxos`] and [`WalletApi::sign`] use
 /// to recognise and tweak-sign the output.
 ///
-/// Its `Debug` output never shows the secret (RW-20).
+/// Its `Debug` output never shows the secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ImportedKey {
     secret: Scalar,
@@ -197,7 +197,7 @@ pub struct BMPWallet {
     signers_loaded: bool,
     db: BMPDatabase<Connection>,
     /// Per keychain, the index of the unused address [`Self::next_address`] handed out last
-    /// once the gap was full, mirrored in [`Self::ADDRESS_CURSORS_TABLE`] (RW-04).
+    /// once the gap was full, mirrored in [`Self::ADDRESS_CURSORS_TABLE`].
     address_cursors: BTreeMap<KeychainKind, u32>,
     /// External indices handed out to trades, mirrored in [`Self::RESERVED_ADDRESSES_TABLE`]:
     /// `false` while a trade holds the index, `true` once released.
@@ -235,7 +235,7 @@ fn next_instance() -> u64 {
 /// trade store key; the middle entry is replaced by the network's coin index.
 const TRADE_STORE_KEY_PATH: [u32; 3] = [0x4d75_5367, 0, 0];
 const TRADE_STORE_KEY_TAG: &str = "bisq-musig/trade-store/v1";
-/// The tag of the `SQLCipher` key of the imported keys' wallet databases (RW-19), on the same
+/// The tag of the `SQLCipher` key of the imported keys' wallet databases, on the same
 /// path: seed-derived, so a password change needs no rekey of them.
 const IMPORTED_WALLETS_KEY_TAG: &str = "bisq-musig/imported-wallets/v1";
 
@@ -472,7 +472,7 @@ impl BMPWallet {
     ///
     /// Once the gap is full an unused address is shown again, to someone else perhaps: that is
     /// the price of a gap a restore still crosses, and as no address in turn is used, none is
-    /// tied to a payment. The position in the turn survives a restart (RW-04), so a restarted
+    /// tied to a payment. The position in the turn survives a restart, so a restarted
     /// wallet does not show the first unused address to every new payer, and it is kept, not
     /// reset, when a new address is revealed in between.
     ///
@@ -1193,7 +1193,7 @@ impl BMPWallet {
             ChainPosition::Confirmed { anchor, .. } => {
                 (Some(anchor.block_id.height), Some(anchor.confirmation_time))
             }
-            // When the wallet first saw it, not 0 (shown as 1970, RW-17).
+            // When the wallet first saw it, not 0 (shown as 1970).
             ChainPosition::Unconfirmed {
                 first_seen,
                 last_seen,
@@ -1698,7 +1698,7 @@ impl BMPWallet {
             })
     }
 
-    /// The wallet of `key`, in its own database encrypted with `db_key` (RW-19).
+    /// The wallet of `key`, in its own database encrypted with `db_key`.
     fn load_imported_wallet(
         key: &ImportedKey,
         storage: &DBStorage,
@@ -1781,7 +1781,7 @@ impl BMPWallet {
     }
 
     /// Says once per load that the stored seed words do not give `wallet`'s descriptors, as in a
-    /// wallet created before the standard BIP39 seed (13c2921, RW-30): such a wallet loads, so
+    /// wallet created before the standard BIP39 seed (13c2921): such a wallet loads, so
     /// that its balance and its words stay available, but [`Self::load_signers`] refuses every
     /// signing, which would otherwise surface first deep in a trade. Best effort: words that do
     /// not parse are left to `load_signers`, and a seed row that cannot be read gets a warning.
@@ -2249,7 +2249,7 @@ impl WalletApi for BMPWallet {
     }
 
     fn sign(&mut self, psbt: &mut Psbt, sign_options: SignOptions) -> Result<()> {
-        // First, so that a wallet whose seed words do not give its descriptors (RW-30) refuses
+        // First, so that a wallet whose seed words do not give its descriptors refuses
         // before it signs any input, an imported one included, and leaves `psbt` as it was.
         self.load_signers()?;
         let secp = self.secp_ctx();
