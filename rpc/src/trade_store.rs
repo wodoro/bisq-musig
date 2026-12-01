@@ -42,6 +42,12 @@ fn key_pragma(key: &[u8; 32]) -> Zeroizing<String> {
     sql
 }
 
+/// Runs the keying statement `sql` on `conn`. Its error is dropped: SQLite may quote the
+/// statement, and so the key, back in it, and the error ends up in the log.
+fn apply_key(conn: &Connection, sql: &str) -> Result<()> {
+    conn.execute_batch(sql).map_err(|_| StoreError::Keying)
+}
+
 /// The schema this build writes, in `PRAGMA user_version`.
 const SCHEMA_VERSION: i64 = 1;
 
@@ -58,6 +64,8 @@ const PRAGMAS: [(&str, &str, &str); 4] = [
 pub enum StoreError {
     #[error("the trade store key does not open the trade store")]
     WrongKey,
+    #[error("the trade store key could not be applied")]
+    Keying,
     #[error("trade store pragma {0} reads back as {1}")]
     Pragma(&'static str, String),
     #[error("trade store schema version {0} is newer than this daemon's ({SCHEMA_VERSION})")]
@@ -156,7 +164,12 @@ impl TradeStore {
     }
 
     fn with_connection(conn: Connection, key: &[u8; 32]) -> Result<Self> {
-        conn.execute_batch(&key_pragma(key))?;
+        Self::keyed_by(conn, &key_pragma(key))
+    }
+
+    /// [`Self::with_connection`] with the keying statement `keying`.
+    fn keyed_by(conn: Connection, keying: &str) -> Result<Self> {
+        apply_key(&conn, keying)?;
         let checked = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
             r.get::<_, i64>(0)
         });
@@ -1030,6 +1043,28 @@ mod tests {
             "{:?}",
             wrong.err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_keying_statement_that_fails_reports_no_part_of_the_key() -> Result<()> {
+        use std::fmt::Write as _;
+
+        let marker = [0x3c; 32].to_lower_hex_string();
+        let conn = Connection::open_in_memory()?;
+        // Unterminated, so SQLite refuses it and may quote it back. Through the open of the
+        // store, so that a keying that bypasses the mapping fails here too.
+        let failed = TradeStore::keyed_by(conn, &format!("PRAGMA key='x''{marker}''"));
+        let Err(e @ StoreError::Keying) = failed else {
+            panic!("a malformed keying statement was accepted");
+        };
+        let mut report = format!("{e} {e:?}");
+        let mut source = std::error::Error::source(&e);
+        while let Some(s) = source {
+            write!(report, " {s} {s:?}")?;
+            source = s.source();
+        }
+        assert!(!report.contains(&marker[..16]), "{report}");
         Ok(())
     }
 

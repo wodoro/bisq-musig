@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 // Leading `::` disambiguates the `wallet` *crate* from this crate's own `wallet` module.
@@ -27,6 +27,7 @@ use ::wallet::bmp_wallet::{BMPWallet, StaleSync, SyncApplied, WalletApi as _};
 use ::wallet::chain_data_source::{ChainDataSource, ScanSource};
 use ::wallet::error::WalletErrorKind;
 use ::wallet::password::{InvalidPassword, Password, WeakPassword};
+use ::wallet::protocol_wallet_api::ProtocolWalletApi;
 use ::wallet::wallet_info::{PubAddressInfo, TxInfo, TxOutputInfo, UtxoInfo};
 use bdk_bitcoind_rpc::bitcoincore_rpc::{Client, RpcApi as _};
 use bdk_wallet::Balance;
@@ -34,7 +35,7 @@ use bdk_wallet::bitcoin::address::{NetworkUnchecked, ParseError};
 use bdk_wallet::bitcoin::{Address, Amount, FeeRate, Network, OutPoint, Transaction, Txid};
 use bdk_wallet::keys::bip39::{Error as Bip39Error, Mnemonic};
 use chain::{ChainApi, ChainApiError};
-use futures_util::future;
+use futures_util::future::{self, BoxFuture};
 use futures_util::never::Never;
 use futures_util::stream::{self, BoxStream, StreamExt as _};
 use thiserror::Error;
@@ -76,11 +77,12 @@ const MIN_POLL_PERIOD: Duration = Duration::from_millis(1);
 /// Fee rate used when the client doesn't specify one. 2 sat/vB == 500 sat/kwu.
 const DEFAULT_FEE_RATE: FeeRate = FeeRate::from_sat_per_kwu(500);
 
-/// How long a `SendToAddress` waits for the operation lock and the wallet lock together. A send
-/// that has not recorded its payment within this time of its arrival never records it: it fails
-/// as not applied ([`SendWaitExpired`]). So a client that gave up on a send can tell, after this
-/// time and a margin for transit, that a payment missing from `ListTransactions` will not come.
-/// The margin assumes the request reached the daemon within it.
+/// How long a `SendToAddress` may take from its arrival to the record of its payment: its waits
+/// for the operation lock and the wallet lock, its password check and the trades' coin steps
+/// (see [`PaymentGate`]). A send that has not reached its record within this time of its arrival
+/// never records it: it fails as not applied ([`SendWaitExpired`]). So a client that gave up on a
+/// send can tell, after this time and a margin for transit, that a payment missing from
+/// `ListTransactions` will not come. The margin assumes the request reached the daemon within it.
 /// Above the longest regular hold: a password change, with its waits on a file another
 /// connection locks, takes about 20 to 30 s, a CBF publish its relay wait plus 5 s.
 const SEND_WAIT_LIMIT: Duration = Duration::from_secs(60);
@@ -115,6 +117,46 @@ pub struct NoChainSource;
 #[derive(Debug, Error)]
 #[error("invalid seed words")]
 pub struct InvalidSeedWords(#[source] Bip39Error);
+
+/// Why a payment was refused before any coin was selected: the coins that trades hold are not
+/// known yet after a start ([`PaymentGate`]).
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PaymentHeld {
+    /// The trade store is not loaded yet, or the coin steps of the start have not run. Reported
+    /// to gRPC clients as `DAEMON_NOT_READY`, not applied and retryable.
+    #[error(
+        "the coins that trades hold are not known yet after the start; the payment was not made, \
+         try again shortly"
+    )]
+    NotReady,
+    /// The trade store did not open. Reported to gRPC clients as `DAEMON_NOT_READY`, not applied
+    /// and retryable: the next payment and the next sync try the load again, and a payment goes
+    /// through once one succeeds. A store that never opens holds back every payment until the
+    /// operator repairs it or moves it aside (see the daemon's log for why it failed).
+    #[error(
+        "the trade store did not open, so the coins that trades hold are not known; the payment \
+         was not made, the daemon tries to open the store again, see its log"
+    )]
+    StoreFailure,
+}
+
+/// What a payment from the wallet waits for besides the wallet: the coin steps that the trades
+/// run at their first use of the wallet after a start, which lock again the coins whose locks a
+/// crash or a restore from seed words lost. Without it a payment could select such a coin and
+/// fail a trade.
+pub trait PaymentGate: Send + Sync {
+    /// Loads what tells the trades' coins, if it is not loaded yet, without the wallet. A failure
+    /// is logged by the load and answered by [`Self::settle`].
+    fn prepare<'a>(&'a self, wallet: &'a dyn TradeWallet) -> BoxFuture<'a, ()>;
+
+    /// With the wallet held, before any coin is selected: runs the coin steps if they are
+    /// pending, or refuses if they cannot run yet.
+    ///
+    /// # Errors
+    /// The [`PaymentHeld`] that the payment is refused with.
+    fn settle(&self, wallet: &mut (dyn ProtocolWalletApi + Send)) -> Result<(), PaymentHeld>;
+}
 
 /// One message of the wallet event stream: the wallet's balances and tip now, and what changed
 /// since the previous message the same subscriber got. The first message of a stream is the
@@ -289,8 +331,9 @@ pub trait BmpWalletService {
     /// The payment is recorded before it is broadcast. If the node definitely refused it, the
     /// record is taken back and the error is [`BroadcastRejected`]. If the outcome is unknown,
     /// or the take-back could not be saved, the payment stays recorded and the error is
-    /// [`BroadcastFailed`]. A send that cannot take the locks it needs within 60 s of its arrival
-    /// fails with [`SendWaitExpired`] and never records.
+    /// [`BroadcastFailed`]. A send that has not reached its record within 60 s of its arrival (its
+    /// lock waits, password check and the trades' coin steps) fails with [`SendWaitExpired`] and
+    /// never records.
     async fn send_to_address(
         &self,
         password: &str,
@@ -369,6 +412,9 @@ pub struct BMPWalletServiceImpl<S> {
     /// a handler parked there.
     #[cfg(test)]
     operation_waits: AtomicU32,
+    /// How many callers asked for `store_key`, for tests that need one parked there.
+    #[cfg(test)]
+    key_waits: AtomicU32,
     /// Set while `wallet` holds an open wallet, so that the status can be read without waiting
     /// on the wallet lock, which a sync may hold for a long time. Only a password change of
     /// unknown outcome closes the wallet again.
@@ -394,6 +440,9 @@ pub struct BMPWalletServiceImpl<S> {
     last_stale: Mutex<Option<StaleSync>>,
     /// Feeds [`BmpWalletService::wallet_events`]. Acquire after `wallet`.
     events: watch::Sender<WalletStateCell>,
+    /// What a payment waits for besides the wallet, set once by the daemon that keeps trades on
+    /// this wallet; none in a service without trades.
+    payment_gate: OnceLock<Arc<dyn PaymentGate>>,
     /// The trade store key of the open wallet, or why it could not be derived; `None` while no
     /// wallet is open. Derived when the wallet opens and kept until it closes, so that the trade
     /// store opens without waiting for the wallet, which a sync may hold for long. Never held
@@ -430,6 +479,8 @@ impl<S> BMPWalletServiceImpl<S> {
             tx_operation: AsyncMutex::new(()),
             #[cfg(test)]
             operation_waits: AtomicU32::new(0),
+            #[cfg(test)]
+            key_waits: AtomicU32::new(0),
             open: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             tip_height: AtomicU32::new(0),
@@ -438,7 +489,19 @@ impl<S> BMPWalletServiceImpl<S> {
             stale_in_a_row: AtomicU32::new(0),
             last_stale: Mutex::new(None),
             events: watch::Sender::new((0, None)),
+            payment_gate: OnceLock::new(),
             store_key: Mutex::new(None),
+        }
+    }
+
+    /// Has every payment wait for `gate` (see [`PaymentGate`]); set once, before the service
+    /// serves payments. A second gate is a wiring error: a debug build panics, a release build
+    /// keeps the first and warns.
+    pub fn set_payment_gate(&self, gate: Arc<dyn PaymentGate>) {
+        let first = self.payment_gate.set(gate).is_ok();
+        debug_assert!(first, "the wallet service already has a payment gate");
+        if !first {
+            warn!("The wallet service already has a payment gate.");
         }
     }
 
@@ -522,6 +585,8 @@ impl<S> BMPWalletServiceImpl<S> {
 
 impl<S> BMPWalletServiceImpl<S> {
     fn store_key(&self) -> MutexGuard<'_, Option<Result<Zeroizing<[u8; 32]>, String>>> {
+        #[cfg(test)]
+        self.key_waits.fetch_add(1, Ordering::SeqCst);
         self.store_key
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -699,7 +764,7 @@ impl<S: ChainDataSource + ScanSource + Sync> BMPWalletServiceImpl<S> {
     /// A sync in three steps: copy with the wallet held, scan without it, apply with it held.
     /// The held times count from when the wallet was taken, not from the wait for it.
     async fn split_sync(&self, source: &S) -> anyhow::Result<SplitSync> {
-        let Some((guard, taken, scan)) = self.on_blocking_thread(|w| w.prepare_sync()).await?
+        let Some((guard, taken, scan)) = self.on_blocking_thread(BMPWallet::prepare_sync).await?
         else {
             return Ok(SplitSync::NoWallet);
         };
@@ -1041,6 +1106,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         amount: Amount,
         fee_rate: Option<FeeRate>,
     ) -> anyhow::Result<Txid> {
+        let arrival = time::Instant::now();
         let broadcaster = self.broadcaster.as_ref().ok_or_else(|| {
             anyhow::anyhow!("no chain backend configured for broadcasting transactions")
         })?;
@@ -1049,9 +1115,16 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         // transaction from the same UTXO set before this one is out.
         #[cfg(test)]
         self.operation_waits.fetch_add(1, Ordering::SeqCst);
+        let gate = self.payment_gate.get();
+        // A closed wallet has no store key, so its gate cannot load. A payment that then waits
+        // for an open still settles below, where the gate refuses it until the load.
+        let loads = self.is_open();
         // Bounded, so that a send not recorded within the limit of its arrival never records.
         // Once the wallet lock is taken, the record follows with no await in between.
         let (_operation, mut guard) = time::timeout(self.send_wait_limit, async {
+            if let Some(gate) = gate.filter(|_| loads) {
+                gate.prepare(self).await;
+            }
             let operation = self.tx_operation.lock().await;
             (operation, self.wallet.lock().await)
         })
@@ -1067,6 +1140,15 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             // Only now is the wallet's network known, so this is where the address gets tied to
             // it.
             let address = address.require_network(wallet.network())?;
+
+            if let Some(gate) = gate {
+                gate.settle(wallet)?;
+            }
+            // The password check and the coin steps run after the lock waits, so the limit is
+            // checked again right before the record.
+            if arrival.elapsed() >= self.send_wait_limit {
+                return Err(SendWaitExpired(self.send_wait_limit).into());
+            }
 
             let tx = wallet
                 .send_to_address(&address, amount, fee_rate.unwrap_or(DEFAULT_FEE_RATE))
@@ -1743,6 +1825,10 @@ fn wallet_failure(error: &anyhow::Error) -> (DaemonError, Option<Txid>) {
         // The rules in plain English, meant for the user's eyes.
         DaemonError::new(Reason::WeakPassword, e.to_string())
     } else if let Some(e) = error.downcast_ref::<SendWaitExpired>() {
+        DaemonError::new(Reason::DaemonNotReady, e.to_string())
+    } else if let Some(e) = error.downcast_ref::<PaymentHeld>() {
+        // The daemon retries the store load and the coin steps; the client sends the payment
+        // again. The text tells the cases apart.
         DaemonError::new(Reason::DaemonNotReady, e.to_string())
     } else if let Some(e) = error.downcast_ref::<NoChainSource>() {
         DaemonError::new(Reason::IllegalState, e.to_string())
@@ -2841,21 +2927,20 @@ mod tests {
             dir.path(),
             Network::Regtest,
         ));
-        let installing = service.events.subscribe();
         let held = service.store_key();
+        let asked = service.key_waits.load(Ordering::SeqCst);
         let opening = tokio::spawn({
             let service = Arc::clone(&service);
             async move { service.open_or_create_wallet(PASSWORD).await }
         });
+        // The open waits for the key held here: whatever it set before is set now. Nothing else
+        // in this test reads the key, so the count moves only for the open.
         let until = Instant::now() + Duration::from_secs(30);
-        while !installing.has_changed().unwrap() {
-            assert!(Instant::now() < until, "the open never set the wallet up");
+        while service.key_waits.load(Ordering::SeqCst) == asked {
+            assert!(Instant::now() < until, "the open never asked for the key");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let open_early = (0..40).any(|_| {
-            std::thread::sleep(Duration::from_millis(5));
-            service.is_open()
-        });
+        let open_early = service.is_open();
         drop(held);
         assert!(
             !open_early,
@@ -4271,6 +4356,274 @@ mod tests {
             txs.iter().any(|t| t.tx_id == txid),
             "tx must stay recorded, not abandoned"
         );
+    }
+
+    /// A payment gate that refuses with `held`, or else locks `coins` when it settles.
+    struct TestGate {
+        held: Option<PaymentHeld>,
+        coins: Vec<OutPoint>,
+        prepared: AtomicU32,
+        settled: AtomicU32,
+    }
+
+    impl PaymentGate for TestGate {
+        fn prepare<'a>(&'a self, _: &'a dyn TradeWallet) -> BoxFuture<'a, ()> {
+            self.prepared.fetch_add(1, Ordering::SeqCst);
+            Box::pin(future::ready(()))
+        }
+
+        fn settle(&self, wallet: &mut (dyn ProtocolWalletApi + Send)) -> Result<(), PaymentHeld> {
+            self.settled.fetch_add(1, Ordering::SeqCst);
+            if let Some(held) = self.held {
+                return Err(held);
+            }
+            for coin in &self.coins {
+                wallet.lock_utxo(*coin).expect("a coin of the wallet");
+            }
+            Ok(())
+        }
+    }
+
+    /// A payment gate whose coin steps take the given time, as a slow disk makes them.
+    struct SlowGate(Duration);
+
+    impl PaymentGate for SlowGate {
+        fn prepare<'a>(&'a self, _: &'a dyn TradeWallet) -> BoxFuture<'a, ()> {
+            Box::pin(future::ready(()))
+        }
+
+        fn settle(&self, _: &mut (dyn ProtocolWalletApi + Send)) -> Result<(), PaymentHeld> {
+            std::thread::sleep(self.0);
+            Ok(())
+        }
+    }
+
+    /// The wait limit counts from the arrival to the record: a send whose coin steps end past it
+    /// records nothing, as one that waited past it for a lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_send_whose_coin_steps_end_past_its_wait_limit_records_nothing() {
+        const LIMIT: Duration = Duration::from_millis(300);
+        let (_dir, service) = funded_service().await;
+        let service = service
+            .with_broadcaster(ScriptedBroadcaster::new([Outcome::Accept]))
+            .with_send_wait_limit(LIMIT);
+        service.set_payment_gate(Arc::new(SlowGate(LIMIT * 2)));
+        let before = service.transactions().await.unwrap().len();
+
+        let err = service
+            .send_to_address(
+                PASSWORD,
+                REGTEST_ADDRESS.parse().unwrap(),
+                Amount::from_sat(10_000),
+                None,
+            )
+            .await
+            .expect_err("past its wait limit");
+
+        assert_eq!(
+            reason_and_outcome(&err),
+            (Reason::DaemonNotReady, error::Outcome::NotAppliedRetryable),
+            "{err:#}"
+        );
+        assert!(err.downcast_ref::<SendWaitExpired>().is_some(), "{err:#}");
+        assert_eq!(service.transactions().await.unwrap().len(), before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_payment_waits_for_the_coin_steps_of_the_trades() {
+        for (held, expected) in [
+            (
+                PaymentHeld::NotReady,
+                (Reason::DaemonNotReady, error::Outcome::NotAppliedRetryable),
+            ),
+            (
+                PaymentHeld::StoreFailure,
+                (Reason::DaemonNotReady, error::Outcome::NotAppliedRetryable),
+            ),
+        ] {
+            let (_dir, service) = funded_service().await;
+            let gate = Arc::new(TestGate {
+                held: Some(held),
+                coins: vec![],
+                prepared: AtomicU32::new(0),
+                settled: AtomicU32::new(0),
+            });
+            service.set_payment_gate(Arc::clone(&gate) as _);
+            let before = service.transactions().await.unwrap().len();
+
+            let refused = pay(&service).await.expect_err("held back");
+
+            assert_eq!(reason_and_outcome(&refused), expected, "{refused:#}");
+            let message = status_from(&refused).message().to_owned();
+            assert!(message.contains(&held.to_string()), "{message}");
+            assert_eq!(gate.prepared.load(Ordering::SeqCst), 1);
+            assert_eq!(service.transactions().await.unwrap().len(), before);
+            assert!(service.utxos().await.unwrap().iter().all(|u| !u.is_locked));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_coin_steps_run_before_a_payment_selects_its_coins() {
+        // The gate locks every coin, as the coin steps lock those of trades: a payment that
+        // selected first would be made.
+        let (_dir, service) = funded_service().await;
+        let coins = service
+            .utxos()
+            .await
+            .unwrap()
+            .iter()
+            .map(|u| OutPoint::new(u.tx_id, u.vout))
+            .collect();
+        service.set_payment_gate(Arc::new(TestGate {
+            held: None,
+            coins,
+            prepared: AtomicU32::new(0),
+            settled: AtomicU32::new(0),
+        }));
+
+        let refused = pay(&service).await.expect_err("no free coin");
+
+        assert_eq!(
+            reason_and_outcome(&refused).0,
+            Reason::InsufficientFunds,
+            "{refused:#}"
+        );
+    }
+
+    /// A second gate is a wiring error of the daemon: a debug build stops at it, a release build
+    /// warns and keeps the first gate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_payment_gate_is_a_wiring_error() {
+        let (_dir, service) = funded_service().await;
+        let gate = |held: Option<PaymentHeld>| {
+            Arc::new(TestGate {
+                held,
+                coins: vec![],
+                prepared: AtomicU32::new(0),
+                settled: AtomicU32::new(0),
+            })
+        };
+        service.set_payment_gate(gate(Some(PaymentHeld::NotReady)));
+
+        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            service.set_payment_gate(gate(None));
+        }));
+
+        if cfg!(debug_assertions) {
+            let panic = second.expect_err("a debug build stops at it");
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or_default();
+            assert!(message.contains("already has a payment gate"), "{message}");
+        } else {
+            assert!(second.is_ok(), "a release build goes on");
+        }
+        let refused = pay(&service).await.expect_err("the first gate holds it");
+        assert_eq!(
+            reason_and_outcome(&refused).0,
+            Reason::DaemonNotReady,
+            "{refused:#}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_wallet_is_reported_before_the_payment_gate() {
+        let (_dir, service) = open_service().await;
+        let closed = BMPWalletServiceImpl::<NoopChainDataSource>::new(
+            service.wallet_dir.clone(),
+            Network::Regtest,
+        )
+        .with_broadcaster(Arc::new(UnreachableBroadcaster));
+        let gate = Arc::new(TestGate {
+            held: Some(PaymentHeld::NotReady),
+            coins: vec![],
+            prepared: AtomicU32::new(0),
+            settled: AtomicU32::new(0),
+        });
+        closed.set_payment_gate(Arc::clone(&gate) as _);
+
+        let refused = pay(&closed).await.expect_err("not open");
+
+        assert_eq!(reason_and_outcome(&refused).0, Reason::WalletNotOpen);
+        assert_eq!(
+            gate.prepared.load(Ordering::SeqCst),
+            0,
+            "no load without the key"
+        );
+    }
+
+    /// A payment that arrives while the wallet opens waits for the open, and must then pass the
+    /// gate as one that found the wallet open: the coin steps of the start have not run yet.
+    /// The open is stopped at the store key, which the test holds, until the payment waits for
+    /// the wallet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_payment_that_waited_for_the_open_passes_the_gate() {
+        let (dir, service) = funded_service().await;
+        let before = service.transactions().await.unwrap().len();
+        drop(service);
+        let service = Arc::new(
+            BMPWalletServiceImpl::<FundingChainDataSource>::new(dir.path(), Network::Regtest)
+                .with_broadcaster(Arc::new(UnreachableBroadcaster)),
+        );
+        let gate = Arc::new(TestGate {
+            held: Some(PaymentHeld::NotReady),
+            coins: vec![],
+            prepared: AtomicU32::new(0),
+            settled: AtomicU32::new(0),
+        });
+        service.set_payment_gate(Arc::clone(&gate) as _);
+        let held = service.store_key();
+        let asked = service.key_waits.load(Ordering::SeqCst);
+        let opening = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.open_or_create_wallet(PASSWORD).await }
+        });
+        let until = Instant::now() + Duration::from_secs(30);
+        while service.key_waits.load(Ordering::SeqCst) == asked {
+            assert!(Instant::now() < until, "the open never asked for the key");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let paying = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { pay(&*service).await }
+        });
+        // Polled without an await, as the key's guard is held: once the payment holds the
+        // operation lock it has chosen its gate and waits for the wallet.
+        while service.tx_operation.try_lock().is_ok() {
+            assert!(
+                Instant::now() < until,
+                "the payment never waited for the wallet"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(held);
+
+        time::timeout(Duration::from_secs(30), opening)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let refused = time::timeout(Duration::from_secs(30), paying)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("held back");
+
+        assert_eq!(
+            reason_and_outcome(&refused),
+            (Reason::DaemonNotReady, error::Outcome::NotAppliedRetryable),
+            "{refused:#}"
+        );
+        assert_eq!(gate.settled.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            gate.prepared.load(Ordering::SeqCst),
+            0,
+            "no load without the key"
+        );
+        assert!(service.utxos().await.unwrap().iter().all(|u| !u.is_locked));
+        assert_eq!(service.transactions().await.unwrap().len(), before);
     }
 
     fn rpc_error(code: i32) -> ChainApiError {

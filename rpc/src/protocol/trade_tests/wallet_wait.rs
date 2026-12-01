@@ -1035,12 +1035,10 @@ async fn after_a_restart_with_the_wallet_held_a_due_penalty_and_the_outbox_go_ou
     let sent =
         || last_sent_spend_of(&chain, penalty_of).is_some() && chain.in_mempool(redirect_txid);
     let pending = ready_while(&mut sync, sent).await?;
-    let sent_after = started.elapsed();
+    // A wait that ran out counts a missed sync before what it leaves is sent.
+    let missed_when_sent = driver.memory.missed_wallet_syncs();
     assert!(pending, "sent while the sync waits for the wallet");
-    assert!(
-        sent_after < wait,
-        "sent before the wait ran out: {sent_after:?}"
-    );
+    assert_eq!(missed_when_sent, 0, "sent before the wait ran out");
     let penalty = last_sent_spend_of(&chain, penalty_of).expect("sent");
     assert_ne!(
         penalty.compute_txid(),

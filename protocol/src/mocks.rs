@@ -183,6 +183,14 @@ impl<Cs: Iterator<Item = TxOutput>, As: Iterator<Item = Address>> ProtocolWallet
         self.locked.contains(&utxo)
     }
 
+    fn is_recovering(&self) -> bool {
+        false
+    }
+
+    fn holds_no_trade_key(&self) -> bool {
+        false
+    }
+
     fn reserve_utxos(&mut self, owner: &str, outpoints: &[OutPoint]) -> wallet::error::Result<()> {
         let new = self.reserved.reserve(owner, outpoints)?;
         self.locked.extend(new);

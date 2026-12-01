@@ -25,7 +25,7 @@ use crate::bmp_wallet::STOP_GAP;
 use crate::cpfp::{self, CpfpRequest};
 use crate::error::WalletErrorKind::MalformedPsbt;
 use crate::error::{Result, WalletErrorKind};
-use crate::reclaim;
+use crate::{chain_data_source, reclaim};
 
 /// The Protocol Wallet API is used by the protocol to create and sign transactions.
 /// It's the part of functionality being exposed only to the protocol.
@@ -80,6 +80,16 @@ pub trait ProtocolWalletApi {
     fn unlock_utxo(&mut self, utxo: OutPoint) -> Result<()>;
     /// Whether an outpoint is currently locked.
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool;
+    /// Whether a restore has not found its coins yet. Such a wallet refuses to lock a coin it
+    /// does not know, so a lock taken again for a trade must wait until it has recovered. No
+    /// default: a wrapper that left it out would answer `false` for a restore, and the trades
+    /// would take their steps as done while every lock fails.
+    fn is_recovering(&self) -> bool;
+    /// Whether this wallet keeps reservations of trade keys ([`Self::new_internal_key`]) and holds
+    /// none. The seed words do not carry them, so a restore holds none until its next trade key:
+    /// over live trades, their key and address indices can then be handed out again (ADR-0004
+    /// D5). A wallet that keeps no reservations answers `false`.
+    fn holds_no_trade_key(&self) -> bool;
     /// Holds `outpoints` for `owner` until [`Self::release_utxos`] of that owner (ADR-0003 D4
     /// (e)). An owner names one purpose, as a release ends all its holds: the daemon's owner is
     /// the trade id, for the trade's Redirect reserve only, and a hold of another kind needs an
@@ -285,6 +295,14 @@ impl ProtocolWalletApi for MemWallet {
         self.wallet.is_outpoint_locked(utxo)
     }
 
+    fn is_recovering(&self) -> bool {
+        chain_data_source::is_recovering(&self.wallet)
+    }
+
+    fn holds_no_trade_key(&self) -> bool {
+        false
+    }
+
     /// `MemWallet` keeps no owners; `BMPWallet` does.
     fn reserve_utxos(&mut self, _owner: &str, _outpoints: &[OutPoint]) -> Result<()> {
         Err(WalletErrorKind::ReservationUnsupported)
@@ -371,6 +389,14 @@ impl ProtocolWalletApi for Wallet {
 
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.is_outpoint_locked(utxo)
+    }
+
+    fn is_recovering(&self) -> bool {
+        chain_data_source::is_recovering(self)
+    }
+
+    fn holds_no_trade_key(&self) -> bool {
+        false
     }
 
     /// A bare `bdk_wallet::Wallet` has no place for owners; `BMPWallet` has.

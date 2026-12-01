@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use rpc::auth::{BearerAuth, COOKIE_FILE, Cookie};
 use rpc::error::{self, Reason};
 use rpc::lifecycle::exit_code;
-use rpc::pb::bmp_wallet::OpenOrCreateWalletRequest;
 use rpc::pb::bmp_wallet::wallet_client::WalletClient;
+use rpc::pb::bmp_wallet::{OpenOrCreateWalletRequest, PubAddressInfo, SendToAddressRequest};
 use rpc::pb::musigd::GetInfoRequest;
 use rpc::pb::musigd::daemon_client::DaemonClient;
 use rpc::pb::musigrpc::GetTradeStatusRequest;
@@ -224,6 +224,62 @@ async fn a_second_musigd_never_opens_the_trade_store_of_the_first() {
         let mode = fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
     }
+}
+
+/// A payment from the wallet waits for the coin steps that the trades run after a start, also
+/// in the daemon as it is built: with a trade store that does not open, those steps cannot run,
+/// so the payment is refused before any coin is selected. The wallet is empty, so a payment that
+/// skipped the steps would be refused for its funds instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn musigd_refuses_a_payment_while_its_trade_store_does_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let wallet_dir = dir.path().join("wallet");
+    let wallet_dir = wallet_dir.to_str().unwrap();
+    let mut daemon = Running(
+        musigd(&data_dir, &["--wallet-dir", wallet_dir])
+            .spawn()
+            .unwrap(),
+    );
+    let cookie = wait_for_cookie(&mut daemon.0, &data_dir);
+    // The store opens only once the wallet is open, so this is what it finds.
+    fs::write(data_dir.join(STORE_FILE), [0x55; 4096]).unwrap();
+    let channel = Channel::from_shared(format!("http://127.0.0.1:{}", cookie.port))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut wallet = WalletClient::with_interceptor(channel, BearerAuth::new(&cookie.token));
+    let password = "Trade-Passw0rd".to_owned();
+    wallet
+        .open_or_create_wallet(OpenOrCreateWalletRequest {
+            password: password.clone(),
+        })
+        .await
+        .unwrap();
+
+    let status = wallet
+        .send_to_address(SendToAddressRequest {
+            passphrase: password,
+            address: Some(PubAddressInfo {
+                address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_owned(),
+            }),
+            amount: 10_000,
+            fee_rate_per_kwu: None,
+        })
+        .await
+        .expect_err("held back");
+
+    let detail = error::detail(&status).expect("a detail");
+    assert_eq!(
+        (detail.reason(), detail.outcome()),
+        (Reason::DaemonNotReady, error::Outcome::NotAppliedRetryable),
+        "{status}"
+    );
+    assert!(
+        status.message().contains("the trade store did not open"),
+        "{status}"
+    );
 }
 
 /// RD-28, INV-0009-07: credentials come only from a file, and a partial one is refused, as is an

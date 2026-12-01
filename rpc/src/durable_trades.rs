@@ -33,17 +33,19 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use bdk_wallet::bitcoin::{OutPoint, consensus};
+use bdk_wallet::bitcoin::{Network, OutPoint, consensus};
 use chain::observe::Submission;
+use futures_util::future::BoxFuture;
 use prost::Message as _;
-use protocol::chain_watch::FINAL_DEPTH;
+use protocol::chain_watch::{FINAL_DEPTH, SpendClass};
 use protocol::state::{TradeErrorState, TradeState};
 use tonic::Status;
 use tracing::{debug, error, info, warn};
+use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 use zeroize::Zeroizing;
 
-use crate::bmp_wallet_service::WalletNotOpen;
+use crate::bmp_wallet_service::{PaymentGate, PaymentHeld, WalletNotOpen};
 use crate::chain_driver::RESERVE_RELEASED_LOG;
 use crate::chain_engine::{ChainEngine, Outbox as _, OutboxEntry};
 use crate::error::{self, DaemonError, Reason};
@@ -132,6 +134,60 @@ struct Reloaded {
     leftovers: Vec<(String, Vec<OutPoint>)>,
 }
 
+/// Whether the trade store is loaded, for a use of the wallet that must wait for the coin steps
+/// of a start ([`DurableTrades::reconcile`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreState {
+    /// No store is kept, here or on this network, so no coin step is ever pending.
+    NotKept,
+    /// A store is kept and not loaded yet; `failed` once a load failed, until one succeeds.
+    Loading {
+        failed: bool,
+    },
+    Loaded,
+}
+
+/// The [`PaymentGate`] of the trade wallet: a payment loads the trade store and runs the coin
+/// steps of a start first, as a use of the wallet by the trades does.
+pub(crate) struct TradeCoins {
+    pub(crate) durable: Arc<DurableTrades>,
+    pub(crate) models: Arc<TradeModelMemoryStore>,
+    /// The trade wallet's network.
+    pub(crate) network: Network,
+}
+
+impl PaymentGate for TradeCoins {
+    fn prepare<'a>(&'a self, wallet: &'a dyn TradeWallet) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let Err(e) = self.durable.load(&self.models, wallet).await {
+                debug!(error = %e.message(), "A payment finds the trade store not loaded.");
+            }
+        })
+    }
+
+    fn settle(&self, wallet: &mut (dyn ProtocolWalletApi + Send)) -> Result<(), PaymentHeld> {
+        match self.durable.store_state(self.network) {
+            StoreState::NotKept => return Ok(()),
+            StoreState::Loading { failed: true } => return Err(PaymentHeld::StoreFailure),
+            StoreState::Loading { failed: false } => return Err(PaymentHeld::NotReady),
+            StoreState::Loaded => {}
+        }
+        // A restore that still recovers refuses every payment itself, with its own reason.
+        if wallet.is_recovering() {
+            return Ok(());
+        }
+        // Its writes wait for the disk.
+        blocking(|| self.durable.reconcile(&self.models, wallet));
+        // Cannot fail: a reconcile on a wallet that does not recover takes the steps, and a load
+        // arms them only while no store is set, which `Loaded` rules out.
+        debug_assert!(
+            !self.durable.reconcile_pending(),
+            "the coin steps ran before the payment"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DurableTrades {
     /// The data directory of the store; `None` keeps the trades in memory only.
@@ -191,6 +247,19 @@ impl DurableTrades {
 
     pub(crate) fn store(&self) -> Option<Arc<TradeStore>> {
         lock(&self.store).clone()
+    }
+
+    /// Whether the store is kept for a trade wallet on `network`, and loaded.
+    pub(crate) fn store_state(&self, network: Network) -> StoreState {
+        if self.dir.is_none() || !crate::server::trades_allowed_on(network) {
+            StoreState::NotKept
+        } else if self.store().is_some() {
+            StoreState::Loaded
+        } else {
+            StoreState::Loading {
+                failed: lock(&self.open_failure).is_some(),
+            }
+        }
     }
 
     /// Opens the store and reloads its trades into `models`, once, without the wallet: the trades
@@ -295,15 +364,16 @@ impl DurableTrades {
     }
 
     /// The coin steps of a restart, once per load, in `wallet`, which the caller holds: the coins
-    /// of queued CPFP children are locked again, the lost holds of live trades' Redirect reserves
-    /// taken again, the coins of the setups that the load aborted released (with the leftovers of
-    /// an earlier run's aborted rows if every row and entry loaded), and then, if every row and
-    /// entry loaded, every stray lock. Every use of the wallet by the trades runs it first
-    /// ([`Self::lock_reconciled`], the chain driver's wallet phase), so no coin of a live trade is
-    /// selected, locked or released before it. The steps read the outbox and the trades with the
-    /// wallet held, not as the load found them, since a sync may have queued a tx or released a
-    /// reserve meanwhile. A coin whose step fails is left to the next restart, and a release that
-    /// fails to [`Self::retry_releases`].
+    /// of queued CPFP children and our inputs of the served trades' Deposit Txs are locked again,
+    /// the lost holds of live trades' Redirect reserves taken again, the coins of the setups that
+    /// the load aborted released (with the leftovers of an earlier run's aborted rows if every row
+    /// and entry loaded), and then, if every row and entry loaded, every stray lock. Every use of
+    /// the wallet by the trades runs it first ([`Self::lock_reconciled`], the chain driver's wallet
+    /// phase), so no coin of a live trade is selected, locked or released before it. The steps read
+    /// the outbox and the trades with the wallet held, not as the load found them, since a sync may
+    /// have queued a tx or released a reserve meanwhile. A coin whose step fails is left to the
+    /// next restart, and a release that fails to [`Self::retry_releases`]. A wallet that still
+    /// recovers from a restore leaves the steps pending.
     ///
     /// Lock order: the caller holds the wallet and no trade model; the steps lock one trade model
     /// at a time, and the short mutex of the pending steps only to take them.
@@ -312,6 +382,11 @@ impl DurableTrades {
         models: &TradeModelMemoryStore,
         wallet: &mut dyn ProtocolWalletApi,
     ) {
+        // A restore that has not found its coins yet refuses to lock them, and would only find
+        // them unlocked: the steps wait for a use after its recovery.
+        if wallet.is_recovering() {
+            return;
+        }
         let Some(Reconciliation {
             store,
             leftovers,
@@ -320,7 +395,19 @@ impl DurableTrades {
         else {
             return;
         };
+        let exposed = trades_without_their_key(models, wallet);
+        if !exposed.is_empty() {
+            error!(
+                trade_ids = ?exposed,
+                "The wallet holds no trade key while trades are live, as after a restore from seed \
+                 words over a kept trade store, which is unsupported: a new address or a new \
+                 trade's key can take an index that a live trade uses, and a payout far past the \
+                 last used address is not seen. Nothing reserves their indices again: finish these \
+                 trades before handing out an address or starting a trade."
+            );
+        }
         lock_queued_child_coins(&self.queued(), wallet);
+        lock_deposit_inputs(models, wallet, self.engine.get().map(Arc::as_ref));
         restore_reserve_holds(models, wallet);
         // Every abort runs this first, so every pending release is of a setup that the load
         // aborted.
@@ -1183,15 +1270,125 @@ fn lock_queued_child_coins(queued: &[OutboxEntry], wallet: &mut dyn ProtocolWall
     }
 }
 
+/// The served trades past their setup and not closed, if the wallet holds no trade key
+/// ([`ProtocolWalletApi::holds_no_trade_key`]): each took a key of this wallet, so a wallet that
+/// holds none lost their reservations, as a restore from seed words does.
+fn trades_without_their_key(
+    models: &TradeModelMemoryStore,
+    wallet: &dyn ProtocolWalletApi,
+) -> Vec<String> {
+    if !wallet.holds_no_trade_key() {
+        return vec![];
+    }
+    let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
+    models
+        .iter()
+        .filter_map(|model| {
+            let model = model.lock().unwrap_or_else(PoisonError::into_inner);
+            (model.state() != TradeState::Init && !model.is_closed())
+                .then(|| model.trade_id().to_owned())
+        })
+        .collect()
+}
+
+/// Locks again our inputs of each served trade's Deposit Tx. A restore from seed words over a
+/// kept store loses every lock, and the wallet, which sees no mempool, takes the inputs of a
+/// Deposit Tx in no block for unspent: a payment or a new setup could select one and fail the
+/// trade. A setup's inputs are left to its release. An input that the wallet does not hold as a
+/// coin is spent already, by the Deposit Tx in a block or by a reclaim. A trade whose lock a
+/// panic poisoned is read anyway: its deposit inputs are set once, and locking them is the safe
+/// side, as the stray sweep then releases nothing. An input that is no coin of the wallet while
+/// `engine` shows its Deposit Tx able to confirm still ([`deposit_may_still_confirm`]) is warned
+/// of: an unsupported case, as an unconfirmed funding coin after a restore or an older wallet
+/// file, leaves it free once a sync finds it.
+fn lock_deposit_inputs(
+    models: &TradeModelMemoryStore,
+    wallet: &mut dyn ProtocolWalletApi,
+    engine: Option<&ChainEngine>,
+) {
+    let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
+    let mut coins = BTreeMap::new();
+    for model in &models {
+        let model = model.lock().unwrap_or_else(|poisoned| {
+            error!(
+                trade_id = poisoned.get_ref().trade_id(),
+                "A trade's lock is poisoned: its deposit inputs are locked again all the same."
+            );
+            poisoned.into_inner()
+        });
+        if model.state() == TradeState::Init {
+            continue;
+        }
+        match model.my_deposit_inputs() {
+            Ok(inputs) => {
+                coins.extend(
+                    inputs
+                        .into_iter()
+                        .map(|coin| (coin, model.trade_id().to_owned())),
+                );
+            }
+            Err(e) => {
+                warn!(trade_id = model.trade_id(), error = %e, "The deposit inputs of a trade are unreadable: none is locked again.");
+            }
+        }
+    }
+    for (coin, trade_id) in coins {
+        if wallet.is_utxo_locked(coin) {
+            continue;
+        }
+        match wallet.lock_utxo(coin) {
+            Ok(()) => info!(%coin, "Deposit input of a trade locked again."),
+            Err(WalletErrorKind::InvalidUTXO) if deposit_may_still_confirm(engine, &trade_id) => {
+                warn!(
+                    trade_id,
+                    %coin,
+                    "A deposit input of a trade is no coin of the wallet while its Deposit Tx is in \
+                     no block, so it is not locked again: a payment may select it once a sync finds \
+                     it, and replace the Deposit Tx."
+                );
+            }
+            Err(WalletErrorKind::InvalidUTXO) => {
+                debug!(%coin, "A deposit input of a trade is no coin of the wallet: spent already.");
+            }
+            Err(e) => warn!(%coin, error = %e, "A deposit input of a trade is not locked."),
+        }
+    }
+}
+
+/// Whether `engine` watches the trade and its latest status shows the Deposit Tx in no block
+/// and no other tx in a block spending one of its inputs, as a reclaim does; `false` before the
+/// trade's first status.
+fn deposit_may_still_confirm(engine: Option<&ChainEngine>, trade_id: &str) -> bool {
+    engine.is_some_and(|engine| {
+        engine.is_tracking(trade_id)
+            && engine
+                .subscribe(trade_id)
+                .borrow()
+                .as_ref()
+                .is_some_and(|status| {
+                    status.deposit.block_height.is_none()
+                        && status.spend(SpendClass::DepositConflicted).is_none()
+                })
+    })
+}
+
 /// Takes again each hold of a live trade's Redirect reserve (ADR-0003 D4 (e)) that the wallet
-/// lost. It only locks, so it waits for no other row or entry.
+/// lost. It only locks, so it waits for no other row or entry. A hold the wallet refuses leaves
+/// the coin locked at least, as the Redirect child spends its reserve by outpoint whether it is
+/// held or not; with no hold for the trade's release to end, the stray sweep of a later start
+/// ends that lock. A trade whose lock a panic poisoned is read anyway, as its reserve is set
+/// once.
 fn restore_reserve_holds(models: &TradeModelMemoryStore, wallet: &mut dyn ProtocolWalletApi) {
     let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
     let mut holds = vec![];
     for model in &models {
-        let Ok(model) = model.lock() else {
-            continue;
-        };
+        let model = model.lock().unwrap_or_else(|poisoned| {
+            error!(
+                trade_id = poisoned.get_ref().trade_id(),
+                "A trade's lock is poisoned: its Redirect reserve is held again all the same."
+            );
+            poisoned.into_inner()
+        });
         if !model.redirect_reserve_held() {
             continue;
         }
@@ -1204,8 +1401,20 @@ fn restore_reserve_holds(models: &TradeModelMemoryStore, wallet: &mut dyn Protoc
         }
     }
     for (trade_id, coin) in holds {
-        if let Err(e) = wallet.reserve_utxos(&trade_id, &[coin]) {
-            warn!(trade_id, %coin, error = %e, "The Redirect reserve of a trade is not held.");
+        let Err(e) = wallet.reserve_utxos(&trade_id, &[coin]) else {
+            continue;
+        };
+        match wallet.lock_utxo(coin) {
+            Ok(()) => {
+                warn!(trade_id, %coin, error = %e, "The Redirect reserve of a trade is not held: locked only.");
+            }
+            Err(lock_error) => warn!(
+                trade_id,
+                %coin,
+                error = %e,
+                lock_error = %lock_error,
+                "The Redirect reserve of a trade is neither held nor locked."
+            ),
         }
     }
 }
@@ -1219,8 +1428,12 @@ fn restore_reserve_holds(models: &TradeModelMemoryStore, wallet: &mut dyn Protoc
 /// its lock. The hold of a released trade is logged as the chain driver logs it, as the first
 /// sync after a restart may store the release before this sweep runs in its wallet work. A lock
 /// of any other kind must not be added without changing this sweep.
-/// It fails closed: if the inputs of one trade cannot be read, or an outbox entry did not load,
-/// its coins cannot be told from stray ones, so nothing is released.
+/// It fails closed: if the inputs of one trade cannot be read, the Redirect reserve of a holding
+/// trade can be read neither from its record nor from the wallet's hold, or an outbox entry did
+/// not load, its coins cannot be told from stray ones, so nothing is released. A trade whose
+/// reserve record cannot be read counts as holding, also one whose hold ended with its release,
+/// so such a trade stops the sweep at every start until its record is repaired or its row
+/// removed, and the coins of aborted setups stay locked until then.
 fn release_stray_coin_locks(
     models: &TradeModelMemoryStore,
     queued: &[OutboxEntry],
@@ -1236,18 +1449,34 @@ fn release_stray_coin_locks(
     // queued tx spends it, as the chain driver keeps such a hold.
     let mut holders = BTreeSet::new();
     let mut released = BTreeSet::new();
+    // Holders whose reserve cannot be read: the coin of such a hold is known only by the hold.
+    let mut unreadable = BTreeSet::new();
     let mut owned = spent_by_queue.clone();
     for model in &models {
         let inputs = match model.lock() {
             Ok(model) => {
-                let holds = match model.redirect_reserve() {
+                let reserve = model.redirect_reserve();
+                let holds = match &reserve {
                     Ok(reserve) => {
                         model.redirect_reserve_held()
-                            || reserve.is_some_and(|r| spent_by_queue.contains(&r.outpoint))
+                            || reserve
+                                .as_ref()
+                                .is_some_and(|r| spent_by_queue.contains(&r.outpoint))
                     }
                     Err(_) => true,
                 };
                 if holds {
+                    // Kept by its outpoint too, not only by the wallet's hold, which a restart
+                    // may have lost and failed to take again.
+                    match &reserve {
+                        Ok(Some(reserve)) => {
+                            owned.insert(reserve.outpoint);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            unreadable.insert(model.trade_id().to_owned());
+                        }
+                    }
                     holders.insert(model.trade_id().to_owned());
                 } else if model.redirect_reserve_released() {
                     released.insert(model.trade_id().to_owned());
@@ -1269,12 +1498,19 @@ fn release_stray_coin_locks(
             }
         }
     }
-    // A hold whose trade is gone (a setup the restart aborted) or released ends.
     let owners: BTreeSet<String> = wallet
         .reserved_utxos()
         .into_iter()
         .map(|(_, owner)| owner)
         .collect();
+    if let Some(trade_id) = unreadable.difference(&owners).next() {
+        error!(
+            trade_id,
+            "A trade's Redirect reserve record is unreadable and the wallet holds nothing for it: no stray coin lock is released until the record is repaired or the trade's row removed."
+        );
+        return;
+    }
+    // A hold whose trade is gone (a setup the restart aborted) or released ends.
     for owner in owners.difference(&holders) {
         match wallet.release_utxos(owner) {
             Ok(coins) => {
@@ -3253,6 +3489,533 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A store with the seller's committed trade of a set-up trade, and the seller's wallet with
+    /// the trade's deposit inputs unlocked, as a restore from seed words over the kept store
+    /// leaves them. The Deposit Tx is in no block, so it still spends them.
+    async fn store_with_lost_deposit_locks(
+        dir: &Path,
+        chain: &Arc<chain::mock::MockChain>,
+    ) -> Result<(StoreWallet, Vec<OutPoint>)> {
+        let mut trade = Trade::set_up(true)?;
+        let run = Run::new(dir, chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+            .await?;
+        run.durable.commit(&trade.seller.model)?;
+        let inputs = trade.seller.model.my_deposit_inputs()?;
+        let wallet = StoreWallet::new(std::mem::replace(
+            &mut trade.seller.wallet,
+            TestWallet::funded(9),
+        ));
+        {
+            let mut wallet = wallet.lock().await?;
+            assert_ne!(inputs, Vec::<OutPoint>::new());
+            for coin in &inputs {
+                assert!(wallet.is_utxo_locked(*coin), "the setup locked {coin}");
+                wallet.unlock_utxo(*coin)?;
+            }
+        }
+        Ok((wallet, inputs))
+    }
+
+    #[tokio::test]
+    async fn the_first_wallet_use_locks_again_the_deposit_inputs_of_a_live_trade() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (wallet, inputs) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        assert!(!run.durable.reconcile_pending());
+        let wallet = wallet.lock().await?;
+        for coin in &inputs {
+            assert!(wallet.is_utxo_locked(*coin), "{coin} is locked again");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_deposit_inputs_of_a_trade_whose_lock_is_poisoned_are_locked_again() -> Result<()> {
+        // A panic in a trade's handler poisons its lock. Its deposit inputs are set once and are
+        // still the trade's: left unlocked, a payment could select one and fail the trade.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (wallet, inputs) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+        let run = Run::new(dir.path(), &chain);
+        run.durable.load(&run.models, &wallet).await?;
+        let model = lock(&run.models)
+            .values()
+            .next()
+            .map(Arc::clone)
+            .expect("the reloaded trade");
+        let poisoned = std::thread::spawn(move || {
+            let _held = model.lock();
+            panic!("a trade handler panics");
+        })
+        .join();
+        assert!(poisoned.is_err());
+
+        let mut guard = wallet.lock().await?;
+        run.durable.reconcile(&run.models, &mut *guard);
+        for coin in &inputs {
+            assert!(guard.is_utxo_locked(*coin), "{coin} is locked again");
+        }
+        Ok(())
+    }
+
+    fn trade_coins(dir: Option<&Path>, network: Network) -> TradeCoins {
+        let durable = match dir {
+            Some(dir) => DurableTrades::in_dir(dir.to_path_buf(), Arc::default()),
+            None => DurableTrades::default(),
+        };
+        TradeCoins {
+            durable: Arc::new(durable),
+            models: Arc::default(),
+            network,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_payment_loads_the_store_and_runs_the_coin_steps_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (wallet, inputs) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+        let gate = trade_coins(Some(dir.path()), Network::Regtest);
+        assert_eq!(
+            gate.settle(&mut *wallet.lock().await?),
+            Err(PaymentHeld::NotReady),
+            "not loaded"
+        );
+
+        gate.prepare(&wallet).await;
+        assert!(gate.durable.reconcile_pending());
+        let mut guard = wallet.lock().await?;
+        assert_eq!(gate.settle(&mut *guard), Ok(()));
+
+        assert!(!gate.durable.reconcile_pending());
+        for coin in &inputs {
+            assert!(guard.is_utxo_locked(*coin), "{coin} is locked again");
+        }
+        Ok(())
+    }
+
+    /// The coin steps of a payment wait for the disk on a runtime of one thread too, as the
+    /// store's own writes do, rather than ask for a thread that runtime does not have.
+    #[tokio::test]
+    async fn a_payment_runs_the_coin_steps_on_a_runtime_of_one_thread() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (wallet, inputs) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+        let gate = trade_coins(Some(dir.path()), Network::Regtest);
+        gate.prepare(&wallet).await;
+        let mut guard = wallet.lock().await?;
+        assert_eq!(gate.settle(&mut *guard), Ok(()));
+        for coin in &inputs {
+            assert!(guard.is_utxo_locked(*coin), "{coin} is locked again");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_payment_on_a_recovering_wallet_leaves_the_coin_steps_pending() -> Result<()> {
+        // A restore that still recovers refuses the payment itself, with its own reason, and
+        // would only find the coins unlocked: the gate lets it through to that refusal and the
+        // coin steps wait for a use after the recovery.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (wallet, inputs) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+        let gate = trade_coins(Some(dir.path()), Network::Regtest);
+        gate.prepare(&wallet).await;
+        wallet.test_wallet().await.recovering = true;
+
+        let guard = &mut *wallet.lock().await?;
+        assert_eq!(gate.settle(guard), Ok(()));
+        assert!(
+            gate.durable.reconcile_pending(),
+            "left to a use after the recovery"
+        );
+        for coin in &inputs {
+            assert!(!guard.is_utxo_locked(*coin), "{coin} is not locked yet");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_payment_waits_for_no_store_where_none_is_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut mainnet = StoreWallet::new(TestWallet::funded(9));
+        mainnet.network = Network::Bitcoin;
+        for (gate, wallet) in [
+            (
+                trade_coins(None, Network::Regtest),
+                StoreWallet::new(TestWallet::funded(9)),
+            ),
+            (trade_coins(Some(dir.path()), Network::Bitcoin), mainnet),
+        ] {
+            gate.prepare(&wallet).await;
+            assert_eq!(gate.durable.store_state(gate.network), StoreState::NotKept);
+            assert_eq!(gate.settle(&mut *wallet.lock().await?), Ok(()));
+        }
+        assert!(
+            !dir.path().join(crate::trade_store::STORE_FILE).exists(),
+            "no store is made"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_payment_is_refused_while_the_store_does_not_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join(crate::trade_store::STORE_FILE),
+            [0x55; 4096],
+        )?;
+        let wallet = StoreWallet::new(TestWallet::funded(9));
+        let gate = trade_coins(Some(dir.path()), Network::Regtest);
+
+        gate.prepare(&wallet).await;
+
+        assert_eq!(
+            gate.durable.store_state(Network::Regtest),
+            StoreState::Loading { failed: true }
+        );
+        assert_eq!(
+            gate.settle(&mut *wallet.lock().await?),
+            Err(PaymentHeld::StoreFailure)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_payment_after_a_failed_load_goes_through_once_the_store_opens() -> Result<()> {
+        // The refusal of a store that did not open is retryable: the next payment loads again.
+        let dir = tempfile::tempdir()?;
+        let store = dir.path().join(crate::trade_store::STORE_FILE);
+        std::fs::write(&store, [0x55; 4096])?;
+        let wallet = StoreWallet::new(TestWallet::funded(9));
+        let gate = trade_coins(Some(dir.path()), Network::Regtest);
+        gate.prepare(&wallet).await;
+        assert_eq!(
+            gate.settle(&mut *wallet.lock().await?),
+            Err(PaymentHeld::StoreFailure)
+        );
+
+        std::fs::remove_file(&store)?;
+        gate.prepare(&wallet).await;
+
+        assert_eq!(
+            gate.durable.store_state(Network::Regtest),
+            StoreState::Loaded
+        );
+        assert_eq!(gate.settle(&mut *wallet.lock().await?), Ok(()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_coin_steps_wait_until_a_restore_has_found_its_coins() -> Result<()> {
+        // A restore that still recovers does not know the coins it will find, and refuses to lock
+        // them: a lock taken then would be lost, and the coin selectable once found.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (wallet, inputs) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+        wallet.test_wallet().await.recovering = true;
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        assert!(
+            run.durable.reconcile_pending(),
+            "left to a use after the recovery"
+        );
+
+        wallet.test_wallet().await.recovering = false;
+        let mut guard = wallet.lock().await?;
+        run.durable.reconcile(&run.models, &mut *guard);
+        assert!(!run.durable.reconcile_pending());
+        for coin in &inputs {
+            assert!(guard.is_utxo_locked(*coin), "{coin} is locked again");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_holds_no_trade_key_is_logged_with_its_live_trades() -> Result<()> {
+        // The seed words carry no reservation of a trade's key or addresses, so a new address
+        // or trade key can take an index a live trade uses. Nothing reserves them again yet, so
+        // the run says so.
+        use crate::protocol::trade_tests::CapturedLog;
+
+        let log = CapturedLog::global();
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (wallet, _) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+        wallet.test_wallet().await.holds_no_trade_key = true;
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+
+        let id = lock(&run.models)
+            .keys()
+            .next()
+            .cloned()
+            .expect("the reloaded trade");
+        let fields = format!("trade_ids=[{id:?}]\nlevel=ERROR\n");
+        let logged = log.contents().split("message=").any(|event| {
+            event.starts_with("The wallet holds no trade key while trades are live")
+                && event.contains(&fields)
+        });
+        assert!(logged, "{fields}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deposit_input_unknown_while_its_deposit_is_in_no_block_is_warned_of() -> Result<()> {
+        // A wallet that does not know an input of a Deposit Tx in no block cannot lock it, and a
+        // payment may then replace the Deposit Tx: the log says so above debug.
+        use crate::protocol::trade_tests::CapturedLog;
+
+        let log = CapturedLog::global();
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (_, inputs) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+        let run = Run::new(dir.path(), &chain);
+        let mut test_wallet = TestWallet::funded(9);
+        test_wallet.refuses_unknown_coins = true;
+        let wallet = StoreWallet::new(test_wallet);
+        run.durable.load(&run.models, &wallet).await?;
+        run.engine.sync(&NoKeys).await?;
+        let id = lock(&run.models)
+            .keys()
+            .next()
+            .cloned()
+            .expect("the reloaded trade");
+        assert!(deposit_may_still_confirm(Some(&run.engine), &id));
+
+        let mut guard = wallet.lock().await?;
+        run.durable.reconcile(&run.models, &mut *guard);
+
+        let contents = log.contents();
+        for coin in &inputs {
+            assert!(!guard.is_utxo_locked(*coin));
+            let fields = format!("trade_id={id:?}\ncoin={coin}\nlevel=WARN\n");
+            let warned = contents.split("message=").any(|event| {
+                event.starts_with("A deposit input of a trade is no coin of the wallet while")
+                    && event.contains(&fields)
+            });
+            assert!(warned, "{fields}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deposit_counts_as_in_no_block_only_once_the_engine_shows_it() -> Result<()> {
+        // A confirmed deposit spent its inputs, and a trade with no status yet may be one whose
+        // inputs a confirmed deposit spent: neither is warned of at every restart.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let mut trade = Trade::set_up(true)?;
+        let deposit = crate::protocol::trade_tests::deposit_of(&trade)?;
+        let id = trade.seller.model.trade_id().to_owned();
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+            .await?;
+        run.durable.commit(&trade.seller.model)?;
+        drop(run);
+        let run = Run::new(dir.path(), &chain);
+        let wallet = StoreWallet::new(std::mem::replace(
+            &mut trade.seller.wallet,
+            TestWallet::funded(9),
+        ));
+        run.durable.load(&run.models, &wallet).await?;
+        assert!(!deposit_may_still_confirm(None, &id), "no engine");
+        assert!(!deposit_may_still_confirm(
+            Some(&run.engine),
+            "another trade"
+        ));
+        assert!(
+            !deposit_may_still_confirm(Some(&run.engine), &id),
+            "no status yet"
+        );
+        run.engine.sync(&NoKeys).await?;
+        assert!(deposit_may_still_confirm(Some(&run.engine), &id));
+        chain.mine_with(vec![deposit]);
+        run.engine.sync(&NoKeys).await?;
+        assert!(
+            !deposit_may_still_confirm(Some(&run.engine), &id),
+            "in a block"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deposit_whose_input_a_mined_conflict_spent_is_not_warned_of() -> Result<()> {
+        // A reclaimed trade stays in no block for good, but its inputs are spent: the wallet
+        // does not know them, rightly, and nothing can select them.
+        use bdk_wallet::bitcoin::{ScriptBuf, TxIn, TxOut, absolute, transaction};
+
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (_, inputs) = Box::pin(store_with_lost_deposit_locks(dir.path(), &chain)).await?;
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .load(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+            .await?;
+        let id = lock(&run.models)
+            .keys()
+            .next()
+            .cloned()
+            .expect("the reloaded trade");
+        let conflict = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: inputs[0],
+                ..TxIn::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        chain.mine_with(vec![conflict]);
+        run.engine.sync(&NoKeys).await?;
+        let status = run
+            .engine
+            .subscribe(&id)
+            .borrow()
+            .clone()
+            .expect("a status");
+        assert_eq!(status.deposit.block_height, None);
+        assert!(!deposit_may_still_confirm(Some(&run.engine), &id));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wallet_without_trade_keys_exposes_only_the_live_trades() -> Result<()> {
+        // A closed trade needs no index any more, and a wallet that holds its trade keys
+        // exposes none.
+        let live = Trade::set_up(true)?.seller.model;
+        let live_id = live.trade_id().to_owned();
+        let mut closing = Trade::set_up(false)?;
+        closing.release_swap_partial_signature()?;
+        let seller = &mut closing.seller.model;
+        seller.compute_signed_swap_tx()?;
+        seller.set_seller_ready_to_release()?;
+        let share = *seller.my_private_key_share_for_peer_output()?;
+        Trade::close_with(&mut closing.buyer, share)?;
+        assert!(closing.buyer.model.is_closed());
+        let models = TradeModelMemoryStore::default();
+        assert!(models.add_trade_model(live));
+        assert!(models.add_trade_model(closing.buyer.model));
+
+        let mut wallet = TestWallet::funded(9);
+        assert_eq!(
+            trades_without_their_key(&models, &wallet),
+            Vec::<String>::new()
+        );
+        wallet.holds_no_trade_key = true;
+        assert_eq!(trades_without_their_key(&models, &wallet), vec![live_id]);
+        Ok(())
+    }
+
+    /// A kept store with a live seller whose Redirect reserve is held, and the seller's wallet
+    /// with that hold and its lock lost, as after a restore from seed words. The reserve is an
+    /// output of the Deposit Tx, a coin once the wallet sees it in a block.
+    async fn store_with_lost_reserve_hold(
+        dir: &Path,
+        chain: &Arc<chain::mock::MockChain>,
+    ) -> Result<(TestWallet, OutPoint, String)> {
+        let mut trade = Trade::set_up_with_reserves(true, 1)?;
+        let trade_id = trade.seller.model.trade_id().to_owned();
+        let reserve = trade.seller.model.redirect_reserve()?.expect("a reserve");
+        assert!(trade.seller.model.redirect_reserve_held());
+        let run = Run::new(dir, chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+            .await?;
+        run.durable.commit(&trade.seller.model)?;
+        drop(run);
+        let deposit = crate::protocol::trade_tests::deposit_of(&trade)?;
+        let mut test_wallet = std::mem::replace(&mut trade.seller.wallet, TestWallet::funded(9));
+        test_wallet.learn_confirmed(&deposit)?;
+        assert_eq!(
+            test_wallet.release_utxos(&trade_id)?,
+            vec![reserve.outpoint]
+        );
+        assert!(!test_wallet.is_utxo_locked(reserve.outpoint));
+        Ok((test_wallet, reserve.outpoint, trade_id))
+    }
+
+    #[tokio::test]
+    async fn a_held_reserve_whose_hold_is_not_taken_again_keeps_its_lock() -> Result<()> {
+        // The hold of a live trade's Redirect reserve is lost and the wallet refuses to take it
+        // again: the coin is still the trade's, so the stray sweep keeps its lock.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (mut test_wallet, reserve, _) =
+            Box::pin(store_with_lost_reserve_hold(dir.path(), &chain)).await?;
+        test_wallet.lock_utxo(reserve)?;
+        assert!(test_wallet.list_locked_utxos().contains(&reserve));
+        test_wallet.refuses_holds = true;
+        let wallet = StoreWallet::new(test_wallet);
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+
+        assert!(!run.durable.reconcile_pending());
+        assert!(wallet.lock().await?.is_utxo_locked(reserve));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reserve_whose_hold_is_refused_after_a_restore_is_locked() -> Result<()> {
+        // A restore lost the hold and its lock; the wallet refuses the hold again. The Redirect
+        // child spends its reserve by outpoint, so a lock alone keeps it from a payment.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (mut test_wallet, reserve, _) =
+            Box::pin(store_with_lost_reserve_hold(dir.path(), &chain)).await?;
+        test_wallet.refuses_holds = true;
+        let wallet = StoreWallet::new(test_wallet);
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+
+        assert!(!run.durable.reconcile_pending());
+        assert!(wallet.lock().await?.is_utxo_locked(reserve));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_reserve_of_a_trade_whose_lock_is_poisoned_is_held_again() -> Result<()> {
+        // A panic in a trade's handler poisons its lock. Its reserve is set once and still the
+        // trade's: left free, a payment could select it.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let (test_wallet, reserve, trade_id) =
+            Box::pin(store_with_lost_reserve_hold(dir.path(), &chain)).await?;
+        let wallet = StoreWallet::new(test_wallet);
+        let run = Run::new(dir.path(), &chain);
+        run.durable.load(&run.models, &wallet).await?;
+        let model = lock(&run.models)
+            .values()
+            .next()
+            .map(Arc::clone)
+            .expect("the reloaded trade");
+        let poisoned = std::thread::spawn(move || {
+            let _held = model.lock();
+            panic!("a trade handler panics");
+        })
+        .join();
+        assert!(poisoned.is_err());
+
+        let mut guard = wallet.lock().await?;
+        run.durable.reconcile(&run.models, &mut *guard);
+        assert_eq!(guard.reserved_utxos(), vec![(reserve, trade_id)]);
+        assert!(guard.is_utxo_locked(reserve));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_coin_of_an_aborted_setup_that_another_trade_holds_is_not_released() -> Result<()> {
         // A setup took the reserve of a live trade while the wallet had lost the hold. The hold is
@@ -3561,6 +4324,79 @@ pub(crate) mod tests {
         let wallet = wallet.test_wallet().await;
         assert_eq!(wallet.reserved_utxos(), hold, "the hold stays");
         assert!(wallet.is_utxo_locked(reserve), "and the coin's lock");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_lost_the_hold_of_a_reserve_it_cannot_read_releases_no_lock()
+    -> Result<()> {
+        // A live trade's reserve record is unreadable and the wallet lost the hold of the reserve,
+        // as a crash or a restore loses it, with its lock kept: the coin of the hold cannot be
+        // told from a stray lock, so the sweep releases nothing (fail closed).
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let mut trade = Trade::set_up_with_reserves(true, 1)?;
+        let model = &mut trade.buyer.model;
+        let id = model.trade_id().to_owned();
+        let reserve = model.redirect_reserve()?.expect("a reserve").outpoint;
+        let deposit = model.deposit_psbt()?.unsigned_tx.clone();
+        model.mismatch_buyers_redirect_reserve_for_test();
+        assert!(model.redirect_reserve().is_err(), "unreadable");
+        let mut test_wallet = std::mem::replace(&mut trade.buyer.wallet, TestWallet::funded(9));
+        test_wallet.learn_confirmed(&deposit)?;
+        assert_eq!(test_wallet.release_utxos(&id)?, vec![reserve]);
+        test_wallet.lock_utxo(reserve)?;
+        assert!(test_wallet.list_locked_utxos().contains(&reserve));
+        let unowned = test_wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+        test_wallet.lock_utxo(unowned)?;
+        let wallet = StoreWallet::new(test_wallet);
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+            .await?;
+        run.durable.commit(&trade.buyer.model)?;
+        drop(run);
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        let wallet = wallet.test_wallet().await;
+        assert!(wallet.is_utxo_locked(reserve), "the reserve keeps its lock");
+        assert!(wallet.is_utxo_locked(unowned), "no stray lock is released");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_released_trade_whose_reserve_cannot_be_read_keeps_stray_locks() -> Result<()> {
+        // The hold ended with the trade's release, and the record no longer tells its reserve:
+        // the trade counts as holding, its hold cannot be found, so the sweep releases nothing.
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let mut trade = Trade::set_up_with_reserves(true, 1)?;
+        let model = &mut trade.buyer.model;
+        let id = model.trade_id().to_owned();
+        assert!(model.release_redirect_reserve());
+        model.mismatch_buyers_redirect_reserve_for_test();
+        assert!(model.redirect_reserve().is_err(), "unreadable");
+        let mut test_wallet = std::mem::replace(&mut trade.buyer.wallet, TestWallet::funded(9));
+        test_wallet.release_utxos(&id)?;
+        assert_eq!(test_wallet.reserved_utxos(), vec![]);
+        let unowned = test_wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+        test_wallet.lock_utxo(unowned)?;
+        let wallet = StoreWallet::new(test_wallet);
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(9)))
+            .await?;
+        run.durable.commit(&trade.buyer.model)?;
+        drop(run);
+
+        let run = Run::new(dir.path(), &chain);
+        run.durable.open(&run.models, &wallet).await?;
+        assert!(!run.durable.reconcile_pending());
+        assert!(
+            wallet.test_wallet().await.is_utxo_locked(unowned),
+            "no stray lock is released"
+        );
         Ok(())
     }
 

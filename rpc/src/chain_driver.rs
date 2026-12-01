@@ -29,7 +29,7 @@ use wallet::protocol_wallet_api::ProtocolWalletApi;
 use crate::chain_engine::{
     ChainEngine, OutboxEntry, SendOutcome, SpendStatus, TradeChainStatus, TradeOracle,
 };
-use crate::durable_trades::DurableTrades;
+use crate::durable_trades::{DurableTrades, StoreState};
 use crate::fee_estimate::FeeEstimator;
 use crate::protocol::{
     PeerWarningTxResponse, ProtocolErrorKind, TradeModel, TradeModelMemoryStore,
@@ -119,6 +119,12 @@ struct Memory {
     /// failed; a sync with none leaves it. A wait that runs out gives up its place in the
     /// wallet's queue, so nothing bounds this streak.
     missed_wallet_syncs: u32,
+    /// Run once when a sync reaches its wallet phase, for a test that changes the world there.
+    #[cfg(test)]
+    at_wallet_phase: Option<Box<dyn FnOnce() + Send>>,
+    /// Run once before a sync sends what its wallet work left, as `at_wallet_phase`.
+    #[cfg(test)]
+    before_sends: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl DriverMemory {
@@ -136,6 +142,18 @@ impl DriverMemory {
     #[cfg(test)]
     pub(crate) fn missed_wallet_syncs(&self) -> u32 {
         self.lock().missed_wallet_syncs
+    }
+
+    /// Runs `hook` once, when the next sync reaches its wallet phase.
+    #[cfg(test)]
+    pub(crate) fn at_wallet_phase(&self, hook: impl FnOnce() + Send + 'static) {
+        self.lock().at_wallet_phase = Some(Box::new(hook));
+    }
+
+    /// Runs `hook` once, before the next sync sends what its wallet work left.
+    #[cfg(test)]
+    pub(crate) fn before_sends(&self, hook: impl FnOnce() + Send + 'static) {
+        self.lock().before_sends = Some(Box::new(hook));
     }
 }
 
@@ -328,7 +346,7 @@ impl ChainDriver {
         // The trade's wallet work, in this order after its key import, each step only if its
         // checks that need no wallet call for it.
         if let Some(reclaim) = reclaim {
-            self.on_reclaim(trade_id, reclaim, work).await;
+            self.on_reclaim(trade_id, reclaim, work);
         }
         let has_wallet = self.trade_wallet.is_some();
         if has_wallet && reserve_released && !self.memory.lock().reserve_released.contains(trade_id)
@@ -376,20 +394,84 @@ impl ChainDriver {
     /// order they were found. It waits at most [`DRIVER_WALLET_WAIT`] for any wallet work,
     /// housekeeping or the coin steps alone included, since only a waiter keeps its place in the
     /// wallet's queue against a wallet held briefly at each sync; a wallet that stays busy or
-    /// fails leaves every step to the next sync. What the steps built goes out once the wallet is
-    /// free again, as no broadcast holds it (ADR-0005 D8).
+    /// fails leaves every step to the next sync, and so does a trade store that is kept and not
+    /// loaded. What the steps built goes out once the wallet is free again, as no broadcast holds
+    /// it (ADR-0005 D8).
     async fn wallet_phase(&self, dropped: BTreeSet<OutPoint>, work: Vec<(String, WalletWork)>) {
         let Some(trade_wallet) = &self.trade_wallet else {
             return;
         };
+        #[cfg(test)]
+        {
+            let hook = self.memory.lock().at_wallet_phase.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let reconcile = self.durable.reconcile_pending();
         if dropped.is_empty() && work.is_empty() && !reconcile {
             return;
         }
-        let wait = self.memory.lock().wallet_wait.unwrap_or(DRIVER_WALLET_WAIT);
         let steps = work.len() + usize::from(!dropped.is_empty()) + usize::from(reconcile);
+        // A store that is kept and not loaded, as after a load that failed, leaves the coin steps
+        // of the start unknown, so no coin is selected, locked or released for a trade before a
+        // load: the work waits for a later sync, as behind a busy wallet. A load is never undone,
+        // so one found here holds under the wallet too.
+        let loaded = !matches!(
+            self.durable.store_state(trade_wallet.network()),
+            StoreState::Loading { .. }
+        );
+        let outgoing = if loaded {
+            // Read here rather than when a trade is acted on, so that a slow read holds up no
+            // later trade's sends, and before the wallet is taken, so that it never holds the
+            // wallet. Once per sync, for every reclaim.
+            let reclaims = work
+                .iter()
+                .any(|(_, step)| matches!(step, WalletWork::Reclaim { .. }));
+            let market = if reclaims {
+                self.market().await
+            } else {
+                Market::default()
+            };
+            self.wallet_work(&**trade_wallet, dropped, work, steps, market)
+                .await
+        } else {
+            debug!(
+                steps,
+                "The trade store is not loaded: the wallet work of the sync waits for a load."
+            );
+            work.into_iter()
+                .filter_map(|(trade_id, step)| self.without_wallet(&trade_id, step))
+                .collect()
+        };
+        #[cfg(test)]
+        {
+            let hook = self.memory.lock().before_sends.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        for out in outgoing {
+            match out {
+                Outgoing::Tx(trade_id, next) => self.send(&trade_id, *next).await,
+                Outgoing::Reclaim(trade_id, built) => self.send_reclaim(&trade_id, built).await,
+            }
+        }
+    }
+
+    /// The wallet work of [`Self::wallet_phase`] with the wallet, if it gets it in time, and what
+    /// it leaves to send.
+    async fn wallet_work(
+        &self,
+        trade_wallet: &dyn TradeWallet,
+        dropped: BTreeSet<OutPoint>,
+        work: Vec<(String, WalletWork)>,
+        steps: usize,
+        market: Market,
+    ) -> Vec<Outgoing> {
+        let wait = self.memory.lock().wallet_wait.unwrap_or(DRIVER_WALLET_WAIT);
         let started = Instant::now();
-        let outgoing: Vec<Outgoing> = match time::timeout(wait, trade_wallet.lock()).await {
+        match time::timeout(wait, trade_wallet.lock()).await {
             Ok(Ok(mut wallet)) => {
                 let missed = mem::take(&mut self.memory.lock().missed_wallet_syncs);
                 if missed > 0 {
@@ -403,7 +485,9 @@ impl ChainDriver {
                 self.release_dropped_child_coins(&dropped, &mut *wallet);
                 let outgoing = work
                     .into_iter()
-                    .filter_map(|(trade_id, step)| self.wallet_step(&trade_id, step, &mut *wallet))
+                    .filter_map(|(trade_id, step)| {
+                        self.wallet_step(&trade_id, step, market, &mut *wallet)
+                    })
                     .collect();
                 drop(wallet);
                 let held_ms = holds.elapsed().as_millis();
@@ -431,20 +515,16 @@ impl ChainDriver {
                     .filter_map(|(trade_id, step)| self.without_wallet(&trade_id, step))
                     .collect()
             }
-        };
-        for out in outgoing {
-            match out {
-                Outgoing::Tx(trade_id, next) => self.send(&trade_id, *next).await,
-                Outgoing::Reclaim(trade_id, built) => self.send_reclaim(&trade_id, built).await,
-            }
         }
     }
 
-    /// One step of the wallet phase, with the wallet held; what it leaves to send.
+    /// One step of the wallet phase, with the wallet held; what it leaves to send. A reclaim
+    /// pays the rate of `market`.
     fn wallet_step(
         &self,
         trade_id: &str,
         step: WalletWork,
+        market: Market,
         wallet: &mut (dyn ProtocolWalletApi + Send),
     ) -> Option<Outgoing> {
         match step {
@@ -452,8 +532,8 @@ impl ChainDriver {
                 self.close_on_swap(trade_id, &swap_tx, block, wallet);
                 None
             }
-            WalletWork::Reclaim { due, rate } => self
-                .build_reclaim(trade_id, &due, rate, wallet)
+            WalletWork::Reclaim { due } => self
+                .build_reclaim(trade_id, due, market, wallet)
                 .map(|built| Outgoing::Reclaim(trade_id.to_owned(), built)),
             WalletWork::ReleaseHold => {
                 self.release_reserve_hold(trade_id, wallet);
@@ -1534,11 +1614,8 @@ enum WalletWork {
         swap_tx: Arc<Transaction>,
         block: BlockHash,
     },
-    /// The reclaim of a timed-out deposit, at the rate of the market read when it was found.
-    Reclaim {
-        due: timeouts::DueReclaim,
-        rate: FeeRate,
-    },
+    /// The reclaim of a timed-out deposit, at the rate of the market the wallet phase reads.
+    Reclaim { due: timeouts::DueReclaim },
     /// The end of the wallet's hold of a released Redirect reserve.
     ReleaseHold,
     /// The wallet's forgetting of our dead Custom Payout Tx, which `winner` beat.

@@ -77,6 +77,14 @@ pub(crate) struct TestWallet {
     pub(crate) spoils_signatures: bool,
     /// Fails `unlock_utxo`, as a wallet whose database refuses the write.
     pub(crate) refuses_unlocks: bool,
+    /// Answers `is_recovering` as a restore that has not found its coins yet.
+    pub(crate) recovering: bool,
+    /// Refuses to lock an outpoint that is no coin of the wallet, as `BMPWallet` does.
+    pub(crate) refuses_unknown_coins: bool,
+    /// Answers `holds_no_trade_key` as a restore that took no trade key yet.
+    pub(crate) holds_no_trade_key: bool,
+    /// How many reclaims `build_reclaim_tx` built.
+    pub(super) reclaims_built: u32,
 }
 
 impl TestWallet {
@@ -162,6 +170,10 @@ impl TestWallet {
             refuses_signing: false,
             spoils_signatures: false,
             refuses_unlocks: false,
+            recovering: false,
+            refuses_unknown_coins: false,
+            holds_no_trade_key: false,
+            reclaims_built: 0,
         })
     }
 }
@@ -228,6 +240,10 @@ impl ProtocolWalletApi for TestWallet {
     }
 
     fn lock_utxo(&mut self, utxo: OutPoint) -> wallet::error::Result<()> {
+        // As `BMPWallet`, when asked to: an outpoint that is no coin of the wallet is refused.
+        if self.refuses_unknown_coins && self.wallet.get_utxo(utxo).is_none() {
+            return Err(wallet::error::WalletErrorKind::InvalidUTXO);
+        }
         self.wallet.lock_utxo(utxo)
     }
 
@@ -246,6 +262,14 @@ impl ProtocolWalletApi for TestWallet {
 
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.wallet.is_utxo_locked(utxo)
+    }
+
+    fn is_recovering(&self) -> bool {
+        self.recovering
+    }
+
+    fn holds_no_trade_key(&self) -> bool {
+        self.holds_no_trade_key
     }
 
     fn reserve_utxos(&mut self, owner: &str, outpoints: &[OutPoint]) -> wallet::error::Result<()> {
@@ -294,7 +318,9 @@ impl ProtocolWalletApi for TestWallet {
         coins: &[OutPoint],
         fee_rate: FeeRate,
     ) -> wallet::error::Result<Transaction> {
-        self.wallet.build_reclaim_tx(coins, fee_rate)
+        let reclaim = self.wallet.build_reclaim_tx(coins, fee_rate)?;
+        self.reclaims_built += 1;
+        Ok(reclaim)
     }
 }
 
@@ -6493,6 +6519,65 @@ fn deposit_coin_value(model: &TradeModel, coin: OutPoint) -> Result<Amount> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sync_whose_trade_store_did_not_load_takes_the_wallet_for_no_trade_step() -> Result<()> {
+    // The trade is served, but the store did not load, so the coin steps of the start are not
+    // known: its due reclaim waits for a sync after a load, without the wallet.
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join(crate::trade_store::STORE_FILE),
+        [0x55; 4096],
+    )?;
+    let trade = Trade::set_up(false)?;
+    let d = driven_with(trade.seller, None, 0, Some(dir.path()))?;
+    let start = d.chain.tip().height;
+    lock_model(&d).set_deposit_clock_for_test(Some(start));
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    d.driver.tick(&mut 0).await;
+    assert!(d.driver.durable.store().is_none(), "not loaded");
+    assert_eq!(
+        d.wallet.locks.load(Ordering::SeqCst),
+        0,
+        "the wallet is not taken"
+    );
+    assert!(sent_txids(&d.chain).is_empty(), "no reclaim");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaim_held_back_for_a_store_that_did_not_load_goes_out_after_the_load() -> Result<()> {
+    // The work that waited for a load is derived again from the chain and the model at the next
+    // sync, so once the store loads, the coin steps run and the due reclaim goes out.
+    let dir = tempfile::tempdir()?;
+    let store = dir.path().join(crate::trade_store::STORE_FILE);
+    std::fs::write(&store, [0x55; 4096])?;
+    let trade = Trade::set_up(false)?;
+    let d = driven_with(trade.seller, None, 0, Some(dir.path()))?;
+    let coins = lock_model(&d).my_deposit_inputs()?;
+    let start = d.chain.tip().height;
+    lock_model(&d).set_deposit_clock_for_test(Some(start));
+    d.chain.mine_blocks(3);
+    d.driver.tick(&mut 0).await;
+    assert!(sent_txids(&d.chain).is_empty(), "held back");
+
+    std::fs::remove_file(&store)?;
+    d.driver.tick(&mut 0).await;
+    assert!(d.driver.durable.store().is_some(), "loaded");
+    let submissions = d.chain.submissions();
+    let [submission] = submissions.as_slice() else {
+        anyhow::bail!("one reclaim, got {submissions:?}");
+    };
+    let spent: Vec<OutPoint> = submission
+        .main_tx()
+        .input
+        .iter()
+        .map(|i| i.previous_output)
+        .collect();
+    assert_eq!(spent, coins, "our deposit inputs");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_deposit_in_no_block_by_the_timeout_has_our_locked_inputs_reclaimed_once() -> Result<()> {
     // ADR-0005 D7, regtest timeout 3 blocks: from the deadline the reclaim spends exactly our
     // deposit inputs, which stay locked throughout, at the Deposit Tx's fee plus the increment on
@@ -6551,6 +6636,125 @@ async fn a_deposit_in_no_block_by_the_timeout_has_our_locked_inputs_reclaimed_on
     d.driver.tick(&mut 0).await;
     assert_eq!(sent_txids(&d.chain), vec![reclaim.compute_txid()]);
     assert_eq!(lock_model(&d).state(), TradeState::Deposit);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaim_pays_the_market_read_once_the_sync_reaches_its_wallet_work() -> Result<()> {
+    // Read there, not while the sync acts on each trade, so that a slow read holds up no later
+    // trade's sends: a relay floor that rises in between is the one the reclaim pays.
+    let (d, _, _) = unpublished_deposit_maker(0)?;
+    let coins = lock_model(&d).my_deposit_inputs()?;
+    let value = {
+        let model = lock_model(&d);
+        coins
+            .iter()
+            .map(|c| deposit_coin_value(&model, *c))
+            .sum::<Result<Amount>>()?
+    };
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(3);
+    let floor = times_fee_rate(5);
+    let chain = Arc::clone(&d.chain);
+    d.driver
+        .memory
+        .at_wallet_phase(move || chain.set_relay_floor(Some(floor)));
+    d.driver.tick(&mut 0).await;
+    let submissions = d.chain.submissions();
+    let [submission] = submissions.as_slice() else {
+        anyhow::bail!("one reclaim, got {submissions:?}");
+    };
+    let paid = rate_paid(submission.main_tx(), value);
+    assert!(paid >= floor, "{paid} below the floor {floor}");
+    Ok(())
+}
+
+/// The broadcaster of a mock chain that records, for each read of its relay floor, whether the
+/// trade wallet was free at that moment.
+struct FloorReads {
+    chain: Arc<chain::mock::MockChain>,
+    wallet: Arc<DriverWallet>,
+    reads: std::sync::Mutex<Vec<bool>>,
+}
+
+impl chain::observe::Broadcaster for FloorReads {
+    fn submit<'a>(
+        &'a self,
+        submission: &'a chain::observe::Submission,
+    ) -> futures_util::future::BoxFuture<'a, chain::observe::BroadcastOutcome> {
+        chain::observe::Broadcaster::submit(&*self.chain, submission)
+    }
+
+    fn supports_packages(&self) -> bool {
+        chain::observe::Broadcaster::supports_packages(&*self.chain)
+    }
+
+    fn relay_floor(&self) -> futures_util::future::BoxFuture<'_, Option<FeeRate>> {
+        let free = self.wallet.wallet.try_lock().is_ok();
+        self.reads.lock().expect("not poisoned").push(free);
+        chain::observe::Broadcaster::relay_floor(&*self.chain)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_due_reclaims_read_the_market_once_with_the_wallet_free() -> Result<()> {
+    // A read under the wallet would hold it across the estimator's timeout and the relay floor
+    // call, and a read per reclaim would pay that for each: one read before the wallet is taken
+    // serves every reclaim of the sync. Both sellers funded from the same test wallet, so this
+    // wallet builds both reclaims.
+    let (mut d, _, start) = unpublished_deposit_maker(0)?;
+    let floor_reads = Arc::new(FloorReads {
+        chain: Arc::clone(&d.chain),
+        wallet: Arc::clone(&d.wallet),
+        reads: std::sync::Mutex::default(),
+    });
+    let engine = Arc::new(crate::chain_engine::ChainEngine::new(
+        Arc::clone(&d.chain) as _,
+        Arc::clone(&floor_reads) as _,
+        Arc::new(crate::chain_engine::MemoryOutbox::default()),
+        start,
+    ));
+    engine.track(&d.trade_id, lock_model(&d).tracked_trade(start)?);
+    let mut other = Trade::set_up(true)?.seller.model;
+    other.set_deposit_clock_for_test(Some(start));
+    engine.track(other.trade_id(), other.tracked_trade(start)?);
+    {
+        use crate::protocol::TradeModelStore as _;
+        assert!(d.driver.trade_models.add_trade_model(other));
+    }
+    d.driver.engine = engine;
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(3);
+    floor_reads.reads.lock().expect("not poisoned").clear();
+
+    d.driver.tick(&mut 0).await;
+
+    assert_eq!(
+        *floor_reads.reads.lock().expect("not poisoned"),
+        [true],
+        "one read in the sync, with the wallet free"
+    );
+    assert_eq!(d.wallet.wallet.lock().await.reclaims_built, 2, "both due");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaim_whose_deposit_clock_stopped_after_its_build_is_not_sent() -> Result<()> {
+    // The sends of the other trades of the sync come between the build and the send, and a trade
+    // call may move the trade meanwhile: the reclaim's checks are taken again just before it.
+    let (d, _, _) = unpublished_deposit_maker(0)?;
+    d.driver.tick(&mut 0).await;
+    d.chain.mine_blocks(3);
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (model, stop) = (Arc::clone(&d.model), Arc::clone(&stopped));
+    d.driver.memory.before_sends(move || {
+        let done = model.lock().expect("not poisoned").stop_deposit_clock();
+        stop.store(done, Ordering::SeqCst);
+    });
+    d.driver.tick(&mut 0).await;
+    assert!(stopped.load(Ordering::SeqCst), "stopped after the build");
+    assert_eq!(d.wallet.wallet.lock().await.reclaims_built, 1, "built");
+    assert_eq!(sent_txids(&d.chain), vec![], "no reclaim");
     Ok(())
 }
 

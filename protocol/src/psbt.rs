@@ -557,6 +557,12 @@ mod tests {
         fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
             self.wallet.is_utxo_locked(utxo)
         }
+        fn is_recovering(&self) -> bool {
+            self.wallet.is_recovering()
+        }
+        fn holds_no_trade_key(&self) -> bool {
+            self.wallet.holds_no_trade_key()
+        }
         fn reserve_utxos(
             &mut self,
             owner: &str,

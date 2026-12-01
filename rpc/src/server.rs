@@ -30,12 +30,12 @@ use wallet::cpfp::{self, CpfpError, CpfpFunding, CpfpRequest};
 use wallet::error::WalletErrorKind;
 use wallet::protocol_wallet_api::ProtocolWalletApi;
 
-use crate::bmp_wallet_service::{BroadcastRejected, status_from};
+use crate::bmp_wallet_service::{BroadcastRejected, PaymentGate, status_from};
 use crate::chain_driver::{ChainDriver, custom_payout_send_state, deposit_timeout, swap_due_tip};
 use crate::chain_engine::{
     ChainEngine, OutboxEntry, STALE_ALERT, SendOutcome, Submitted, TradeChainStatus,
 };
-use crate::durable_trades::DurableTrades;
+use crate::durable_trades::{DurableTrades, TradeCoins};
 use crate::error::{self, DaemonError, Outcome, Reason};
 use crate::fee_estimate::{FeeEstimate, FeeEstimator};
 use crate::pb::convert::{CheckInSignedRange as _, SentNonceShares, TryProtoInto};
@@ -111,6 +111,18 @@ impl MusigImpl {
     pub fn with_trade_store(mut self, dir: PathBuf, outbox: Arc<StoreOutbox>) -> Self {
         self.durable = Arc::new(DurableTrades::in_dir(dir, outbox));
         self
+    }
+
+    /// What a payment from the trade wallet waits for: the load of the trade store and the coin
+    /// steps of a start, which every use of the wallet by the trades runs first. Call it after
+    /// [`Self::with_trade_store`] and hand it to the wallet service; `None` without a trade wallet.
+    pub fn payment_gate(&self) -> Option<Arc<dyn PaymentGate>> {
+        let network = self.trade_wallet.as_ref()?.network();
+        Some(Arc::new(TradeCoins {
+            durable: Arc::clone(&self.durable),
+            models: Arc::clone(&self.trade_models),
+            network,
+        }))
     }
 
     /// Adds the daemon's chain engine (ADR-0005): trades are tracked from `SignDepositTx`, the

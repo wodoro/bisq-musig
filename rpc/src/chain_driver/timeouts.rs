@@ -119,8 +119,8 @@ impl ChainDriver {
     }
 
     /// Acts on what [`due_reclaim`] found, with no trade locked: a due reclaim goes to the wallet
-    /// phase of the sync, at the rate of the market read now.
-    pub(super) async fn on_reclaim(
+    /// phase of the sync, which reads its market.
+    pub(super) fn on_reclaim(
         &self,
         trade_id: &str,
         reclaim: Reclaim,
@@ -129,8 +129,7 @@ impl ChainDriver {
         match reclaim {
             Reclaim::Due(due) => {
                 if self.trade_wallet.is_some() {
-                    let rate = reclaim_rate(&due, self.market().await);
-                    work.push((trade_id.to_owned(), WalletWork::Reclaim { due, rate }));
+                    work.push((trade_id.to_owned(), WalletWork::Reclaim { due }));
                 }
             }
             Reclaim::Queued(deposit_txid) => {
@@ -146,29 +145,28 @@ impl ChainDriver {
         }
     }
 
-    /// Builds the reclaim of `due` with the wallet held, if the deposit timeout still calls for
-    /// it as it did when the sync found it: the trade's latest status and queue are read again,
-    /// and its model with the wallet held, so a Deposit Tx seen meanwhile builds nothing. The
-    /// wallet reveals the change address once the coins pay the fee; a queue write that then
-    /// fails leaves it revealed, one per sync while the store fails, a gap-limit effect.
+    /// Builds the reclaim of `due` at the rate of `market` with the wallet held, if the deposit
+    /// timeout still calls for it as it did when the sync found it: the trade's latest status and
+    /// queue are read again, and its model with the wallet held, so a Deposit Tx seen meanwhile
+    /// builds nothing. The wallet reveals the change address once the coins pay the fee; a queue
+    /// write that then fails leaves it revealed, one per sync while the store fails, a gap-limit
+    /// effect, and so does a reclaim dropped by the recheck before its send. Both are on the
+    /// internal keychain, which no client hands out.
     pub(super) fn build_reclaim(
         &self,
         trade_id: &str,
-        due: &DueReclaim,
-        rate: FeeRate,
+        due: DueReclaim,
+        market: Market,
         wallet: &mut (dyn ProtocolWalletApi + Send),
     ) -> Option<BuiltReclaim> {
-        if !self.reclaim_still_due(trade_id, due) {
+        if !self.reclaim_still_due(trade_id, &due) {
             info!(trade_id, deposit_txid = %due.deposit_txid, "The reclaim is no longer due.");
             return None;
         }
+        let rate = reclaim_rate(&due, market);
         // A wallet that persists writes its database, which blocks (Q-18).
         match task::block_in_place(|| wallet.build_reclaim_tx(&due.coins, rate)) {
-            Ok(tx) => Some(BuiltReclaim {
-                tx,
-                deposit_txid: due.deposit_txid,
-                rate,
-            }),
+            Ok(tx) => Some(BuiltReclaim { tx, due, rate }),
             Err(e) => {
                 warn!(trade_id, error = %e, "The reclaim of the timed-out deposit is not built; retrying.");
                 None
@@ -205,12 +203,15 @@ impl ChainDriver {
 
     /// Sends a reclaim built in the wallet phase through the outbox, which resubmits it until it
     /// is final, or until the Deposit Tx it double-spends is in a block ([`Reclaim::Withdrawn`]).
+    /// Its checks are taken again first, as the sends before it and a trade call may have moved
+    /// the trade since the build.
     pub(super) async fn send_reclaim(&self, trade_id: &str, built: BuiltReclaim) {
-        let BuiltReclaim {
-            tx,
-            deposit_txid,
-            rate,
-        } = built;
+        let BuiltReclaim { tx, due, rate } = built;
+        let deposit_txid = due.deposit_txid;
+        if !self.reclaim_still_due(trade_id, &due) {
+            info!(trade_id, %deposit_txid, "The reclaim is no longer due: it is not sent.");
+            return;
+        }
         let entry = OutboxEntry {
             trade_id: trade_id.to_owned(),
             submission: Submission::Single(tx),
@@ -332,8 +333,8 @@ pub(super) enum Reclaim {
 /// A reclaim built in the wallet phase, to send once the wallet is free again.
 pub(super) struct BuiltReclaim {
     tx: Transaction,
-    /// The Deposit Tx it double-spends.
-    deposit_txid: Txid,
+    /// What it was built for, whose Deposit Tx it double-spends.
+    due: DueReclaim,
     rate: FeeRate,
 }
 

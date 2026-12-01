@@ -69,6 +69,26 @@ impl PersistenceError {
     }
 }
 
+/// Keys `conn` with `key`, the value of `PRAGMA key`. A refused keying fails with its SQLite
+/// result code alone ([`keying_failure`]), as its statement carries the key.
+pub(crate) fn apply_key(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "key", key)
+        .map_err(|e| keying_failure(&e))
+}
+
+/// The error of a statement that keys a database, with no text of the statement: rusqlite
+/// quotes the statement in some errors, SQLite a token of it in its message, and a string error
+/// may hold its bytes. Only the SQLite result code is kept.
+fn keying_failure(e: &rusqlite::Error) -> rusqlite::Error {
+    let error = match e {
+        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. } => {
+            *error
+        }
+        _ => rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+    };
+    rusqlite::Error::SqliteFailure(error, None)
+}
+
 /// `e` for a log line, its SQLite result code only: rusqlite quotes the statement in some errors,
 /// and SQLite a token of it in its message, and the statements that key the wallet database
 /// carry the key.
@@ -533,7 +553,7 @@ fn open_with_raw_key(path: &Path, raw_key: &str) -> rusqlite::Result<Connection>
 
 /// `conn` with `key`, the value of `PRAGMA key`, checked to decrypt the first page.
 fn keyed(conn: Connection, key: &str) -> rusqlite::Result<Connection> {
-    conn.pragma_update(None, "key", key)?;
+    apply_key(&conn, key)?;
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
         row.get::<_, i64>(0)
     })?;
@@ -978,6 +998,51 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
+
+    /// The keying of a database fails with the SQLite result code alone: its statement and the
+    /// token that SQLite quotes from it carry the key, and the error may reach a log or a client.
+    #[test]
+    fn a_keying_error_keeps_no_text_of_its_statement() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let error = conn
+            .prepare("SELECT x'5ec7e7' FROM no_such_table_5ec7e7")
+            .expect_err("no such table");
+        let failed = PersistenceError::from(keying_failure(&error));
+        let shown = format!("{failed} {failed:?}");
+        assert!(!shown.contains("5ec7e7"), "{shown}");
+        assert!(
+            matches!(
+                failed,
+                PersistenceError::Database(rusqlite::Error::SqliteFailure(_, None))
+            ),
+            "{shown}"
+        );
+        Ok(())
+    }
+
+    /// A keying that SQLite refuses fails with no text of its key. A NUL in the key ends the
+    /// statement for SQLite, which then quotes the open string literal, the key, in its message.
+    #[test]
+    fn a_refused_keying_keeps_no_text_of_its_key() -> anyhow::Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let failed = apply_key(&conn, "5ec7e7\0").expect_err("an open string literal");
+        let shown = format!("{failed} {failed:?}");
+        assert!(!shown.contains("5ec7e7"), "{shown}");
+        Ok(())
+    }
+
+    /// The wallet databases are keyed through [`apply_key`] alone, outside the tests, so that
+    /// every keying error leaves out the key.
+    #[test]
+    fn the_wallet_databases_are_keyed_through_apply_key_only() {
+        let keying = ["(None, ", "\"key\""].concat();
+        for (file, source, sites) in [
+            ("persisted.rs", include_str!("persisted.rs"), 1),
+            ("bmp_wallet.rs", include_str!("bmp_wallet.rs"), 0),
+        ] {
+            assert_eq!(source.matches(keying.as_str()).count(), sites, "{file}");
+        }
+    }
 
     /// A statement that keys the database carries the key, so a log line of its error leaves
     /// out the statement and the token that SQLite quotes from it.

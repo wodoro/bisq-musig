@@ -4,6 +4,7 @@
 //! [`WalletApi::sync_all`] does the same in one call that holds the wallet throughout.
 
 use std::collections::BTreeMap;
+use std::mem;
 
 use bdk_wallet::chain::{BlockId, CheckPoint, DescriptorExt as _, DescriptorId};
 use bdk_wallet::{KeychainKind, Update, Wallet};
@@ -27,6 +28,51 @@ pub struct ScannedSync {
     prepared: Vec<Prepared>,
     applied: Vec<Vec<Update>>,
     error: Option<ChainDataSourceError>,
+    /// The copies, which the scan brought as far as `applied` brings their wallets.
+    copies: Vec<Wallet>,
+}
+
+/// The copies of the last scan that applied in full, by descriptor id, for the next prepare: a
+/// copy kept in step with its wallet needs only what the wallet revealed or recorded since,
+/// where a new copy derives every script it watches again. A kept copy holds its wallet's
+/// history twice in memory, as a scan's copy did while it ran.
+#[derive(Default)]
+pub(super) struct KeptCopies(BTreeMap<DescriptorId, KeptCopy>);
+
+struct KeptCopy {
+    copy: Wallet,
+}
+
+impl KeptCopy {
+    /// Whether the copy still agrees with `wallet` on what a scan of it cannot bring up to date:
+    /// its lookahead, its recent checkpoints, which a scan starts from (another sync, such as a
+    /// held one, may have moved the wallet), and no index revealed past the wallet's. At genesis
+    /// both hold no checkpoint above it.
+    fn fits(&self, wallet: &Wallet) -> bool {
+        let (copy, own) = (self.copy.spk_index(), wallet.spk_index());
+        copy.lookahead() == scan_lookahead(wallet)
+            && recent_checkpoints(&self.copy).0 == recent_checkpoints(wallet).0
+            && copy
+                .last_revealed_indices()
+                .iter()
+                .all(|(kind, index)| own.last_revealed_index(*kind) >= Some(*index))
+    }
+
+    /// The copy with the indices `wallet` revealed and the outputs it recorded since, which
+    /// derives the scripts of the newly revealed indices only. Its floor is a new copy's: the
+    /// copy holds every block its scans brought, but a scan that reads below what a new copy
+    /// keeps would read below it on the next new copy, which is what the floor's warning is for.
+    fn brought_up_to(mut self, wallet: &Wallet) -> Result<(Wallet, Option<u32>)> {
+        // A copy is never persisted: what it staged is dropped, or it would grow with every scan.
+        let _ = self.copy.take_staged();
+        self.copy.apply_update(Update {
+            last_active_indices: wallet.spk_index().last_revealed_indices(),
+            ..Update::default()
+        })?;
+        copy_txouts(&mut self.copy, wallet);
+        let _ = self.copy.take_staged();
+        Ok((self.copy, recent_checkpoints(wallet).1))
+    }
 }
 
 /// The state of one wallet when its copy was taken. The scan's updates fit the wallet as long
@@ -132,11 +178,14 @@ pub const RECENT_CHECKPOINTS: usize = 16;
 /// during it, and each trade setup a counterparty starts and aborts reserves up to six external
 /// addresses (a seller with a Redirect reserve: the trade key, four addresses and the reserve's),
 /// so the margin makes a stale scan take about 40 aborted setups instead of about 8.
-/// The copy derives every script it watches, so the margin costs held time on every sync: in one
-/// measurement of the prepare alone, about 190 ms in a debug build (51 ms at a lookahead of 50,
-/// 243 ms at 250) and 23 ms in a release build (5 ms and 28 ms). It applies on every sync, not
-/// only after a stale result: a copy that widened only then would let about 8 aborted setups
-/// make the first scan of each sync stale.
+/// A copy built anew derives every script it watches, so the margin costs held time whenever one
+/// is built: in one measurement of the prepare alone, about 190 ms in a debug build (51 ms at a
+/// lookahead of 50, 243 ms at 250) and 23 ms in a release build (5 ms and 28 ms). A copy kept
+/// from the last scan that applied derives only the scripts of the indices revealed since (about
+/// 1.2 ms per prepare in a debug build, 0.15 ms in a release build), so the margin costs that
+/// only after a start, a stale or failed scan, a held sync or a key import. It applies to every
+/// copy, not only after a stale result: a copy that widened only then would let about 8 aborted
+/// setups make the first scan of each sync stale.
 const SCAN_LOOKAHEAD: u32 = 250;
 
 /// The lookahead of the copy of `wallet`. At genesis it stays the wallet's own, as the recovery
@@ -150,6 +199,26 @@ fn scan_lookahead(wallet: &Wallet) -> u32 {
     } else {
         own.max(SCAN_LOOKAHEAD)
     }
+}
+
+/// The `RECENT_CHECKPOINTS` blocks above genesis that a copy of `wallet` keeps, from the tip
+/// down, and the lowest of them when the wallet holds more ([`Prepared::floor`]).
+fn recent_checkpoints(wallet: &Wallet) -> (Vec<BlockId>, Option<u32>) {
+    let mut recent: Vec<BlockId> = wallet
+        .latest_checkpoint()
+        .iter()
+        .map(|checkpoint| checkpoint.block_id())
+        .filter(|block| block.height > 0)
+        .take(RECENT_CHECKPOINTS + 1)
+        .collect();
+    // One more than the copy keeps tells whether it leaves any out.
+    let floor = if recent.len() > RECENT_CHECKPOINTS {
+        recent.pop();
+        recent.last().map(|block| block.height)
+    } else {
+        None
+    };
+    (recent, floor)
 }
 
 /// A watch-only wallet with what a scan reads of `wallet`: its descriptors, network, revealed
@@ -174,20 +243,7 @@ fn watch_only_copy(wallet: &Wallet) -> Result<(Wallet, Option<u32>)> {
         .network(wallet.network())
         .lookahead(scan_lookahead(wallet))
         .create_wallet_no_persist()?;
-    let mut recent: Vec<BlockId> = wallet
-        .latest_checkpoint()
-        .iter()
-        .map(|checkpoint| checkpoint.block_id())
-        .filter(|block| block.height > 0)
-        .take(RECENT_CHECKPOINTS + 1)
-        .collect();
-    // One more than the copy keeps tells whether it leaves any out.
-    let floor = if recent.len() > RECENT_CHECKPOINTS {
-        recent.pop();
-        recent.last().map(|block| block.height)
-    } else {
-        None
-    };
+    let (mut recent, floor) = recent_checkpoints(wallet);
     recent.reverse();
     // From the copy's own genesis, which is the network's, as the wallet's is.
     let chain = recent
@@ -199,13 +255,22 @@ fn watch_only_copy(wallet: &Wallet) -> Result<(Wallet, Option<u32>)> {
         chain: Some(chain),
         ..Update::default()
     })?;
-    // `insert_txout` is meant for outputs a wallet does not own, as its graph then counts them
-    // as floating. Here they only feed the index the scan clones, to make a spend of them
-    // relevant: the copy's own balance and coins are not meaningful, and nothing reads them.
-    for (_, (outpoint, txout)) in index.txouts() {
-        copy.insert_txout(outpoint, txout.clone());
-    }
+    copy_txouts(&mut copy, wallet);
     Ok((copy, floor))
+}
+
+/// Gives `copy` the outputs the index of `wallet` holds. `insert_txout` is meant for outputs a
+/// wallet does not own, as its graph then counts them as floating. Here they only feed the index
+/// the scan clones, to make a spend of them relevant: the copy's own balance and coins are not
+/// meaningful, and nothing reads them. An output the copy's index holds already is skipped: a
+/// kept copy holds nearly all of them, so its prepare clones only the new ones, though it still
+/// walks every output of the wallet once.
+fn copy_txouts(copy: &mut Wallet, wallet: &Wallet) {
+    for (_, (outpoint, txout)) in wallet.spk_index().txouts() {
+        if copy.spk_index().txout(outpoint).is_none() {
+            copy.insert_txout(outpoint, txout.clone());
+        }
+    }
 }
 
 impl ScannedSync {
@@ -252,6 +317,7 @@ impl SyncScan {
             prepared,
             applied,
             error: result.err(),
+            copies,
         }
     }
 }
@@ -259,15 +325,21 @@ impl SyncScan {
 impl BMPWallet {
     /// Copies what a sync scan reads of the wallet and of each imported key's wallet. The copy
     /// is scanned by [`SyncScan::scan`] without the wallet and applied by [`Self::apply_sync`].
+    /// The copy of the last scan that applied in full is taken again while it fits the wallet,
+    /// else a new one is built.
     ///
     /// # Errors
     /// If a copy cannot be built from the wallet's own descriptors and chain.
-    pub fn prepare_sync(&self) -> Result<SyncScan> {
+    pub fn prepare_sync(&mut self) -> Result<SyncScan> {
+        let mut kept = mem::take(&mut self.kept_copies.0);
         let wallets = self.graph_wallets();
         let mut prepared = Vec::with_capacity(wallets.len());
         let mut copies = Vec::with_capacity(wallets.len());
         for wallet in wallets {
-            let (copy, floor) = watch_only_copy(wallet)?;
+            let (copy, floor) = match kept.remove(&descriptor_id(wallet)) {
+                Some(kept) if kept.fits(wallet) => kept.brought_up_to(wallet)?,
+                _ => watch_only_copy(wallet)?,
+            };
             prepared.push(Prepared::of(wallet, &copy, floor));
             copies.push(copy);
         }
@@ -326,7 +398,14 @@ impl BMPWallet {
             }
             return Ok(SyncApplied::Stale(stale));
         }
-        for (prepared, updates) in scanned.prepared.iter().zip(scanned.applied) {
+        let ScannedSync {
+            prepared,
+            applied,
+            error,
+            copies,
+            ..
+        } = scanned;
+        for (prepared, updates) in prepared.iter().zip(applied) {
             let Some(&position) = positions.get(&prepared.id) else {
                 continue;
             };
@@ -340,10 +419,23 @@ impl BMPWallet {
         }
         self.copy_imported_txouts();
         self.persist()?;
-        match scanned.error {
-            Some(error) => Err(error.into()),
-            None => Ok(SyncApplied::Applied),
+        // Before the error, unlike `sync_all`, which returns at its error. It never ends a
+        // recovery early: a restore's chain stays at genesis until the last pass of its recovery
+        // is applied, and the reset does nothing at genesis. Once that pass is applied and saved
+        // the reset is due, whatever error came with it.
+        self.end_restore_lookahead();
+        if let Some(error) = error {
+            return Err(error.into());
         }
+        // Only now does each copy hold what its wallet holds: the scan applied to it exactly
+        // what was applied here.
+        self.kept_copies.0 = prepared
+            .into_iter()
+            .zip(copies)
+            .filter(|(prepared, _)| positions.contains_key(&prepared.id))
+            .map(|(prepared, copy)| (prepared.id, KeptCopy { copy }))
+            .collect();
+        Ok(SyncApplied::Applied)
     }
 
     /// Whether the wallet was restored from seed words and its recovery scan was not applied

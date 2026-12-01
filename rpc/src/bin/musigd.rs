@@ -631,6 +631,11 @@ async fn trade_service(
     info!(store = %dir.join(STORE_FILE).display(), "Trades are kept in the trade store.");
     let musig = MusigImpl::with_trade_wallet(Arc::clone(service) as _)
         .with_trade_store(dir, Arc::clone(&outbox));
+    // A payment must not select a coin whose lock a crash or a restore lost before the trades'
+    // coin steps of this start ran.
+    if let Some(gate) = musig.payment_gate() {
+        service.set_payment_gate(gate);
+    }
     let (musig, chain_driver) =
         with_chain_watch(musig, cli, backend, rpc_client, cbf, outbox).await?;
     let (musig, setup_sweep) = musig.with_setup_expiry(SETUP_SWEEP_PERIOD);

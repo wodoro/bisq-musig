@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bdk_kyoto::TrustedPeer;
 use bdk_kyoto::bip157::tokio;
 use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::{
@@ -12,15 +13,18 @@ use bdk_wallet::chain::{
     BlockId, CheckPoint, ConfirmationBlockTime, DescriptorExt as _, Indexer as _, TxUpdate,
 };
 use bdk_wallet::{KeychainKind, Update, Wallet};
-use chain::{BaseScans, WalletScan};
+use chain::{BaseScans, CBFScanner, WalletScan};
 use secp::Scalar;
+use testenv::TestEnv;
 
-use super::{RECENT_CHECKPOINTS, SCAN_LOOKAHEAD, StaleSync, SyncApplied, watch_only_copy};
+use super::{
+    Prepared, RECENT_CHECKPOINTS, SCAN_LOOKAHEAD, StaleSync, SyncApplied, watch_only_copy,
+};
 use crate::bmp_wallet::{BMPWallet, ImportedKey, LOOKAHEAD, RESTORE_LOOKAHEAD, WalletApi as _};
 use crate::chain_data_source::{ScanPass, ScanSource, is_recovering, scan_recorded};
 use crate::cpfp::{CpfpError, CpfpFunding, CpfpRequest};
 use crate::error::{ChainDataSourceError, Result, WalletErrorKind};
-use crate::protocol_wallet_api::ProtocolWalletApi as _;
+use crate::protocol_wallet_api::ProtocolWalletApi;
 use crate::test_utils::{MemDbHandle, capture_log, test_password};
 
 const EXTERNAL: KeychainKind = KeychainKind::External;
@@ -394,7 +398,7 @@ async fn a_scan_that_read_below_the_copied_checkpoints_is_warned_about() -> anyh
 
     // A stale result is warned about too: the scan read below all the same, and the next one
     // will as well.
-    let (_mem, wallet) = wallet_on_a_long_chain()?;
+    let (_mem, mut wallet) = wallet_on_a_long_chain()?;
     let scan = wallet.prepare_sync()?;
     let chain = (1..=41).fold(scan.copies[0].latest_checkpoint(), |chain, height| {
         chain.insert(block(height, 1))
@@ -544,7 +548,7 @@ async fn a_scan_that_lost_the_updates_of_a_wallet_applies_nothing() -> anyhow::R
 /// not lost.
 #[tokio::test]
 async fn a_failed_scan_with_a_stale_result_logs_its_error() -> anyhow::Result<()> {
-    let (_mem, closed) = new_wallet()?;
+    let (_mem, mut closed) = new_wallet()?;
     let scan = closed.prepare_sync()?;
     let scanned = scan.scan(&Passes::new([None])).await;
     let (_mem, mut other) = new_wallet()?;
@@ -741,7 +745,7 @@ async fn a_copy_is_recovering_exactly_when_its_wallet_is() -> anyhow::Result<()>
 /// would move a restore's chain off genesis and end its recovery before it ran.
 #[tokio::test]
 async fn a_scan_of_a_closed_wallet_does_not_apply_to_a_restore_of_its_seed() -> anyhow::Result<()> {
-    let (_mem, original) = new_wallet()?;
+    let (_mem, mut original) = new_wallet()?;
     let words = original.get_seed_phrase(&test_password())?;
     let scan = original.prepare_sync()?;
     let update = confirming(&original, block(1, 1), &[], &[]);
@@ -770,7 +774,7 @@ async fn a_scan_of_a_closed_wallet_does_not_apply_to_a_restore_of_its_seed() -> 
 async fn a_scan_of_a_closed_wallet_does_not_apply_to_it_opened_again() -> anyhow::Result<()> {
     let (mem, new) = new_wallet()?;
     drop(new);
-    let closed = reopen(&mem)?;
+    let mut closed = reopen(&mem)?;
     let scan = closed.prepare_sync()?;
     let update = confirming(&closed, block(1, 1), &[], &[]);
     let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
@@ -866,6 +870,50 @@ fn recovery_passes(wallet: &Wallet) -> (Update, Update) {
     let first = confirming(wallet, block(1, 1), &[&early], &[(EXTERNAL, near_edge)]);
     let second = confirming(wallet, block(1, 1), &[&early, &late], &[(EXTERNAL, far)]);
     (first, second)
+}
+
+/// The trades read a restore's state through the protocol API, so it must give the wallet's
+/// answer there, not one of its own.
+#[tokio::test]
+async fn a_restore_counts_as_recovering_through_the_protocol_api() -> anyhow::Result<()> {
+    let (_mem, mut restored) = restored_wallet()?;
+    let recovering = |wallet: &BMPWallet| ProtocolWalletApi::is_recovering(wallet);
+    assert!(recovering(&restored));
+
+    let (first, second) = recovery_passes(&restored);
+    let scan = restored.prepare_sync()?;
+    let passes = Passes::new([Some(vec![(0, first)]), Some(vec![(0, second)])]);
+    let scanned = scan.scan(&passes).await;
+    assert_eq!(restored.apply_sync(scanned)?, SyncApplied::Applied);
+
+    assert!(!recovering(&restored));
+    let (_mem, new) = new_wallet()?;
+    assert!(!recovering(&new));
+    Ok(())
+}
+
+/// The trades tell a restore that lost the reservations of their keys by this answer: a restore
+/// holds no trade key until it takes one, and a wallet that took one holds it after a reopen.
+#[tokio::test]
+async fn a_restore_holds_no_trade_key_until_it_takes_one() -> anyhow::Result<()> {
+    let holds_none = |wallet: &BMPWallet| ProtocolWalletApi::holds_no_trade_key(wallet);
+    let (_mem, mut restored) = restored_wallet()?;
+    assert!(holds_none(&restored));
+    let (first, second) = recovery_passes(&restored);
+    let scan = restored.prepare_sync()?;
+    let passes = Passes::new([Some(vec![(0, first)]), Some(vec![(0, second)])]);
+    let scanned = scan.scan(&passes).await;
+    assert_eq!(restored.apply_sync(scanned)?, SyncApplied::Applied);
+    assert!(holds_none(&restored), "recovered, with no trade key yet");
+    restored.new_internal_key()?;
+    assert!(!holds_none(&restored));
+
+    let (mem, mut new) = new_wallet()?;
+    assert!(holds_none(&new));
+    new.new_internal_key()?;
+    drop(new);
+    assert!(!holds_none(&reopen(&mem)?));
+    Ok(())
 }
 
 /// A restore is recovering, and refuses to hand out an address, until its recovery scan is
@@ -1142,5 +1190,397 @@ async fn an_applied_scan_copies_the_outputs_of_every_imported_key() -> anyhow::R
     assert!(main.get_txout(imported_meanwhile).is_some());
     let found_by_the_scan = OutPoint::new(later.compute_txid(), 0);
     assert!(main.get_txout(found_by_the_scan).is_some());
+    Ok(())
+}
+
+fn derived_scripts(wallet: &BMPWallet) -> Vec<ScriptBuf> {
+    wallet
+        .wallet
+        .spk_index()
+        .inner()
+        .all_spks()
+        .values()
+        .cloned()
+        .collect()
+}
+
+/// Once its recovery is applied, a restore watches the normal lookahead, as a restart loads it,
+/// rather than the restore's for the rest of the run, which every scan would derive and match.
+/// It still signs with the keys of its seed words.
+#[tokio::test]
+async fn a_restore_watches_the_normal_lookahead_once_its_recovery_is_applied() -> anyhow::Result<()>
+{
+    let (mem, mut restored) = restored_wallet()?;
+    let coin = paying(funding(1), &[address(&restored, 0)]);
+    let update = confirming(&restored, block(1, 1), &[&coin], &[(EXTERNAL, 0)]);
+    let applied = sync_with(&mut restored, Passes::one(vec![(0, update)])).await?;
+    assert_eq!(applied, SyncApplied::Applied);
+    assert!(!restored.is_recovering());
+    assert_eq!(restored.wallet.spk_index().lookahead(), LOOKAHEAD);
+    let reopened = reopen(&mem)?;
+    assert_eq!(derived_scripts(&restored), derived_scripts(&reopened));
+    assert_eq!(restored.balance(), Amount::ONE_BTC);
+
+    let coin = OutPoint::new(coin.compute_txid(), 0);
+    restored.lock_utxo(coin)?;
+    let reclaim = restored.build_reclaim_tx(
+        &[coin],
+        bdk_wallet::bitcoin::FeeRate::from_sat_per_vb_u32(2),
+    )?;
+    assert!(!reclaim.input[0].witness.is_empty(), "signed");
+    assert!(restored.is_utxo_locked(coin));
+    Ok(())
+}
+
+/// A reload that keeps failing is tried again at every applied sync, and warned of at the first
+/// only, so that a lasting fault does not fill the log at every poll.
+#[tokio::test]
+async fn a_failed_reload_after_a_recovery_is_warned_of_once() -> anyhow::Result<()> {
+    let (mem, mut restored) = restored_wallet()?;
+    // The reload checks the network; the syncs write no network.
+    mem.store
+        .open(BMPWallet::DB_NAME)?
+        .execute_batch("UPDATE bdk_wallet SET network = 'bitcoin'")?;
+    let (first, second) = recovery_passes(&restored);
+    let mut levels = vec![];
+    for passes in [
+        Passes::new([Some(vec![(0, first)]), Some(vec![(0, second)])]),
+        Passes::one(vec![]),
+    ] {
+        let scan = restored.prepare_sync()?;
+        let scanned = scan.scan(&passes).await;
+        let (applied, log) = capture_log(|| restored.apply_sync(scanned));
+        assert_eq!(applied?, SyncApplied::Applied);
+        assert!(!restored.is_recovering());
+        assert_eq!(restored.wallet.spk_index().lookahead(), RESTORE_LOOKAHEAD);
+        let failed: Vec<_> = log
+            .iter()
+            .filter(|line| line.contains("could not be loaded again"))
+            .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
+            .collect();
+        levels.push(failed);
+    }
+    assert_eq!(levels, [["WARN"], ["DEBUG"]]);
+    Ok(())
+}
+
+/// The same for a sync that holds the wallet throughout.
+#[tokio::test]
+async fn a_restore_synced_in_one_hold_watches_the_normal_lookahead_after() -> anyhow::Result<()> {
+    let (mem, mut restored) = restored_wallet()?;
+    restored
+        .sync_all(&crate::test_utils::MockedBDKElectrum)
+        .await?;
+    assert!(!restored.is_recovering());
+    assert_eq!(restored.wallet.spk_index().lookahead(), LOOKAHEAD);
+    assert_eq!(derived_scripts(&restored), derived_scripts(&reopen(&mem)?));
+    Ok(())
+}
+
+/// What a scan reads of a copy: the scripts it watches, its revealed indices, the outputs its
+/// index holds and its recent checkpoints.
+type Watched = (
+    Vec<ScriptBuf>,
+    std::collections::BTreeMap<KeychainKind, u32>,
+    Vec<(OutPoint, TxOut)>,
+    Vec<BlockId>,
+);
+
+fn watched(copy: &Wallet) -> Watched {
+    let index = copy.spk_index();
+    let mut recent = blocks(copy);
+    recent.truncate(RECENT_CHECKPOINTS);
+    (
+        index.inner().all_spks().values().cloned().collect(),
+        index.last_revealed_indices(),
+        index
+            .txouts()
+            .map(|(_, (outpoint, txout))| (outpoint, txout.clone()))
+            .collect(),
+        recent,
+    )
+}
+
+/// A prepare after a scan that applied takes that scan's copy again, which the scan kept in step
+/// with the wallet, and derives only what the wallet revealed since rather than every script it
+/// watches. The copy shows it: it holds the full txs its scan found, a new copy only outputs. The
+/// copy of the first scan, at genesis, watches the wallet's own lookahead, so the next is new.
+#[tokio::test]
+async fn a_prepare_after_an_applied_scan_takes_its_copy_again() -> anyhow::Result<()> {
+    let (_mem, mut wallet, coin) = funded_wallet().await?;
+    let payment = paying(funding(2), &[address(&wallet, 1)]);
+    let scan = wallet.prepare_sync()?;
+    assert!(scan.copies[0].tx_graph().get_tx(coin.txid).is_none(), "new");
+    let update = confirming(&wallet, block(2, 2), &[&payment], &[(EXTERNAL, 1)]);
+    let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
+    assert_eq!(wallet.apply_sync(scanned)?, SyncApplied::Applied);
+
+    let scan = wallet.prepare_sync()?;
+    assert!(
+        scan.copies[0]
+            .tx_graph()
+            .get_tx(payment.compute_txid())
+            .is_some(),
+        "the copy of the scan that found the payment"
+    );
+    Ok(())
+}
+
+/// A copy taken again watches what a new copy of the wallet watches, also after the wallet
+/// revealed addresses, received, recorded a payment of its own and spent, and its stale checks
+/// compare the same edges.
+#[tokio::test]
+async fn a_copy_taken_again_watches_what_a_new_copy_watches() -> anyhow::Result<()> {
+    const INTERNAL: KeychainKind = KeychainKind::Internal;
+    let (_mem, mut wallet, coin) = funded_wallet().await?;
+    for height in 2..7_u8 {
+        let _ = wallet
+            .wallet
+            .reveal_addresses_to(EXTERNAL, u32::from(height) * 3)
+            .count();
+        let _ = wallet
+            .wallet
+            .reveal_addresses_to(INTERNAL, u32::from(height))
+            .count();
+        if height == 3 {
+            let sent = paying(funding(9), &[address(&wallet, 5)]);
+            wallet.wallet.apply_unconfirmed_txs([(sent, 1)]);
+        }
+        let txs = match height {
+            4 => vec![paying(funding(height), &[address(&wallet, 4)])],
+            5 => vec![paying(coin, &[foreign()])],
+            _ => vec![],
+        };
+        let scan = wallet.prepare_sync()?;
+        let (fresh, floor) = watch_only_copy(&wallet)?;
+        let case = format!("before the sync of block {height}");
+        assert_eq!(watched(&scan.copies[0]), watched(&fresh), "{case}");
+        let new = Prepared::of(&wallet, &fresh, floor);
+        assert_eq!(scan.prepared[0].edges, new.edges, "{case}");
+        assert_eq!(scan.prepared[0].tip, new.tip, "{case}");
+        assert_eq!(scan.prepared[0].floor, new.floor, "{case}");
+
+        let txs: Vec<&Transaction> = txs.iter().collect();
+        let update = confirming(&wallet, block(u32::from(height), 2), &txs, &[]);
+        let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
+        assert_eq!(wallet.apply_sync(scanned)?, SyncApplied::Applied, "{case}");
+    }
+    Ok(())
+}
+
+/// A copy is built anew once the wallet moved without it: its chain moved, as by a sync that
+/// held the wallet, or its scan was stale. A kept copy would hold the full tx its scan found.
+#[tokio::test]
+async fn a_copy_is_built_anew_once_the_wallet_moved_without_it() -> anyhow::Result<()> {
+    let (_mem, mut wallet, _) = funded_wallet().await?;
+    let found = |wallet: &mut BMPWallet, height: u8| {
+        let payment = paying(funding(height), &[address(wallet, 1)]);
+        let update = confirming(wallet, block(u32::from(height), height), &[&payment], &[]);
+        (payment.compute_txid(), update)
+    };
+    let (payment, update) = found(&mut wallet, 2);
+    assert_eq!(
+        sync_with(&mut wallet, Passes::one(vec![(0, update)])).await?,
+        SyncApplied::Applied
+    );
+    let chain = wallet.latest_checkpoint().insert(block(3, 3));
+    wallet.wallet.apply_update(Update {
+        chain: Some(chain),
+        ..Update::default()
+    })?;
+    let scan = wallet.prepare_sync()?;
+    assert!(
+        scan.copies[0].tx_graph().get_tx(payment).is_none(),
+        "chain moved"
+    );
+    assert_eq!(
+        watched(&scan.copies[0]),
+        watched(&watch_only_copy(&wallet)?.0)
+    );
+    let (payment, update) = found(&mut wallet, 4);
+    let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
+    assert_eq!(wallet.apply_sync(scanned)?, SyncApplied::Applied);
+
+    let scan = wallet.prepare_sync()?;
+    assert!(scan.copies[0].tx_graph().get_tx(payment).is_some(), "kept");
+    let _ = wallet
+        .wallet
+        .reveal_addresses_to(EXTERNAL, SCAN_LOOKAHEAD + 1)
+        .count();
+    let update = confirming(&wallet, block(5, 5), &[], &[]);
+    let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
+    assert_eq!(
+        wallet.apply_sync(scanned)?,
+        SyncApplied::Stale(StaleSync::RevealedPastScan)
+    );
+    let scan = wallet.prepare_sync()?;
+    assert!(scan.copies[0].tx_graph().get_tx(payment).is_none(), "stale");
+    assert_eq!(
+        watched(&scan.copies[0]),
+        watched(&watch_only_copy(&wallet)?.0)
+    );
+    Ok(())
+}
+
+/// The same on a wallet with more checkpoints than a copy keeps, after a scan that found a
+/// payment and no new block, as most polls do: the scan's update grows from the copy's sparser
+/// chain, and the copy, which agrees with the wallet on the recent checkpoints, is taken again.
+#[tokio::test]
+async fn a_copy_of_a_long_chain_is_taken_again_after_a_scan_with_no_new_block() -> anyhow::Result<()>
+{
+    let (_mem, mut wallet) = wallet_on_a_long_chain()?;
+    let tip = wallet.latest_checkpoint().block_id();
+    let payment = paying(funding(2), &[address(&wallet, 1)]);
+    let scan = wallet.prepare_sync()?;
+    let update = confirming(&scan.copies[0], tip, &[&payment], &[(EXTERNAL, 1)]);
+    let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
+    assert_eq!(wallet.apply_sync(scanned)?, SyncApplied::Applied);
+    assert_eq!(wallet.latest_checkpoint().block_id(), tip, "no new block");
+    assert!(blocks(&wallet).len() > RECENT_CHECKPOINTS + 1);
+
+    let scan = wallet.prepare_sync()?;
+    assert!(
+        scan.copies[0]
+            .tx_graph()
+            .get_tx(payment.compute_txid())
+            .is_some(),
+        "taken again"
+    );
+    assert_eq!(
+        watched(&scan.copies[0]),
+        watched(&watch_only_copy(&wallet)?.0)
+    );
+    Ok(())
+}
+
+/// A copy taken again after a scan that replaced the top blocks of a long chain watches what a
+/// new copy of the wallet watches, its stale checks compare the same edges and tip, and its
+/// floor is a new copy's, so a scan that reads below the checkpoints a new copy keeps is warned
+/// about however long the copy was kept.
+#[tokio::test]
+async fn a_copy_taken_again_after_a_reorg_watches_what_a_new_copy_watches() -> anyhow::Result<()> {
+    let (_mem, mut wallet) = wallet_on_a_long_chain()?;
+    let tip = wallet.latest_checkpoint().block_id();
+    let payment = paying(funding(2), &[address(&wallet, 1)]);
+    let scan = wallet.prepare_sync()?;
+    let update = confirming(&scan.copies[0], tip, &[&payment], &[(EXTERNAL, 1)]);
+    let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
+    assert_eq!(wallet.apply_sync(scanned)?, SyncApplied::Applied);
+
+    let scan = wallet.prepare_sync()?;
+    let branch = (38..=41).fold(scan.copies[0].latest_checkpoint(), |chain, height| {
+        chain.insert(block(height, 2))
+    });
+    let update = Update {
+        chain: Some(branch),
+        ..Update::default()
+    };
+    let scanned = scan.scan(&Passes::one(vec![(0, update)])).await;
+    assert_eq!(wallet.apply_sync(scanned)?, SyncApplied::Applied);
+    assert_eq!(wallet.latest_checkpoint().block_id(), block(41, 2));
+
+    let scan = wallet.prepare_sync()?;
+    assert!(
+        scan.copies[0]
+            .tx_graph()
+            .get_tx(payment.compute_txid())
+            .is_some(),
+        "taken again"
+    );
+    let (fresh, floor) = watch_only_copy(&wallet)?;
+    assert_eq!(watched(&scan.copies[0]), watched(&fresh));
+    let new = Prepared::of(&wallet, &fresh, floor);
+    assert_eq!(scan.prepared[0].edges, new.edges);
+    assert_eq!(scan.prepared[0].tip, new.tip);
+    assert_eq!(scan.prepared[0].floor, new.floor);
+    assert!(new.floor.is_some());
+    Ok(())
+}
+
+/// The copy of an imported key is taken again as the wallet's own is, and then watches what a
+/// new copy of that key's wallet watches.
+#[tokio::test]
+async fn a_copy_of_an_imported_key_taken_again_watches_what_a_new_copy_watches()
+-> anyhow::Result<()> {
+    let (mut mem, mut wallet) = new_wallet()?;
+    wallet.import_private_key(key(7), None)?;
+    let imported = wallet.imported_keys()[0].clone();
+    mem.anchor_imported_key(&imported)?;
+    let mut found = None;
+    for height in 1..=2_u8 {
+        let payment = paying(funding(height), &[imported.script_pubkey()]);
+        let update = confirming(
+            &wallet.imported_wallets[0].wallet,
+            block(u32::from(height), height),
+            &[&payment],
+            &[],
+        );
+        let applied = sync_with(&mut wallet, Passes::one(vec![(1, update)])).await?;
+        assert_eq!(applied, SyncApplied::Applied);
+        found = Some(payment.compute_txid());
+    }
+
+    let scan = wallet.prepare_sync()?;
+    let found = found.expect("two syncs");
+    assert!(
+        scan.copies[1].tx_graph().get_tx(found).is_some(),
+        "taken again"
+    );
+    let (fresh, _) = watch_only_copy(&wallet.imported_wallets[0].wallet)?;
+    assert_eq!(watched(&scan.copies[1]), watched(&fresh));
+    Ok(())
+}
+
+/// Scans with `scan` over `source` and applies the result, which must apply.
+async fn cbf_synced(wallet: &mut BMPWallet, scan: super::SyncScan, source: &CBFScanner) {
+    let scanned = scan.scan(source).await;
+    assert_eq!(
+        wallet.apply_sync(scanned).expect("applies"),
+        SyncApplied::Applied
+    );
+}
+
+/// Over compact block filters, a scan whose result applied leaves a copy that the next prepare
+/// takes again, and a scan from such a copy finds a payment to an address revealed since, in a
+/// new block. The first two copies are new: at genesis a copy watches the wallet's own lookahead.
+#[tokio::test]
+async fn a_copy_kept_from_a_cbf_scan_is_taken_again_and_finds_a_new_payment() -> anyhow::Result<()>
+{
+    let mut env = TestEnv::new()?;
+    env.mine_blocks(2)?;
+    let (_mem, mut wallet) = new_wallet()?;
+    let peer = env.p2p_socket_addr().expect("the node listens for peers");
+    let source = CBFScanner::new(vec![TrustedPeer::from_socket_addr(peer)]);
+    let amount = Amount::from_sat(100_000);
+    let mut paid = vec![];
+    for index in [0, 1] {
+        let to = wallet.peek_address(EXTERNAL, index).address;
+        paid.push(env.fund_address(&to, amount)?);
+        env.mine_blocks(1)?;
+        let scan = wallet.prepare_sync()?;
+        cbf_synced(&mut wallet, scan, &source).await;
+    }
+
+    let _ = wallet.wallet.reveal_addresses_to(EXTERNAL, 5).count();
+    let to = wallet.peek_address(EXTERNAL, 5).address;
+    paid.push(env.fund_address(&to, amount)?);
+    env.mine_blocks(1)?;
+    let scan = wallet.prepare_sync()?;
+    assert!(
+        scan.copies[0].tx_graph().get_tx(paid[1]).is_some(),
+        "the copy of the second scan, taken again"
+    );
+    assert_eq!(
+        watched(&scan.copies[0]),
+        watched(&watch_only_copy(&wallet)?.0)
+    );
+    cbf_synced(&mut wallet, scan, &source).await;
+    assert_eq!(wallet.wallet.balance().total(), amount * 3);
+
+    let scan = wallet.prepare_sync()?;
+    assert!(
+        scan.copies[0].tx_graph().get_tx(paid[2]).is_some(),
+        "the copy of the scan that found the payment, taken again"
+    );
     Ok(())
 }

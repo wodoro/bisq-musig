@@ -135,8 +135,10 @@ const LOOKAHEAD: u32 = STOP_GAP as u32;
 /// before its first sync completes gets it too; it then watches more scripts, without a repeat.
 pub const RESTORE_LOOKAHEAD: u32 = 1_000;
 
-/// The gap of unused external indices that a restore through [`BMPWallet::restore`] still
-/// crosses, and four fifths of it, beyond which each new trade reservation logs a warning.
+/// The gap of unused external indices that a restore through [`BMPWallet::restore`] crosses at
+/// most, within its first recovery pass, and four fifths of it, beyond which each new trade
+/// reservation logs a warning. A gap that spans the edge of a pass is crossed only up to
+/// [`STOP_GAP`] (see [`BMPWallet::release_address`]).
 const RESTORE_GAP: u32 = RESTORE_LOOKAHEAD - LOOKAHEAD;
 const RESTORE_GAP_WARNING: u32 = RESTORE_GAP / 5 * 4;
 
@@ -216,6 +218,11 @@ pub struct BMPWallet {
     /// Unique to this open wallet in the process, so that a sync prepared on it is never
     /// applied to another one, such as the restore of the same seed words after a close.
     instance: u64,
+    /// The scan copies of the last sync that applied, for the next prepare.
+    kept_copies: split_sync::KeptCopies,
+    /// Whether a reload of [`Self::end_restore_lookahead`] failed in this run, so that the
+    /// failures after it are logged at debug.
+    reload_failed: bool,
 }
 
 /// A new [`BMPWallet::instance`].
@@ -296,6 +303,12 @@ impl BMPWallet {
     /// Locks every held coin again, as a stop between a hold's row and its lock leaves the coin
     /// selectable.
     fn lock_reserved_coins(mut self) -> Result<Self> {
+        self.relock_reserved_coins()?;
+        Ok(self)
+    }
+
+    /// [`Self::lock_reserved_coins`] in place.
+    fn relock_reserved_coins(&mut self) -> Result<()> {
         let unlocked: Vec<OutPoint> = self
             .coin_reservations
             .to_vec()
@@ -309,7 +322,50 @@ impl BMPWallet {
             }
             self.persist()?;
         }
-        Ok(self)
+        Ok(())
+    }
+
+    /// Loads the HD wallet again with [`LOOKAHEAD`] once a restore's recovery is applied and
+    /// saved, as a restart loads it, so that the scans of the rest of the run derive and match
+    /// that many scripts per keychain past the revealed ones, not [`RESTORE_LOOKAHEAD`]. Called
+    /// right after a sync is saved. The reload drops the signing keys, which
+    /// [`Self::load_signers`] gives back at the next signature. A reload that fails leaves the
+    /// wallet as it is, correct and only slower to sync, and is tried again at the next applied
+    /// sync; only the first failure of a run is warned of.
+    fn end_restore_lookahead(&mut self) {
+        if self.wallet.latest_checkpoint().height() == 0
+            || self.wallet.spk_index().lookahead() <= LOOKAHEAD
+            || self.db.is_closed()
+        {
+            return;
+        }
+        let network = self.wallet.network();
+        match Self::load_hd_wallet(&mut self.db, network, LOOKAHEAD) {
+            Ok(Some(wallet)) => {
+                self.wallet = wallet;
+                self.signers_loaded = false;
+                tracing::info!("The recovery is applied: the wallet watches its normal lookahead.");
+                if let Err(e) = self.relock_reserved_coins() {
+                    tracing::warn!("The held coins could not be locked again: {e}");
+                }
+            }
+            Ok(None) => self.note_reload_failure("no wallet in the database"),
+            Err(e) => self.note_reload_failure(&e.to_string()),
+        }
+    }
+
+    fn note_reload_failure(&mut self, reason: &str) {
+        if std::mem::replace(&mut self.reload_failed, true) {
+            tracing::debug!(
+                reason,
+                "The wallet could not be loaded again after its recovery."
+            );
+        } else {
+            tracing::warn!(
+                reason,
+                "The wallet could not be loaded again after its recovery."
+            );
+        }
     }
 
     fn bip86_keys_from_seed_phrase(network: Network, mnemonic: &Mnemonic) -> Result<Bip86Keys> {
@@ -526,9 +582,12 @@ impl BMPWallet {
     ///
     /// TODO(ADR-0003 D4 (e)): no caller yet. Until the trade lifecycle releases addresses at
     /// conditions (2) to (4), with a trade id on each row, every trade keeps its addresses for
-    /// good and the gap of unused external indices grows by up to five per trade. A restore
-    /// through `BMPWallet::restore` still finds funds across a gap of up to
-    /// `RESTORE_LOOKAHEAD - STOP_GAP` indices; another BIP86 wallet stops at its own gap limit.
+    /// good and the gap of unused external indices grows by up to six per trade (a seller with a
+    /// Redirect reserve: the trade key, four addresses and the reserve's). A restore through
+    /// `BMPWallet::restore` finds funds past such a gap only within one recovery pass: the first
+    /// watches `RESTORE_LOOKAHEAD` indices, and a further pass runs only from a used index
+    /// within `STOP_GAP` of the last pass's edge, so only a gap of up to `STOP_GAP` is crossed
+    /// for sure. Another BIP86 wallet stops at its own gap limit.
     /// Call it only once no transaction paying to the address can still confirm. Returns
     /// whether the address was reserved.
     pub fn release_address(&mut self, script_pubkey: &ScriptBuf) -> Result<bool> {
@@ -742,7 +801,7 @@ impl BMPWallet {
         let salt = storage.persist_salt(Self::DB_NAME)?;
 
         let key = derive_key_from_password(password, &salt)?;
-        db.pragma_update(None, "key", key.as_str())?;
+        crate::persisted::apply_key(&db, key.as_str())?;
 
         Connection::init(
             &mut db,
@@ -782,6 +841,8 @@ impl BMPWallet {
             salt,
             key_verifier: key_verifier(&key),
             instance: next_instance(),
+            kept_copies: split_sync::KeptCopies::default(),
+            reload_failed: false,
         }
         .lock_reserved_coins()
     }
@@ -1785,7 +1846,7 @@ impl BMPWallet {
     ) -> Result<Self> {
         let mut db = storage.open(Self::DB_NAME)?;
         let key = derive_key_from_password(password, &salt)?;
-        db.pragma_update(None, "key", key.as_str())?;
+        crate::persisted::apply_key(&db, key.as_str())?;
 
         let mut wallet_opt = Self::load_hd_wallet(&mut db, network, LOOKAHEAD)?;
         // A chain still at genesis means no sync has completed, so this may be a restore whose
@@ -1845,6 +1906,8 @@ impl BMPWallet {
             salt,
             key_verifier: key_verifier(&key),
             instance: next_instance(),
+            kept_copies: split_sync::KeptCopies::default(),
+            reload_failed: false,
         }
         .lock_reserved_coins()
     }
@@ -1954,6 +2017,14 @@ impl ProtocolWalletApi for BMPWallet {
 
     fn is_utxo_locked(&self, utxo: OutPoint) -> bool {
         self.is_outpoint_locked(utxo)
+    }
+
+    fn is_recovering(&self) -> bool {
+        Self::is_recovering(self)
+    }
+
+    fn holds_no_trade_key(&self) -> bool {
+        self.key_reservations.is_empty()
     }
 
     /// The rows first, then the locks: a stop in between leaves held coins that the next load
@@ -2127,6 +2198,7 @@ impl WalletApi for BMPWallet {
         }
         self.copy_imported_txouts();
         self.persist()?;
+        self.end_restore_lookahead();
         Ok(())
     }
 
