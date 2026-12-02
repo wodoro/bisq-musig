@@ -2224,23 +2224,46 @@ async fn a_cbf_wallet_down_while_101_blocks_are_mined_syncs_them_after_a_restart
     let daemon = t.start(&env, Side::Seller).await?;
     wait_for_free_balance(daemon, FUNDING * 2).await?;
     // The halt the report names would heal at the next poll and still pass the wait above: no
-    // sync of the run may have ended in it. A node that halts after its last filter fails the
-    // sync as one that did not end on the shutdown instead, so that text fails the test too.
+    // sync of the restarted daemon may have ended in it. A node that halts after its last filter
+    // fails the sync as one that did not end on the shutdown instead, so that text fails the
+    // test too. The first daemon's log is left out: while the test mines 101 blocks live, the
+    // node's filter index lags its tip, the node drops the peer and one sync halts, which the
+    // next poll heals. The restarted daemon starts after the filter index caught up.
+    let mut logs: Vec<(u32, std::path::PathBuf)> = Vec::new();
     for file in std::fs::read_dir(t.dirs[Side::Seller as usize].path())? {
         let path = file?.path();
-        if path.extension().is_some_and(|e| e == "log") {
-            let log = std::fs::read_to_string(&path)?;
-            for halt in [
-                "stopped before producing updates",
-                "did not end on the shutdown",
-            ] {
-                ensure!(
-                    !log.contains(halt),
-                    "{} has a halted sync: {halt}",
-                    path.display()
-                );
-            }
+        let start = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| {
+                name.strip_prefix("musigd-")?
+                    .strip_suffix(".log")?
+                    .parse()
+                    .ok()
+            });
+        if let Some(start) = start {
+            logs.push((start, path));
         }
+    }
+    // Starts are numbered in order, so the restarted daemon has the highest number.
+    let (_, restarted) = logs
+        .iter()
+        .max()
+        .context("the restarted daemon has no log")?;
+    ensure!(
+        logs.len() == 2,
+        "expected the two logs of the seller, got {logs:?}"
+    );
+    let log = std::fs::read_to_string(restarted)?;
+    for halt in [
+        "stopped before producing updates",
+        "did not end on the shutdown",
+    ] {
+        ensure!(
+            !log.contains(halt),
+            "{} has a halted sync: {halt}",
+            restarted.display()
+        );
     }
     Ok(())
 }
