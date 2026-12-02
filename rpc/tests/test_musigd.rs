@@ -427,6 +427,42 @@ fn musigd_ends_when_its_parent_owner_is_killed() {
     );
 }
 
+/// INV-0009-26: SIGTERM, which bisq2's `Process.destroy()` and a service manager send, and SIGINT
+/// (Ctrl-C) stop the daemon cleanly: exit 0 and the cookie removed.
+#[cfg(unix)]
+#[test]
+fn musigd_exits_cleanly_and_removes_its_cookie_on_sigterm_and_sigint() {
+    for signal in ["TERM", "INT"] {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let wallet_dir = dir.path().join("wallet");
+        let mut daemon = Running(
+            musigd(&data_dir, &["--wallet-dir", wallet_dir.to_str().unwrap()])
+                .spawn()
+                .unwrap(),
+        );
+        wait_for_cookie(&mut daemon.0, &data_dir);
+
+        let sent = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(daemon.0.id().to_string())
+            .status()
+            .unwrap();
+        assert!(sent.success(), "kill -{signal}");
+        let status = wait_for_exit(&mut daemon.0, Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("musigd still runs 5 s after SIG{signal}"));
+        assert_eq!(
+            status.code(),
+            Some(exit_code::OK.into()),
+            "SIG{signal}: {status}"
+        );
+        assert!(
+            !data_dir.join(COOKIE_FILE).exists(),
+            "SIG{signal} left the cookie"
+        );
+    }
+}
+
 /// A process that is not a child of the test, killed on drop if still alive.
 #[cfg(unix)]
 struct Pid(u32);

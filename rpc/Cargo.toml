@@ -20,7 +20,7 @@ rand = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_with = { version = "3.21.0", features = ["base64", "hex"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { workspace = true }
 tonic = "0.14.6"
 tonic-prost = "0.14.6"

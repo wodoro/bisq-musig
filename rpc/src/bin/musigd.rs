@@ -407,6 +407,34 @@ async fn ended<T>(task: Option<JoinHandle<T>>, why: impl FnOnce(T) -> String) ->
     }
 }
 
+/// Resolves once SIGTERM or SIGINT (Ctrl-C) arrives. The handlers are in place on return, so a
+/// signal sent from then on can no longer kill the daemon before it removes its cookie.
+#[cfg(unix)]
+fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        let signal = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        };
+        info!("Got {signal}; stopping.");
+    })
+}
+
+/// Resolves once Ctrl-C arrives; its handler is set up on the first poll.
+#[cfg(not(unix))]
+#[expect(clippy::unnecessary_wraps, reason = "the same signature as on unix")]
+fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => info!("Got Ctrl-C; stopping."),
+            Err(_) => std::future::pending().await,
+        }
+    })
+}
+
 /// Why musigd stopped, with the exit code bisq2 acts on.
 enum Failure {
     Config(String),
@@ -750,6 +778,9 @@ async fn serve(
         .map_err(|e| Failure::other(format!("cannot listen on {addr}: {e}")))?;
     let port = listener.local_addr().map_err(Failure::other)?.port();
     let token = AuthToken::generate();
+    // Before the cookie, so that a stop signal never leaves it behind.
+    let stop_signal = stop_signal()
+        .map_err(|e| Failure::other(format!("cannot handle the stop signals: {e}")))?;
     // Written only now, so that the cookie never names a port that is not ours.
     let cookie = Cookie {
         pid: std::process::id(),
@@ -791,6 +822,7 @@ async fn serve(
             info!("The owner process ended; stopping.");
             Ok(())
         }
+        () = stop_signal => Ok(()),
         reason = wallet_sync_ended => {
             Err(Failure::Other(format!("the BMP wallet sync task ended: {reason}")))
         }
