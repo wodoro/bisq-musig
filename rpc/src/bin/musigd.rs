@@ -103,9 +103,9 @@ struct Cli {
     #[arg(long = "wallet-peer")]
     wallet_peers: Vec<String>,
 
-    /// Seconds between BMP wallet re-syncs. Integration tests lower this so they don't have to
-    /// wait out the default.
-    #[arg(long)]
+    /// Seconds between BMP wallet re-syncs and chain engine syncs, at least 1. Integration tests
+    /// lower this so they don't have to wait out the default.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     wallet_poll_secs: Option<u64>,
 
     /// Developer only: also serve the legacy walletrpc.Wallet service for musig-cli, backed by
@@ -331,17 +331,6 @@ const fn unwatched_warning(has_peers: bool, network: Network) -> Option<&'static
     })
 }
 
-/// How often a running chain engine syncs.
-fn engine_sync_period(wallet_poll_secs: Option<u64>) -> Result<Duration, Failure> {
-    match wallet_poll_secs.unwrap_or(DEFAULT_CHAIN_WATCH_SECS) {
-        0 => Err(Failure::config(
-            "the chain engine (--chain-watch, or compact block filters with a --wallet-peer on \
-             regtest) needs a --wallet-poll-secs of at least 1",
-        )),
-        secs => Ok(Duration::from_secs(secs)),
-    }
-}
-
 /// The chain engine on a compact block filter node of the wallet's peers, which also sends the
 /// trade txs. It scans from above the node's checkpoint, the lowest height it has a header for.
 fn cbf_chain_engine(cbf: &CbfChain, outbox: Arc<StoreOutbox>) -> Arc<ChainEngine> {
@@ -390,7 +379,7 @@ async fn with_chain_watch(
             ));
         }
     };
-    let period = engine_sync_period(cli.wallet_poll_secs)?;
+    let period = Duration::from_secs(cli.wallet_poll_secs.unwrap_or(DEFAULT_CHAIN_WATCH_SECS));
     let musig = match estimator {
         Some(estimator) => musig.with_fee_estimator(estimator),
         None => musig,
@@ -1074,16 +1063,12 @@ mod tests {
     }
 
     #[test]
-    fn a_running_chain_engine_needs_a_poll_period_of_at_least_one_second() {
-        assert!(matches!(
-            engine_sync_period(Some(0)),
-            Err(Failure::Config(message)) if message.contains("--wallet-poll-secs")
-        ));
-        assert!(matches!(engine_sync_period(Some(1)), Ok(d) if d == Duration::from_secs(1)));
-        assert!(matches!(
-            engine_sync_period(None),
-            Ok(d) if d == Duration::from_secs(DEFAULT_CHAIN_WATCH_SECS)
-        ));
+    fn a_poll_period_is_at_least_one_second() {
+        let parse = |secs: &str| {
+            Cli::try_parse_from(["musigd", "--data-dir", "d", "--wallet-poll-secs", secs])
+        };
+        assert!(parse("0").is_err());
+        assert_eq!(parse("1").unwrap().wallet_poll_secs, Some(1));
     }
 
     /// INV-0009-07: every option is reviewed, and none carries a secret.

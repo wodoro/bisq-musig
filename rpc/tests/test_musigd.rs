@@ -303,6 +303,45 @@ fn musigd_refuses_partial_credentials_and_unknown_options_with_exit_78() {
     }
 }
 
+/// A poll period of 0 would spin the wallet's and the chain engine's sync loops, so it is refused
+/// on every path, with or without a chain engine.
+#[test]
+fn musigd_refuses_a_wallet_poll_period_of_zero_with_exit_78() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet_dir = dir.path().join("wallet");
+    let wallet_dir = wallet_dir.to_str().unwrap();
+    for extra in [
+        &[][..],
+        &["--chain-watch"],
+        &["--wallet-dir", wallet_dir, "--wallet-peer", "127.0.0.1:1"],
+        &[
+            "--wallet-dir",
+            wallet_dir,
+            "--wallet-peer",
+            "127.0.0.1:1",
+            "--wallet-network",
+            "signet",
+        ],
+    ] {
+        let args = [&["--wallet-poll-secs", "0"][..], extra].concat();
+        let mut command = musigd(&dir.path().join("data"), &args);
+        command.stderr(Stdio::piped());
+        let mut child = Running(command.spawn().unwrap());
+        let status = wait_for_exit(&mut child.0, START_TIMEOUT).expect("exits");
+        assert_eq!(status.code(), Some(exit_code::CONFIG.into()), "{args:?}");
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(stderr.contains("--wallet-poll-secs"), "{args:?}: {stderr}");
+        assert!(!dir.path().join("data").join(COOKIE_FILE).exists());
+    }
+}
+
 /// Off regtest a wallet without a `--wallet-peer` never syncs, so musigd does not start, with
 /// `--chain-watch` too: the node then watches the trades, not the wallet.
 #[test]
