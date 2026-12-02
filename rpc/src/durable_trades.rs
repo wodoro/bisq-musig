@@ -24,14 +24,19 @@
 //! still lists only when every row and outbox entry loaded, as a coin released before may since
 //! be another trade's.
 //!
+//! A load whose abort of a setup row fails goes on all the same, as the defence of the other
+//! trades must not wait for the disk: the setup is not served, its coins stay locked, and the
+//! abort is written again until it is on disk.
+//!
 //! Restart rule: the store loads without the wallet, so a sync that holds the wallet delays no
 //! watch, resubmission or answer that needs none. The coin steps of the restart wait for the first
 //! use of the wallet, which runs them before anything else ([`DurableTrades::reconcile`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use bdk_wallet::bitcoin::{Network, OutPoint, consensus};
 use chain::observe::Submission;
@@ -59,6 +64,14 @@ use crate::trade_wallet::{TradeWallet, TradeWalletGuard, WaitDeadline, lock_by};
 
 const STORE_LOCKED: &str = "the trade store is locked: open the wallet first";
 const STORE_FAILURE: &str = "trade store failure";
+
+/// The least time between two retries of a store that does not sync. Each retry is a write
+/// transaction with its syncs, which on a failing disk can take seconds while it holds the store's
+/// one connection, so a commit or an outbox write waits behind it: a few seconds leave the
+/// connection free most of the time, and a disk that recovers serves calls again soon after. The
+/// chain driver, which retries where an engine runs, ticks every 10 s by default, so this bounds
+/// only shorter ticks and the calls that retry without an engine.
+pub(crate) const STORE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Why a stored trade is not served.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -133,6 +146,57 @@ struct Reloaded {
     all_loaded: bool,
     /// The coins still listed by rows that an earlier run aborted.
     leftovers: Vec<(String, Vec<OutPoint>)>,
+}
+
+/// Paces the retries of a sync that failed: one at a time, at most one per
+/// [`STORE_RETRY_INTERVAL`].
+#[derive(Default)]
+struct RetryPace {
+    /// When the last sync started; held while one runs.
+    last: Mutex<Option<Instant>>,
+    /// How far tests moved the clock on; zero otherwise.
+    skew: Mutex<Duration>,
+    /// The syncs so far.
+    syncs: AtomicUsize,
+}
+
+impl RetryPace {
+    fn now(&self) -> Instant {
+        Instant::now() + *lock(&self.skew)
+    }
+
+    /// The turn to retry, held until the retry ends: `None` while another runs, or within
+    /// [`STORE_RETRY_INTERVAL`] of the start of the last sync.
+    fn turn(&self) -> Option<MutexGuard<'_, Option<Instant>>> {
+        let mut last = match self.last.try_lock() {
+            Ok(last) => last,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        let now = self.now();
+        if last.is_some_and(|last| now.saturating_duration_since(last) < STORE_RETRY_INTERVAL) {
+            return None;
+        }
+        *last = Some(now);
+        Some(last)
+    }
+
+    /// The turn of the load's sync, which starts the interval to the first retry.
+    fn first(&self) -> MutexGuard<'_, Option<Instant>> {
+        let mut last = lock(&self.last);
+        *last = Some(self.now());
+        last
+    }
+
+    /// Syncs `store`, in a turn.
+    fn sync(
+        &self,
+        _turn: &MutexGuard<'_, Option<Instant>>,
+        store: &TradeStore,
+    ) -> Result<(), StoreError> {
+        self.syncs.fetch_add(1, Ordering::SeqCst);
+        store.sync()
+    }
 }
 
 /// Whether the trade store is loaded, for a use of the wallet that must wait for the coin steps
@@ -217,6 +281,8 @@ pub(crate) struct DurableTrades {
     /// no client call is served until a sync succeeds, while the driver watches the trades and
     /// sends their queued txs again.
     unsynced: AtomicBool,
+    /// Paces the retries of the sync.
+    retries: RetryPace,
     /// Served trades that a reload left without a part of their defence: one whose chain watch
     /// could not be set up, or whose stored outbox entry does not load and is not sent.
     degraded: Mutex<BTreeSet<String>>,
@@ -232,6 +298,11 @@ pub(crate) struct DurableTrades {
     /// Coins that aborted rows of an earlier run still list, held back by the release rule as a
     /// row or outbox entry did not load: reported as pending, released by no call of this run.
     held_back: Mutex<BTreeMap<String, Vec<OutPoint>>>,
+    /// Setups that a load aborted in memory but could not abort on disk, as on a full disk, with
+    /// the coins that their rows list. Their coins stay locked, as their rows are still setups,
+    /// and the abort is written again with the retries of the sync ([`Self::settled`]); once it is
+    /// on disk the coins go to their release.
+    unaborted: Mutex<BTreeMap<String, Vec<OutPoint>>>,
 }
 
 impl DurableTrades {
@@ -275,11 +346,31 @@ impl DurableTrades {
     /// not await, so a caller that gives up cannot stop it half way.
     ///
     /// A store whose sync fails is loaded all the same, as the defence of its trades must not
-    /// wait for the disk, and this is `STORE_FAILURE` until a later call's sync succeeds.
+    /// wait for the disk, and this is `STORE_FAILURE` until a retry of the sync succeeds
+    /// ([`Self::settled`]).
     pub(crate) async fn load(
         &self,
         models: &TradeModelMemoryStore,
         wallet: &dyn TradeWallet,
+    ) -> Result<(), Status> {
+        self.load_as(models, wallet, false).await
+    }
+
+    /// [`Self::load`] for the chain driver's tick: where a chain engine runs, only this retries
+    /// a sync that failed ([`Self::settled`]).
+    pub(crate) async fn load_by_driver(
+        &self,
+        models: &TradeModelMemoryStore,
+        wallet: &dyn TradeWallet,
+    ) -> Result<(), Status> {
+        self.load_as(models, wallet, true).await
+    }
+
+    async fn load_as(
+        &self,
+        models: &TradeModelMemoryStore,
+        wallet: &dyn TradeWallet,
+        by_driver: bool,
     ) -> Result<(), Status> {
         let Some(dir) = &self.dir else {
             return Ok(());
@@ -289,11 +380,11 @@ impl DurableTrades {
             return Ok(());
         }
         if let Some(store) = self.store() {
-            return self.synced(&store);
+            return self.settled(&store, by_driver);
         }
         let _opening = self.opening.lock().await;
         if let Some(store) = self.store() {
-            return self.synced(&store);
+            return self.settled(&store, by_driver);
         }
         let key = wallet.trade_store_key().await.map_err(|e| {
             if e.downcast_ref::<WalletNotOpen>().is_some() {
@@ -310,7 +401,7 @@ impl DurableTrades {
         // The key setup, pragma checks and the reload's reads and writes wait for the disk.
         let store = Arc::new(blocking(|| TradeStore::open(dir, &key)).map_err(fail)?);
         drop(key);
-        let synced = store.sync();
+        let synced = self.retries.sync(&self.retries.first(), &store);
         match &synced {
             Ok(()) => self.unsynced.store(false, Ordering::SeqCst),
             Err(e) if !self.unsynced.swap(true, Ordering::SeqCst) => error!(
@@ -369,23 +460,98 @@ impl DurableTrades {
         synced.map_err(|e| store_status(&e))
     }
 
-    /// Ok once the loaded store has synced since its open, retrying the sync if it has not.
-    fn synced(&self, store: &TradeStore) -> Result<(), Status> {
-        if !self.unsynced.load(Ordering::SeqCst) {
+    /// Ok once the loaded store has synced since its open. While it has not, or while a setup
+    /// abort that the load could not write is left, they are retried by the chain driver's tick
+    /// where a chain engine runs, and by any call otherwise: never by a client call ahead of the
+    /// driver's commits and outbox writes. A retry runs one at a time and at most once per
+    /// [`STORE_RETRY_INTERVAL`]; every other call answers at once, without touching the disk,
+    /// `STORE_FAILURE` while the store has not synced.
+    fn settled(&self, store: &TradeStore, by_driver: bool) -> Result<(), Status> {
+        if !self.unsynced.load(Ordering::SeqCst) && lock(&self.unaborted).is_empty() {
             return Ok(());
         }
-        match store.sync() {
-            Ok(()) => {
-                if self.unsynced.swap(false, Ordering::SeqCst) {
-                    info!("The trade store synced: trade calls are served again.");
-                }
-                Ok(())
-            }
-            Err(e) => {
+        let may_retry = by_driver || self.engine.get().is_none();
+        if let Some(turn) = may_retry.then(|| self.retries.turn()).flatten() {
+            self.retry(&turn, store);
+        }
+        if self.unsynced.load(Ordering::SeqCst) {
+            return Err(error::status(Reason::StoreFailure, STORE_FAILURE));
+        }
+        Ok(())
+    }
+
+    /// The sync if it failed, and then the setup aborts that the load could not write.
+    fn retry(&self, turn: &MutexGuard<'_, Option<Instant>>, store: &TradeStore) {
+        if self.unsynced.load(Ordering::SeqCst) {
+            if let Err(e) = self.retries.sync(turn, store) {
                 debug!(error = %e, "The trade store still does not sync.");
-                Err(store_status(&e))
+                return;
+            }
+            if self.unsynced.swap(false, Ordering::SeqCst) {
+                info!("The trade store synced: trade calls are served again.");
             }
         }
+        self.retry_aborts(store);
+    }
+
+    /// Writes the aborts that the load could not, as [`Self::abort_setup`] does: once one is on
+    /// disk, its coins go to the release ([`Self::retry_releases`]). A row that is neither a
+    /// setup nor aborted any more keeps its coins held back for this run.
+    fn retry_aborts(&self, store: &TradeStore) {
+        let pending: Vec<_> = lock(&self.unaborted)
+            .iter()
+            .map(|(id, coins)| (id.clone(), coins.clone()))
+            .collect();
+        for (trade_id, coins) in pending {
+            // A row already `aborted` is of a failed write that was applied: written again, as
+            // its sync may have failed.
+            let written = match store.abort_setup(&trade_id) {
+                Ok(false) => store.rewrite_abort(&trade_id),
+                written => written,
+            };
+            match written {
+                Ok(true) => {
+                    info!(
+                        trade_id,
+                        "A trade setup that the restart aborted is aborted on disk now."
+                    );
+                    lock(&self.unaborted).remove(&trade_id);
+                    if !coins.is_empty() {
+                        lock(&self.releases).insert(trade_id, coins);
+                    }
+                }
+                Ok(false) => {
+                    error!(
+                        trade_id,
+                        "The row of a trade setup that the restart aborted is no longer a setup: \
+                         another daemon may use this directory. Its coins stay locked."
+                    );
+                    lock(&self.unaborted).remove(&trade_id);
+                    lock(&self.held_back).insert(trade_id, coins);
+                }
+                Err(e) => debug!(trade_id, error = %e, "A setup abort is still not written."),
+            }
+        }
+    }
+
+    /// The trades whose coins no call of this run releases yet, with those coins: held back by
+    /// the release rule, or of a setup whose abort is not on disk.
+    fn kept_coins(&self) -> BTreeMap<String, Vec<OutPoint>> {
+        let mut kept = lock(&self.held_back).clone();
+        kept.extend(lock(&self.unaborted).clone());
+        kept
+    }
+
+    /// Moves the clock of the sync's retries on by [`STORE_RETRY_INTERVAL`].
+    #[cfg(test)]
+    pub(crate) fn pass_store_retry_interval(&self) {
+        *lock(&self.retries.skew) += STORE_RETRY_INTERVAL;
+    }
+
+    /// How many syncs of the store this ran.
+    #[cfg(test)]
+    pub(crate) fn store_syncs(&self) -> usize {
+        self.retries.syncs.load(Ordering::SeqCst)
     }
 
     /// [`Self::load`], then the coin steps in the wallet as its first use would run them; a
@@ -461,7 +627,7 @@ impl DurableTrades {
             self.release_coins(Some(&*store), wallet, models, &trade_id, coins);
         }
         if all_loaded {
-            release_stray_coin_locks(models, &self.queued(), wallet);
+            release_stray_coin_locks(models, &self.queued(), &self.kept_coins(), wallet);
         }
     }
 
@@ -586,7 +752,7 @@ impl DurableTrades {
                 RowStatus::Setup | RowStatus::Aborted => {
                     match setup_coins(&row.record) {
                         Some(coins) if row.state_seq == 0 => {
-                            self.reload_setup(store, row, coins, &mut reloaded)?;
+                            self.reload_setup(store, row, coins, &mut reloaded);
                         }
                         coins => {
                             // Not aborted, as it may be a live trade's row whose status was
@@ -612,38 +778,52 @@ impl DurableTrades {
         Ok(reloaded)
     }
 
-    /// Aborts a row that is still a setup and keeps its `coins` for their release.
+    /// Aborts a row that is still a setup and keeps its `coins` for their release. An abort that
+    /// fails leaves the setup aborted in memory only, with its coins kept locked, until a retry
+    /// writes it ([`Self::retry_aborts`]): the load goes on.
     fn reload_setup(
         &self,
         store: &TradeStore,
         row: StoredTrade,
         coins: Vec<OutPoint>,
         reloaded: &mut Reloaded,
-    ) -> Result<(), StoreError> {
+    ) {
         let trade_id = row.trade_id;
         if row.status == RowStatus::Setup {
-            // Kept at once, so that a load that fails after this abort, or on a write that was
-            // applied all the same, leaves the coins to the next one, which reads the row as
-            // aborted. No release runs before a load succeeds, and the next one aborts a row
-            // that is still a setup.
-            let aborted = store.abort_setup(&trade_id);
-            if !matches!(aborted, Ok(false)) && !coins.is_empty() {
-                lock(&self.releases).insert(trade_id.clone(), coins);
-            }
-            if aborted? {
-                info!(trade_id, "Trade setup aborted by the restart.");
-            } else {
-                error!(
+            // Kept at once, so that a load that fails after this abort leaves the coins to the
+            // next one, which reads the row as aborted. No release runs before a load succeeds.
+            match store.abort_setup(&trade_id) {
+                Ok(true) => {
+                    lock(&self.unaborted).remove(&trade_id);
+                    if !coins.is_empty() {
+                        lock(&self.releases).insert(trade_id.clone(), coins);
+                    }
+                    info!(trade_id, "Trade setup aborted by the restart.");
+                }
+                Ok(false) => error!(
                     trade_id,
                     "A trade setup went on while it was being aborted: another daemon may use \
                      this directory."
-                );
+                ),
+                Err(e) => {
+                    // The write may have been applied all the same: the retry finds the row
+                    // aborted then, and writes it again.
+                    error!(
+                        trade_id,
+                        error = %e,
+                        "The restart's abort of a trade setup is not written: the setup is not \
+                         served, and its coins stay locked until a retry writes the abort."
+                    );
+                    lock(&self.unaborted).insert(trade_id.clone(), coins);
+                }
             }
-        } else if !coins.is_empty() && !lock(&self.releases).contains_key(&trade_id) {
+        } else if !coins.is_empty()
+            && !lock(&self.releases).contains_key(&trade_id)
+            && !lock(&self.unaborted).contains_key(&trade_id)
+        {
             reloaded.leftovers.push((trade_id.clone(), coins));
         }
         lock(&self.unavailable).insert(trade_id, Unavailable::Aborted);
-        Ok(())
     }
 
     /// Serves the trade of a row that cannot be read to no call, and leaves the row as it is.
@@ -1040,12 +1220,10 @@ impl DurableTrades {
         lock(&self.releases).get(trade_id).cloned()
     }
 
-    /// The coins of the aborted setup `trade_id` that the release rule holds back in this run.
+    /// The coins of the aborted setup `trade_id` that the release rule holds back in this run,
+    /// or that stay locked as its abort is not on disk yet.
     pub(crate) fn held_back(&self, trade_id: &str) -> Vec<OutPoint> {
-        lock(&self.held_back)
-            .get(trade_id)
-            .cloned()
-            .unwrap_or_default()
+        self.kept_coins().remove(trade_id).unwrap_or_default()
     }
 
     /// The coins that the trades in `models` and the queued txs spend: a deposit's inputs, or a
@@ -1518,7 +1696,8 @@ fn restore_reserve_holds(models: &TradeModelMemoryStore, wallet: &mut dyn Protoc
 /// released, unless a queued tx spends the reserve or it cannot be read, and a held coin keeps
 /// its lock. The hold of a released trade is logged as the chain driver logs it, as the first
 /// sync after a restart may store the release before this sweep runs in its wallet work. A lock
-/// of any other kind must not be added without changing this sweep.
+/// of any other kind must not be added without changing this sweep. The coins in `kept`, of
+/// setups that no call releases yet, and their holds stay.
 /// It fails closed: if the inputs of one trade cannot be read, the Redirect reserve of a holding
 /// trade can be read neither from its record nor from the wallet's hold, or an outbox entry did
 /// not load, its coins cannot be told from stray ones, so nothing is released. A trade whose
@@ -1528,6 +1707,7 @@ fn restore_reserve_holds(models: &TradeModelMemoryStore, wallet: &mut dyn Protoc
 fn release_stray_coin_locks(
     models: &TradeModelMemoryStore,
     queued: &[OutboxEntry],
+    kept: &BTreeMap<String, Vec<OutPoint>>,
     wallet: &mut dyn ProtocolWalletApi,
 ) {
     let models: Vec<_> = lock(models).values().map(Arc::clone).collect();
@@ -1543,6 +1723,9 @@ fn release_stray_coin_locks(
     // Holders whose reserve cannot be read: the coin of such a hold is known only by the hold.
     let mut unreadable = BTreeSet::new();
     let mut owned = spent_by_queue.clone();
+    // The coins of setups that no call releases yet, and any hold of theirs, stay.
+    holders.extend(kept.keys().cloned());
+    owned.extend(kept.values().flatten());
     for model in &models {
         let inputs = match model.lock() {
             Ok(model) => {
@@ -1660,7 +1843,7 @@ pub(crate) mod tests {
         /// the queue for it, so a call made after the count is seen comes after it. A task that
         /// has used up its budget with the runtime is counted before it is in the queue: a test
         /// that counts must not do so much in one poll.
-        pub(crate) lock_calls: std::sync::atomic::AtomicUsize,
+        pub(crate) lock_calls: AtomicUsize,
     }
 
     impl StoreWallet {
@@ -4567,5 +4750,98 @@ pub(crate) mod tests {
         assert_eq!(wallet.reserved_utxos(), hold, "the hold stays");
         assert!(wallet.is_utxo_locked(reserve), "and the coin's lock");
         Ok(())
+    }
+
+    /// The `STORE_FAILURE` of a load that a store which does not sync refuses, if it is one.
+    fn refused_unsynced(load: Result<(), Status>) -> bool {
+        load.err()
+            .and_then(|e| error::detail(&e))
+            .is_some_and(|detail| detail.reason() == Reason::StoreFailure)
+    }
+
+    /// While the store does not sync, the chain driver's tick retries the sync, at most once per
+    /// interval; a client call answers at once without touching the disk, so the driver's own
+    /// writes never wait behind a sync that a client started.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_does_not_sync_is_retried_by_the_driver_once_per_interval() -> Result<()> {
+        use crate::trade_store::FailingDirSync;
+
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        Run::new(dir.path(), &chain)
+            .durable
+            .load(&TradeModelMemoryStore::default(), &wallet)
+            .await?;
+        let fault = FailingDirSync::new(dir.path())?;
+        let run = Run::new(dir.path(), &chain);
+        let (durable, models) = (&run.durable, &run.models);
+        let call = || durable.load(models, &wallet);
+        let tick = || durable.load_by_driver(models, &wallet);
+        assert!(refused_unsynced(call().await));
+        assert!(durable.store().is_some(), "loaded");
+        assert_eq!(durable.store_syncs(), 1);
+        for _ in 0..3 {
+            assert!(refused_unsynced(call().await));
+            assert!(refused_unsynced(tick().await));
+        }
+        assert_eq!(durable.store_syncs(), 1, "none within the interval");
+        durable.pass_store_retry_interval();
+        assert!(refused_unsynced(call().await));
+        assert_eq!(durable.store_syncs(), 1, "none by a client call");
+        assert!(refused_unsynced(tick().await));
+        assert!(refused_unsynced(tick().await));
+        assert_eq!(durable.store_syncs(), 2, "one per interval");
+
+        drop(fault);
+        assert!(refused_unsynced(call().await));
+        assert!(refused_unsynced(tick().await));
+        durable.pass_store_retry_interval();
+        tick().await?;
+        call().await?;
+        assert_eq!(durable.store_syncs(), 3);
+        Ok(())
+    }
+
+    /// Without a chain engine, and so without a driver, the calls retry the sync themselves, one
+    /// per interval.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_chain_engine_the_calls_retry_the_sync_once_per_interval() -> Result<()> {
+        use crate::trade_store::FailingDirSync;
+
+        let dir = tempfile::tempdir()?;
+        let wallet = StoreWallet::new(TestWallet::funded(0));
+        let models = TradeModelMemoryStore::default();
+        let in_dir = || DurableTrades::in_dir(dir.path().to_path_buf(), Arc::default());
+        in_dir().load(&models, &wallet).await?;
+        let fault = FailingDirSync::new(dir.path())?;
+        let durable = in_dir();
+        for _ in 0..3 {
+            assert!(refused_unsynced(durable.load(&models, &wallet).await));
+        }
+        assert_eq!(durable.store_syncs(), 1);
+        durable.pass_store_retry_interval();
+        for _ in 0..3 {
+            assert!(refused_unsynced(durable.load(&models, &wallet).await));
+        }
+        assert_eq!(durable.store_syncs(), 2);
+        drop(fault);
+        durable.pass_store_retry_interval();
+        durable.load(&models, &wallet).await?;
+        assert_eq!(durable.store_syncs(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn one_store_retry_runs_at_a_time() {
+        let pace = RetryPace::default();
+        let turn = pace.turn().expect("the first");
+        *lock(&pace.skew) += STORE_RETRY_INTERVAL;
+        assert!(pace.turn().is_none(), "while one runs");
+        drop(turn);
+        assert!(pace.turn().is_some(), "an interval after its start");
+        assert!(pace.turn().is_none(), "within the interval");
     }
 }

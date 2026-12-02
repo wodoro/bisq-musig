@@ -210,7 +210,11 @@ impl ChainDriver {
         // The stored trades are watched from the first tick after the wallet opens, also with
         // no `Musig` call, and also while the wallet is held.
         if let Some(trade_wallet) = &self.trade_wallet {
-            if let Err(e) = self.durable.load(&self.trade_models, &**trade_wallet).await {
+            if let Err(e) = self
+                .durable
+                .load_by_driver(&self.trade_models, &**trade_wallet)
+                .await
+            {
                 debug!(error = %e, "The trade store is not open or not synced yet.");
             }
         }

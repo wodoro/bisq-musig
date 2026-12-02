@@ -218,14 +218,27 @@ impl MusigImpl {
         trade_id: &str,
         needed: impl FnOnce(&TradeModel) -> bool + Send + 'static,
     ) -> Result<Option<u32>> {
+        Ok(match self.clock_tip_when(trade_id, needed).await? {
+            TipRead::Read(tip) => tip,
+            TipRead::Skipped => None,
+        })
+    }
+
+    /// [`Self::clock_tip_if`], telling a tip that was not read, as `needed` said none was, from
+    /// one read without a clock to read it from.
+    async fn clock_tip_when(
+        &self,
+        trade_id: &str,
+        needed: impl FnOnce(&TradeModel) -> bool + Send + 'static,
+    ) -> Result<TipRead> {
         // An unknown trade fails in the step itself, with its own error.
         let Ok(model) = self.trade_model(trade_id) else {
-            return self.clock_tip().await;
+            return self.clock_tip().await.map(TipRead::Read);
         };
         if run_blocking(move || Ok(needed(&*lock_trade_model(&model)?))).await? {
-            self.clock_tip().await
+            self.clock_tip().await.map(TipRead::Read)
         } else {
-            Ok(None)
+            Ok(TipRead::Skipped)
         }
     }
 
@@ -658,6 +671,34 @@ fn decode_own_tx(bytes: &[u8]) -> Result<Transaction> {
         error!(error = %e, "A tx of the daemon's own response does not decode.");
         error::status(Reason::InternalError, "the step failed inside the daemon")
     })
+}
+
+/// A chain tip that a call reads before it locks its trade.
+#[derive(Clone, Copy, Debug)]
+enum TipRead {
+    /// Read, `None` without a clock to read it from.
+    Read(Option<u32>),
+    /// Not read, as the trade had what the tip would start.
+    Skipped,
+}
+
+/// The tip that a seller's release records, from what was `read` before the trade was locked:
+/// none if no tip was read, as the trade kept one then. Refused, to be retried, if the trade
+/// keeps none any more: a failed commit since dropped the tip that kept it, and the release would
+/// record no `t_F`, which would postpone its Swap Tx (ADR-0002 D4).
+fn release_tip_to_record(model: &TradeModel, read: TipRead) -> Result<Option<u32>> {
+    match read {
+        TipRead::Read(tip) => Ok(tip),
+        TipRead::Skipped
+            if model.released_tip().is_none() && model.pending_release_tip().is_none() =>
+        {
+            Err(error::status(
+                Reason::DaemonNotReady,
+                "the release's chain tip changed while the call waited; retry",
+            ))
+        }
+        TipRead::Skipped => Ok(None),
+    }
 }
 
 /// Locks a trade model. One whose lock was poisoned by a panicking handler may be half updated,
@@ -1526,18 +1567,19 @@ impl musig_server::Musig for MusigImpl {
         // t_F, read before the trade changes: the Swap Tx is due from it (ADR-0002 D4). A retry
         // keeps the first, so it reads none.
         let release_tip = if request.get_ref().seller_ready_to_release {
-            self.clock_tip_if(&request.get_ref().trade_id, |m| {
+            self.clock_tip_when(&request.get_ref().trade_id, |m| {
                 !m.am_buyer() && m.released_tip().is_none() && m.pending_release_tip().is_none()
             })
             .await?
         } else {
-            None
+            TipRead::Skipped
         };
         self.handle_musig_request(request, move |request, trade_model| {
             if trade_model.am_buyer() {
                 return Err(error::status(Reason::IllegalState, "operation only available for seller"));
             }
             if request.seller_ready_to_release {
+                let release_tip = release_tip_to_record(trade_model, release_tip)?;
                 trade_model.compute_signed_swap_tx()?;
                 trade_model.set_seller_ready_to_release()?;
                 // Before the tip: a state that keeps the share also records no release.
@@ -7412,7 +7454,7 @@ mod tests {
     }
 
     /// A restart while the store does not sync loads the trades for the chain driver, but serves
-    /// no call, as a row it read may not be durable yet, until a call finds the sync working.
+    /// no call, as a row it read may not be durable yet, until a retry finds the sync working.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_restart_while_the_store_does_not_sync_serves_no_call_until_it_does() {
@@ -7439,8 +7481,43 @@ mod tests {
         let again = call().await.unwrap_err();
         assert_eq!(reason_of(&again), Reason::StoreFailure, "{again}");
         drop(fault);
+        // A call retries the sync, with no chain driver here, once per interval.
+        let within = call().await.unwrap_err();
+        assert_eq!(reason_of(&within), Reason::StoreFailure, "{within}");
+        restarted.durable.pass_store_retry_interval();
         let served = status(&restarted, &id).await.unwrap();
         assert_eq!(served, ("live".into(), "Deposit".into(), 1));
+    }
+
+    /// A release that read no tip, as the trade kept one when it looked, is refused for a retry
+    /// if the trade keeps none by the time the step runs: a failed commit that wrote nothing
+    /// dropped the kept tip meanwhile, and the release would record no `t_F`. The interleaving
+    /// needs a concurrent retry between the read and the step, so the rule is tested on its own.
+    #[test]
+    fn a_release_that_read_no_tip_is_refused_once_the_trade_keeps_none() {
+        use crate::protocol::trade_tests::Trade;
+
+        let mut seller = Trade::set_up(true).unwrap().seller.model;
+        let refused = release_tip_to_record(&seller, TipRead::Skipped).unwrap_err();
+        assert_eq!(reason_of(&refused), Reason::DaemonNotReady, "{refused}");
+        assert_eq!(
+            release_tip_to_record(&seller, TipRead::Read(Some(5))).unwrap(),
+            Some(5)
+        );
+        let no_clock = release_tip_to_record(&seller, TipRead::Read(None)).unwrap();
+        assert_eq!(no_clock, None, "a tip read with no clock to read it from");
+        seller.record_release_tip(7);
+        assert_eq!(
+            release_tip_to_record(&seller, TipRead::Skipped).unwrap(),
+            None,
+            "kept"
+        );
+        seller.forget_pending_release_tip();
+        assert_eq!(
+            release_tip_to_record(&seller, TipRead::Skipped).unwrap(),
+            None,
+            "recorded"
+        );
     }
 
     /// A release that the seller's state refuses records no release tip, with a store and

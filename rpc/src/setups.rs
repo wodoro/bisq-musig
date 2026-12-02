@@ -272,7 +272,10 @@ impl SetupAbort {
     /// no client call needed.
     pub(crate) async fn sweep_once(&self) {
         if let Err(e) = self.durable.load(&self.models, &*self.wallet).await {
-            debug!(error = %e.message(), "No setup sweep while the trade store is closed.");
+            debug!(
+                error = %e.message(),
+                "No setup sweep while the trade store is not loaded or not synced."
+            );
             return;
         }
         let (abort, now) = (self.clone(), self.starts.now());
@@ -880,11 +883,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_setup_whose_abort_at_open_failed_but_applied_is_released_by_the_next_open()
-    -> Result<()> {
-        // The open's abort write is stored, but its call fails, so the open fails. The retry
-        // reads the row as aborted; its coins stayed locked since the setup took them, so the
-        // gate for coins that may be another trade's does not hold them back.
+    async fn a_setup_whose_abort_at_open_failed_but_applied_is_released_after_a_retry() -> Result<()>
+    {
+        // The open's abort write is stored, but its call fails. The open goes on with the setup
+        // aborted in memory and its coins kept locked; the retry reads the row as aborted and
+        // writes it again. Its coins stayed locked since the setup took them, so the gate for
+        // coins that may be another trade's does not hold them back.
         let dir = tempfile::tempdir()?;
         let t = Traders::new(Some(dir.path()));
         t.reserve("t1").await?;
@@ -897,23 +901,23 @@ mod tests {
         )?;
 
         let maker = daemon(&t.maker_wallet, Some(dir.path()));
-        status(&maker, "t1")
-            .await
-            .expect_err("the abort's call fails, so the store does not open");
+        assert_eq!(
+            status(&maker, "t1").await?,
+            ("aborted".into(), String::new())
+        );
         let stored = TradeStore::open(dir.path(), &STORE_KEY)?;
         stored.execute_for_test("DROP TRIGGER fail_after_abort;")?;
         let row = stored.trade("t1")?.expect("the setup's row");
         assert_eq!(row.status, RowStatus::Aborted, "the write was applied");
         drop(stored);
-        assert_eq!(locked(&t.maker_wallet).await, reserved);
+        let sweep = maker.setup_abort()?;
+        sweep.sweep_once().await;
+        assert_eq!(locked(&t.maker_wallet).await, reserved, "until the retry");
 
-        assert_eq!(
-            status(&maker, "t1").await?,
-            ("aborted".into(), String::new())
-        );
-        // The restart's first use of the wallet releases the coins: here the sweep's, with no
-        // client call.
-        maker.setup_abort()?.sweep_once().await;
+        // The sweep retries the abort, with no chain driver here, and releases the coins: no
+        // client call is needed.
+        sweep.durable.pass_store_retry_interval();
+        sweep.sweep_once().await;
         assert!(
             locked(&t.maker_wallet).await.is_empty(),
             "the setup's coin is free"

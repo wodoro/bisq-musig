@@ -463,11 +463,125 @@ async fn a_restart_while_the_sync_fails_defends_the_trade_and_serves_no_call() -
     );
 
     drop(fault);
+    // The driver retries the sync, once per interval.
+    driver.durable.pass_store_retry_interval();
+    driver.tick(&mut 0).await;
     driver
         .durable
         .load(&driver.trade_models, &*trade_wallet)
         .await?;
     Ok(())
+}
+
+/// A restart whose abort of a setup row writes nothing, as on a full disk (the rollback journal
+/// needs room), loads, watches and defends the other trades all the same: the setup is not served
+/// and its coins stay locked, as its row is still a setup, until a retry writes the abort.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_whose_setup_abort_writes_nothing_defends_the_trades_and_holds_the_coins()
+-> Result<()> {
+    use bdk_wallet::bitcoin::Network;
+    use wallet::protocol_wallet_api::ProtocolWalletApi as _;
+
+    use crate::durable_trades::setup_record;
+    use crate::protocol::{Role, TradeModel};
+    use crate::trade_store::{FailingDirSync, RowStatus};
+
+    let dir = tempfile::tempdir()?;
+    let trade = Trade::set_up(true)?;
+    let deposit = deposit_of(&trade)?;
+    let warning = trade.seller.model.my_warning_tx()?.tx;
+    let redirect = trade.buyer.model.my_redirect_tx()?.compute_txid();
+    let d = driven_in(trade.buyer, &deposit, dir.path())?;
+    d.driver.tick(&mut 0).await;
+    // The setup's row comes first, so a load that stops at it loads no trade.
+    let setup = TradeModel::new("setup".into(), Role::BuyerAsTaker, Network::Regtest);
+    d.driver.durable.add_setup(&setup)?;
+    let coin = {
+        let mut wallet = d.wallet.wallet.lock().await;
+        let coin = wallet.add_confirmed_coin(Amount::from_sat(30_000))?;
+        wallet.lock_utxo(coin)?;
+        coin
+    };
+    let store = d.driver.durable.store().context("open")?;
+    assert!(store.write_setup_record("setup", &setup_record(&[coin]))?);
+    d.driver.durable.commit(&lock_model(&d))?;
+    // The Redirect Tx is queued on disk and not sent.
+    let fault = FailingDirSync::new(dir.path())?;
+    mine_warning(&d, &warning).await;
+    ticks(&d, 2).await;
+    assert_eq!(sent_txids(&d.chain), [], "no send without its entry");
+    drop(fault);
+    store.execute_for_test(
+        "CREATE TRIGGER fail_abort BEFORE UPDATE OF status ON trades \
+         WHEN NEW.status = 'aborted' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+    )?;
+    drop(store);
+
+    let Driven {
+        driver,
+        chain,
+        wallet,
+        model,
+        trade_id,
+    } = d;
+    drop((driver, model));
+    let driver = driver_on(&chain, &wallet, Some(dir.path()));
+    ticks_of(&driver, 2).await;
+    let store = driver.durable.store().context("loaded")?;
+    assert!(driver.trade_models.get_trade_model(&trade_id).is_some());
+    assert!(driver.engine.tracked_ids().contains(&trade_id), "watched");
+    assert_eq!(sent_txids(&chain), [redirect], "sent again");
+    let refused = driver.durable.unavailable("setup").context("not served")?;
+    assert_eq!(
+        crate::error::detail(&refused).map(|d| d.reason()),
+        Some(crate::error::Reason::SetupAborted)
+    );
+    assert_eq!(
+        store.trade("setup")?.context("row")?.status,
+        RowStatus::Setup
+    );
+    assert!(!driver.durable.reconcile_pending(), "the coin steps ran");
+    assert!(
+        wallet.wallet.lock().await.is_utxo_locked(coin),
+        "kept locked"
+    );
+    assert_eq!(driver.durable.held_back("setup"), [coin]);
+    assert_eq!(driver.durable.release_pending("setup"), None);
+    let trade_wallet = driver.trade_wallet.clone().context("a trade wallet")?;
+    driver
+        .durable
+        .load(&driver.trade_models, &*trade_wallet)
+        .await?;
+
+    // Once the store takes the write, the next retry aborts the row and releases the coin.
+    store.execute_for_test("DROP TRIGGER fail_abort;")?;
+    driver.tick(&mut 0).await;
+    assert_eq!(
+        store.trade("setup")?.context("row")?.status,
+        RowStatus::Setup,
+        "paced"
+    );
+    driver.durable.pass_store_retry_interval();
+    driver.tick(&mut 0).await;
+    assert_eq!(
+        store.trade("setup")?.context("row")?.status,
+        RowStatus::Aborted
+    );
+    assert_eq!(driver.durable.release_pending("setup"), Some(vec![coin]));
+    let mut test_wallet = wallet.wallet.lock().await;
+    driver
+        .durable
+        .retry_releases(&mut *test_wallet, &driver.trade_models);
+    assert!(!test_wallet.is_utxo_locked(coin), "released");
+    assert_eq!(driver.durable.release_pending("setup"), None);
+    Ok(())
+}
+
+async fn ticks_of(driver: &crate::chain_driver::ChainDriver, count: u32) {
+    for _ in 0..count {
+        driver.tick(&mut 0).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

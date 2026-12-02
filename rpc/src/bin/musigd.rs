@@ -423,14 +423,16 @@ fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     })
 }
 
-/// Resolves once Ctrl-C arrives; its handler is set up on the first poll.
-#[cfg(not(unix))]
-#[expect(clippy::unnecessary_wraps, reason = "the same signature as on unix")]
+/// Resolves once Ctrl-C arrives. The handler is in place on return, as on unix.
+#[cfg(windows)]
 fn stop_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
-    Ok(async {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => info!("Got Ctrl-C; stopping."),
-            Err(_) => std::future::pending().await,
+    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        if ctrl_c.recv().await.is_some() {
+            info!("Got Ctrl-C; stopping.");
+        } else {
+            error!("The Ctrl-C handler ended: Ctrl-C no longer stops the daemon cleanly.");
+            std::future::pending().await
         }
     })
 }
