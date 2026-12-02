@@ -19,12 +19,15 @@ use rpc::pb::bmp_wallet::{
     SubscribeWalletEventsRequest, WalletEvent,
 };
 use rpc::server::MusigImpl;
-use testenv::TestEnv;
+use testenv::{TestEnv, procs};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tonic::Streaming;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
+
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: Duration = Duration::from_secs(600);
 
 const PASSWORD: &str = "Regtest-Passw0rd";
 const POLL_PERIOD: Duration = Duration::from_millis(200);
@@ -132,6 +135,7 @@ fn trusted_pending(event: &WalletEvent) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wallet_event_stream_reports_payments_and_their_confirmation() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     let dir = tempfile::tempdir()?;
     let mut daemon = Daemon::start(&env, dir.path()).await?;
@@ -205,6 +209,7 @@ async fn wallet_event_stream_reports_payments_and_their_confirmation() -> anyhow
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_wallet_sees_its_funds_over_grpc() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     let original_dir = tempfile::tempdir()?;
     let mut original = Daemon::start(&env, original_dir.path()).await?;

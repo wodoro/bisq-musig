@@ -658,6 +658,38 @@ mod tests {
         Ok(())
     }
 
+    /// An abort whose directory sync failed is on disk, where a power loss can still take it
+    /// back. The retry that finds it writes it again, so the coins go free only once a sync
+    /// succeeded.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_after_an_abort_whose_sync_failed_frees_the_coins_only_after_a_sync()
+    -> Result<()> {
+        use crate::trade_store::FailingDirSync;
+
+        let dir = tempfile::tempdir()?;
+        let t = Traders::new(Some(dir.path()));
+        t.reserve("t1").await?;
+        let reserved = t.locked().await;
+        let store = t.maker.setup_abort()?.durable.store().expect("open");
+        let fault = FailingDirSync::new(dir.path())?;
+        let failed = abort(&t.maker, "t1").await.expect_err("maybe applied");
+        assert_eq!(reason(&failed), Reason::StoreFailure);
+        assert_eq!(
+            store.trade("t1")?.expect("the row").status,
+            RowStatus::Aborted
+        );
+        let repeated = abort(&t.maker, "t1").await.expect_err("not synced");
+        assert_eq!(reason(&repeated), Reason::StoreFailure);
+        assert_eq!(t.locked().await, reserved);
+        drop(fault);
+
+        let retried = abort(&t.maker, "t1").await?;
+        assert_eq!(coins(&retried.released_coins), reserved);
+        assert!(t.locked().await.is_empty());
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sign_deposit_tx_after_a_failed_abort_write_is_refused_and_the_retry_aborts()
     -> Result<()> {

@@ -391,15 +391,82 @@ async fn a_peer_warning_is_answered_after_a_commit_that_failed_once_it_was_writt
         if lasting {
             assert_eq!(sent_txids(&d.chain), [], "no send without its entry");
             assert_eq!(queued_txids(&d), []);
-            let entries = outbox_on_disk(dir.path())?;
+            // As a restart would load it.
+            let store = d.driver.durable.store().context("open")?;
+            let entries = store.outbox_entries()?.entries;
             assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].txid(), redirect, "loaded by a restart");
+            assert_eq!(
+                entries[0].txid(),
+                redirect,
+                "loaded by a restart once a sync works"
+            );
             drop(fault);
             d.driver.tick(&mut 0).await;
         }
         assert_eq!(sent_txids(&d.chain), [redirect], "lasting {lasting}");
         assert_eq!(state_of(&d.model), TradeState::Deposit);
     }
+    Ok(())
+}
+
+/// A restart while the directory sync fails loads the trade as it is on disk, watches it and
+/// sends its queued Redirect Tx again: its defence does not wait for the disk. A stored row may
+/// not be durable yet, so no client call is served until a sync succeeds.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_while_the_sync_fails_defends_the_trade_and_serves_no_call() -> Result<()> {
+    use crate::trade_store::FailingDirSync;
+    let dir = tempfile::tempdir()?;
+    let trade = Trade::set_up(true)?;
+    let deposit = deposit_of(&trade)?;
+    let warning = trade.seller.model.my_warning_tx()?.tx;
+    let redirect = trade.buyer.model.my_redirect_tx()?.compute_txid();
+    let d = committed(driven_in(trade.buyer, &deposit, dir.path())?).await?;
+    let fault = FailingDirSync::new(dir.path())?;
+    mine_warning(&d, &warning).await;
+    ticks(&d, 2).await;
+    assert_eq!(sent_txids(&d.chain), [], "no send without its entry");
+    let entries = d
+        .driver
+        .durable
+        .store()
+        .context("open")?
+        .outbox_entries()?
+        .entries;
+    assert_eq!(entries.len(), 1, "the entry is on disk");
+
+    let Driven {
+        driver,
+        chain,
+        wallet,
+        model,
+        trade_id,
+    } = d;
+    drop((driver, model));
+    let driver = driver_on(&chain, &wallet, Some(dir.path()));
+    for _ in 0..2 {
+        driver.tick(&mut 0).await;
+    }
+    assert!(driver.trade_models.get_trade_model(&trade_id).is_some());
+    assert!(driver.engine.tracked_ids().contains(&trade_id), "watched");
+    assert_eq!(sent_txids(&chain), [redirect]);
+    let trade_wallet = driver.trade_wallet.clone().context("a trade wallet")?;
+    let call = driver
+        .durable
+        .load(&driver.trade_models, &*trade_wallet)
+        .await;
+    let refused = call.err().and_then(|e| crate::error::detail(&e));
+    assert_eq!(
+        refused.map(|detail| detail.reason()),
+        Some(crate::error::Reason::StoreFailure),
+        "no call served"
+    );
+
+    drop(fault);
+    driver
+        .durable
+        .load(&driver.trade_models, &*trade_wallet)
+        .await?;
     Ok(())
 }
 

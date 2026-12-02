@@ -60,6 +60,7 @@ use crate::pb::bmp_wallet::{
     RestoreWalletResponse, SendToAddressRequest, SendToAddressResponse,
     SubscribeWalletEventsRequest, wallet_server,
 };
+use crate::runtime::blocking;
 use crate::server::{TracedResultStream, TracedResultStreamExt as _, handle_request_async};
 use crate::trade_wallet::{TradeWallet, TradeWalletGuard};
 use crate::wallet::{Result as WalletResult, TxConfidence, tx_confidence_entries};
@@ -93,12 +94,26 @@ const SEND_WAIT_LIMIT: Duration = Duration::from_secs(60);
 #[error("wallet is not open; call OpenOrCreateWallet first")]
 pub struct WalletNotOpen;
 
-/// A send that did not get the locks it needs within its wait limit ([`SEND_WAIT_LIMIT`]), as
-/// another operation held them. Nothing was built or recorded, so it is reported to gRPC clients
-/// as `DAEMON_NOT_READY`, not applied and retryable.
+/// A send that did not reach its record within its wait limit ([`SEND_WAIT_LIMIT`]), named by
+/// where the limit ran out. Nothing was built or recorded, so it is reported to gRPC clients as
+/// `DAEMON_NOT_READY`, not applied and retryable.
 #[derive(Debug, Error)]
-#[error("the wallet stayed busy with another operation for {} s; the payment was not made", .0.as_secs())]
-pub struct SendWaitExpired(Duration);
+#[non_exhaustive]
+pub enum SendWaitExpired {
+    /// Before the send had the wallet: another operation held a lock it needs, or the trades'
+    /// coin steps were not ready for a payment.
+    #[error(
+        "the payment was not made: the send's wait limit of {0:?} ran out while it waited for the \
+         wallet, which another operation held, or for the trades' coin steps"
+    )]
+    Waiting(Duration),
+    /// With the wallet held, by the end of the password check and the trades' coin steps.
+    #[error(
+        "the payment was not made: the send's wait limit of {0:?} ran out by the end of its \
+         password check and the trades' coin steps"
+    )]
+    Checking(Duration),
+}
 
 /// A wallet that is recovering ([`WalletErrorKind::Recovering`]: a restore, or a wallet reloaded
 /// before its first sync) in a service with no chain data source, which no sync will ever
@@ -953,7 +968,8 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         if let Some(wallet) = guard.as_ref() {
             // Idempotent for a client that reconnects: re-opening an open wallet succeeds, but
             // only for a caller who can present the password currently in force.
-            if wallet.check_password(&Password::check(password)?)? {
+            let password = Password::check(password)?;
+            if blocking(|| wallet.check_password(&password))? {
                 return Ok(());
             }
             return Err(InvalidPassword.into());
@@ -965,12 +981,12 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         // render that wallet, and any funds in it, permanently unrecoverable.
         create_wallet_dir(&self.wallet_dir)?;
         let db_path = self.db_path();
+        // Each branch derives an Argon2 key: off the async worker, so other tasks go on.
         let wallet = if db_path.exists() {
-            let wallet = match BMPWallet::load_wallet(
-                self.wallet_dir.as_path().into(),
-                self.network,
-                &Password::check(password)?,
-            ) {
+            let password = Password::check(password)?;
+            let wallet = match blocking(|| {
+                BMPWallet::load_wallet(self.wallet_dir.as_path().into(), self.network, &password)
+            }) {
                 Ok(wallet) => wallet,
                 Err(err) => match err {
                     WalletErrorKind::InvalidPassword => {
@@ -995,7 +1011,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             // `Password::check`).
             let password = Password::new(password)?;
             info!(dir = %self.wallet_dir.display(), "No BMP wallet found; creating a new one.");
-            BMPWallet::new(self.wallet_dir.as_path().into(), &password, self.network)?
+            blocking(|| BMPWallet::new(self.wallet_dir.as_path().into(), &password, self.network))?
         };
 
         self.install(&mut guard, wallet);
@@ -1023,13 +1039,16 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         let password = Password::new(password)?;
 
         create_wallet_dir(&self.wallet_dir)?;
-        // Refuses a directory that holds a wallet before writing to it.
-        let wallet = BMPWallet::restore(
-            self.wallet_dir.as_path().into(),
-            &mnemonic,
-            &password,
-            self.network,
-        )?;
+        // Refuses a directory that holds a wallet before writing to it. An Argon2 derivation,
+        // off the async worker.
+        let wallet = blocking(|| {
+            BMPWallet::restore(
+                self.wallet_dir.as_path().into(),
+                &mnemonic,
+                &password,
+                self.network,
+            )
+        })?;
         info!(dir = %self.wallet_dir.display(), "Restored a BMP wallet from seed words.");
         self.install(&mut guard, wallet);
         Ok(())
@@ -1050,7 +1069,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         // Argon2, the page rewrite, the proofs and their busy waits block the thread, for many
         // seconds when another connection locks the file.
         let start = Instant::now();
-        let changed = task::block_in_place(|| wallet.change_password(&old_password, &new_password));
+        let changed = blocking(|| wallet.change_password(&old_password, &new_password));
         let held_ms = start.elapsed().as_millis();
         debug!(
             held_ms,
@@ -1129,11 +1148,13 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             (operation, self.wallet.lock().await)
         })
         .await
-        .map_err(|_| SendWaitExpired(self.send_wait_limit))?;
+        .map_err(|_| SendWaitExpired::Waiting(self.send_wait_limit))?;
         let tx: Transaction = {
             let wallet = require_open(&mut guard)?;
 
-            if !wallet.check_password(&Password::check(password)?)? {
+            // An Argon2 derivation: off the async worker, so other tasks go on meanwhile.
+            let password = Password::check(password)?;
+            if !blocking(|| wallet.check_password(&password))? {
                 return Err(InvalidPassword.into());
             }
 
@@ -1147,7 +1168,7 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
             // The password check and the coin steps run after the lock waits, so the limit is
             // checked again right before the record.
             if arrival.elapsed() >= self.send_wait_limit {
-                return Err(SendWaitExpired(self.send_wait_limit).into());
+                return Err(SendWaitExpired::Checking(self.send_wait_limit).into());
             }
 
             let tx = wallet
@@ -1217,7 +1238,9 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         let _operation = self.tx_operation.lock().await;
         let mut guard = self.wallet.lock().await;
         let wallet = require_open(&mut guard)?;
-        if !wallet.check_password(&Password::check(password)?)? {
+        // An Argon2 derivation: off the async worker.
+        let password = Password::check(password)?;
+        if !blocking(|| wallet.check_password(&password))? {
             return Err(InvalidPassword.into());
         }
         let result = wallet.abandon_transaction(txid);
@@ -1246,7 +1269,8 @@ impl<S: ChainDataSource + Send + Sync + 'static> BmpWalletService for BMPWalletS
         let mut guard = self.wallet.lock().await;
         let wallet = require_open(&mut guard)?;
         let password = Password::check(password)?;
-        let mnemonic = wallet.get_seed_phrase(&password)?;
+        // Checks the password, an Argon2 derivation: off the async worker.
+        let mnemonic = blocking(|| wallet.get_seed_phrase(&password))?;
         Ok(mnemonic.words().map(ToOwned::to_owned).collect())
     }
 }
@@ -3320,6 +3344,159 @@ mod tests {
         );
     }
 
+    /// A password that follows the rules but is not the wallet's, so a call gets as far as the key
+    /// derivation.
+    const OTHER_PASSWORD: &str = "0therS3cret!!";
+
+    /// Runs `call` beside a task that tries `wallet`'s lock on a timer, and returns what `call`
+    /// returned and whether that task found the wallet held. On a runtime with one worker the
+    /// task runs while `call` holds the wallet only if `call` leaves the worker meanwhile; on the
+    /// worker `call` would hold the wallet only between two polls of that task.
+    async fn wallet_probed_during<T: Send + 'static>(
+        wallet: &Arc<AsyncMutex<Option<BMPWallet>>>,
+        call: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> (T, bool) {
+        let done = Arc::new(AtomicBool::new(false));
+        let probe = tokio::spawn({
+            let (wallet, done) = (Arc::clone(wallet), Arc::clone(&done));
+            async move {
+                while !done.load(Ordering::SeqCst) {
+                    if wallet.try_lock().is_err() {
+                        return true;
+                    }
+                    // A timer, not a yield: a yielded task waits for its worker's next turn.
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+                false
+            }
+        });
+        let output = tokio::spawn(async move {
+            let output = call.await;
+            done.store(true, Ordering::SeqCst);
+            output
+        })
+        .await
+        .unwrap();
+        (output, probe.await.unwrap())
+    }
+
+    /// The password check of a send derives an Argon2 key with the wallet held. It runs off the
+    /// async worker, so the other tasks of a runtime with one worker go on meanwhile: one of them
+    /// finds the wallet held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_password_check_of_a_send_leaves_the_async_worker_free() {
+        let (_dir, service) = open_service().await;
+        let service = Arc::new(service.with_broadcaster(Arc::new(UnreachableBroadcaster)));
+        let sending = Arc::clone(&service);
+        let (sent, probed) = wallet_probed_during(&service.wallet, async move {
+            sending
+                .send_to_address(
+                    OTHER_PASSWORD,
+                    REGTEST_ADDRESS.parse().unwrap(),
+                    Amount::from_sat(1_000),
+                    None,
+                )
+                .await
+        })
+        .await;
+        let err = sent.unwrap_err();
+        assert!(is_invalid_password(&err), "{err:#}");
+        assert!(probed, "no task ran while the send held the wallet");
+    }
+
+    /// Every other call that derives an Argon2 key with the wallet held leaves the async worker
+    /// for it too: the open of an open wallet, of an existing one and of a new one, a restore,
+    /// an abandon, the seed words and a password change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn every_key_derivation_with_the_wallet_held_leaves_the_async_worker_free() {
+        let (_open_dir, open) = open_service().await;
+        let words = open.seed_words(PASSWORD).await.unwrap();
+        let (existing_dir, first) = open_service().await;
+        drop(first);
+        let (_new_dir, new) = service();
+        let (_restored_dir, restored) = service();
+        let existing = BMPWalletServiceImpl::new(existing_dir.path(), Network::Regtest);
+        let [open, existing, new, restored] = [open, existing, new, restored].map(Arc::new);
+        let wrong = |result: anyhow::Result<()>| is_invalid_password(&result.unwrap_err());
+
+        let mut on_the_worker = vec![];
+        for (call, (as_expected, probed)) in [
+            ("open of an open wallet", {
+                let s = Arc::clone(&open);
+                wallet_probed_during(&open.wallet, async move {
+                    wrong(s.open_or_create_wallet(OTHER_PASSWORD).await)
+                })
+                .await
+            }),
+            ("open of an existing wallet", {
+                let s = Arc::clone(&existing);
+                wallet_probed_during(&existing.wallet, async move {
+                    s.open_or_create_wallet(PASSWORD).await.is_ok()
+                })
+                .await
+            }),
+            ("open of a new wallet", {
+                let s = Arc::clone(&new);
+                wallet_probed_during(&new.wallet, async move {
+                    s.open_or_create_wallet(PASSWORD).await.is_ok()
+                })
+                .await
+            }),
+            ("restore", {
+                let s = Arc::clone(&restored);
+                wallet_probed_during(&restored.wallet, async move {
+                    s.restore_wallet(&words, PASSWORD).await.is_ok()
+                })
+                .await
+            }),
+            ("abandon", {
+                let s = Arc::clone(&open);
+                wallet_probed_during(&open.wallet, async move {
+                    wrong(
+                        s.abandon_transaction(OTHER_PASSWORD, unknown_txid())
+                            .await
+                            .map(drop),
+                    )
+                })
+                .await
+            }),
+            ("seed words", {
+                let s = Arc::clone(&open);
+                wallet_probed_during(&open.wallet, async move {
+                    wrong(s.seed_words(OTHER_PASSWORD).await.map(drop))
+                })
+                .await
+            }),
+            ("password change", {
+                let s = Arc::clone(&open);
+                wallet_probed_during(&open.wallet, async move {
+                    wrong(s.change_password(OTHER_PASSWORD, NEW_PASSWORD).await)
+                })
+                .await
+            }),
+        ] {
+            assert!(as_expected, "{call}");
+            if !probed {
+                on_the_worker.push(call);
+            }
+        }
+        assert!(
+            on_the_worker.is_empty(),
+            "derived on the async worker: {on_the_worker:?}"
+        );
+    }
+
+    /// A password change runs on a runtime with one thread too, as the other wallet calls do.
+    #[tokio::test]
+    async fn a_password_change_works_on_a_current_thread_runtime() {
+        let (_dir, service) = open_service().await;
+        service
+            .change_password(PASSWORD, NEW_PASSWORD)
+            .await
+            .unwrap();
+        assert!(service.seed_words(NEW_PASSWORD).await.is_ok());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn send_to_address_without_a_broadcaster_is_an_error() {
         let (_dir, service) = open_service().await;
@@ -3713,7 +3890,7 @@ mod tests {
                 None,
             ),
             (
-                SendWaitExpired(SEND_WAIT_LIMIT).into(),
+                SendWaitExpired::Waiting(SEND_WAIT_LIMIT).into(),
                 Reason::DaemonNotReady,
                 O::NotAppliedRetryable,
                 None,
@@ -4426,6 +4603,12 @@ mod tests {
             "{err:#}"
         );
         assert!(err.downcast_ref::<SendWaitExpired>().is_some(), "{err:#}");
+        // The coin steps, not another operation, used up the limit, which is under a second.
+        assert_eq!(
+            err.to_string(),
+            "the payment was not made: the send's wait limit of 300ms ran out by the end of its \
+             password check and the trades' coin steps"
+        );
         assert_eq!(service.transactions().await.unwrap().len(), before);
     }
 
@@ -5406,6 +5589,11 @@ mod tests {
                 .expect_err("no payment while the lock is held");
 
             assert!(held_for >= LIMIT, "{held_for:?}");
+            assert_eq!(
+                err.to_string(),
+                "the payment was not made: the send's wait limit of 300ms ran out while it waited \
+                 for the wallet, which another operation held, or for the trades' coin steps"
+            );
             let status = status_from(&err);
             let detail = error::detail(&status).expect("a detail");
             assert_eq!(
@@ -5420,7 +5608,18 @@ mod tests {
                 before,
                 "nothing was recorded"
             );
-            send().await.expect("a later send pays");
+            // With the daemon's limit: the short one also bounds the password check, whose
+            // Argon2 can take longer than it in a debug build under load.
+            let service = service.with_send_wait_limit(SEND_WAIT_LIMIT);
+            service
+                .send_to_address(
+                    PASSWORD,
+                    REGTEST_ADDRESS.parse().unwrap(),
+                    Amount::from_sat(10_000),
+                    None,
+                )
+                .await
+                .expect("a later send pays");
             assert_eq!(service.transactions().await.unwrap().len(), before + 1);
         }
     }

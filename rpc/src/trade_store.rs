@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bdk_wallet::bitcoin::hashes::Hash as _;
 use bdk_wallet::bitcoin::{Amount, FeeRate, Transaction, Txid, consensus};
-use bdk_wallet::rusqlite::{self, Connection, ErrorCode, OptionalExtension as _, params};
+use bdk_wallet::rusqlite::{
+    self, Connection, ErrorCode, OptionalExtension as _, TransactionBehavior, params,
+};
 use chain::ChainApiError;
 use chain::observe::Submission;
 use prost::Message as _;
@@ -19,6 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::chain_engine::{Outbox, OutboxEntry};
 use crate::pb::trade_store as pb;
+use crate::runtime::blocking;
 
 /// The store's file in the daemon's data directory.
 pub const STORE_FILE: &str = "musig_trades.db3";
@@ -153,7 +156,8 @@ impl TradeStore {
     /// Opens or creates the store in `dir` with `key`. A key that does not open an existing store
     /// fails with [`StoreError::WrongKey`] before anything is written. The file gets mode 0600
     /// and `dir` 0700 on Unix (ADR-0004 D2), and the store refuses to run if a durability pragma
-    /// does not read back as set, or if its schema is newer than this build's.
+    /// does not read back as set, or if its schema is newer than this build's. A row it reads
+    /// counts as committed only once [`Self::sync`] succeeded.
     pub fn open(dir: &Path, key: &[u8; 32]) -> Result<Self> {
         restrict_dir(dir)?;
         let path = dir.join(STORE_FILE);
@@ -187,6 +191,22 @@ impl TradeStore {
         migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+        })
+    }
+
+    /// Makes what is on disk durable. A commit whose last sync failed left its row and the unlink
+    /// of its journal in the page cache, where a power loss can still take them back, also after a
+    /// restart. A transaction that changes the header and sets it back is journaled and synced
+    /// like any commit, and with it the directory.
+    pub fn sync(&self) -> Result<()> {
+        blocking(|| {
+            let mut conn = self.conn();
+            let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.pragma_update(None, "user_version", version.wrapping_add(1))?;
+            tx.pragma_update(None, "user_version", version)?;
+            tx.commit()?;
+            Ok(())
         })
     }
 
@@ -241,10 +261,18 @@ impl TradeStore {
     /// fails with [`StoreError::Stale`], so a writer with an old view of a trade, such as a
     /// second daemon on the same directory, never puts it back to an earlier state.
     pub fn commit(&self, row: &TradeRow<'_>, expected: Option<u64>) -> Result<()> {
-        blocking(|| self.write_row(row, expected))
+        blocking(|| self.write_row(row, expected, false))
     }
 
-    fn write_row(&self, row: &TradeRow<'_>, expected: Option<u64>) -> Result<()> {
+    /// [`Self::commit`] of `row` over the same row as stored, which a commit that failed may have
+    /// written without its last sync. A stored row with another record is [`StoreError::Stale`]. An
+    /// UPDATE that leaves the row's bytes as they are changes no page, and SQLite then syncs
+    /// nothing, so the transaction first changes the row and then writes it back.
+    pub fn rewrite(&self, row: &TradeRow<'_>) -> Result<()> {
+        blocking(|| self.write_row(row, Some(row.state_seq), true))
+    }
+
+    fn write_row(&self, row: &TradeRow<'_>, expected: Option<u64>, rewrite: bool) -> Result<()> {
         let state_seq = sql_seq(row.state_seq)?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -271,6 +299,17 @@ impl TradeStore {
                 values.push(&expected);
                 let aborted = RowStatus::Aborted.name();
                 values.push(&aborted);
+                if rewrite {
+                    // Only the very row found: a rewrite never stands in for a commit.
+                    let changed = tx.execute(
+                        "UPDATE trades SET record = x'' WHERE trade_id = ?1 AND state_seq = ?2 \
+                         AND status <> ?3 AND record = ?4",
+                        params![row.trade_id, expected, aborted, row.record],
+                    )?;
+                    if changed != 1 {
+                        return Err(StoreError::Stale);
+                    }
+                }
                 // An aborted setup never goes on: a step that took the trade before its abort
                 // finds the row stale (ADR-0004 D5).
                 tx.execute(
@@ -326,6 +365,25 @@ impl TradeStore {
         Ok(changed == 1)
     }
 
+    /// [`Self::abort_setup`] once more for a row already `aborted`, which an abort whose call
+    /// failed may have written without its last sync. The transaction changes the row and writes
+    /// it back, so SQLite journals and syncs it. Returns false, writing nothing, for a row that
+    /// is not aborted.
+    pub fn rewrite_abort(&self, trade_id: &str) -> Result<bool> {
+        blocking(|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let (setup, aborted) = (RowStatus::Setup.name(), RowStatus::Aborted.name());
+            let sql = "UPDATE trades SET status = ?2 WHERE trade_id = ?1 AND status = ?3";
+            if tx.execute(sql, params![trade_id, setup, aborted])? != 1 {
+                return Ok(false);
+            }
+            tx.execute(sql, params![trade_id, aborted, setup])?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     /// Makes every later trade commit fail, as a full disk would.
     #[cfg(test)]
     pub(crate) fn fail_commits(&self) -> Result<()> {
@@ -377,7 +435,7 @@ impl TradeStore {
     /// Every outbox entry that loads, and the trades of the rows that do not. Such a row is
     /// logged and left in the table, rather than failing the store, as that would stop every
     /// trade, including the defensive broadcasts of the others.
-    fn outbox_entries(&self) -> Result<Restored> {
+    pub(crate) fn outbox_entries(&self) -> Result<Restored> {
         let mut restored = Restored::default();
         let mut unloaded = vec![];
         for row in self.read_all(
@@ -534,19 +592,6 @@ fn set_aside(conn: &Connection, txid: &[u8; 32]) -> Result<()> {
 /// its own keys only, where a term over the column takes those of every key.
 fn set_aside_end(txid: &[u8; 32]) -> Vec<u8> {
     [&txid[..], &[1]].concat()
-}
-
-/// Runs store work that waits for the disk, so that it holds up no other task of the async
-/// runtime. `block_in_place` needs the multi-threaded runtime, which musigd runs; on a
-/// current-thread runtime, as in most tests, the work runs as it is. It nests. The one place to
-/// change for a blocking pool.
-pub(crate) fn blocking<T>(write: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(write)
-        }
-        _ => write(),
-    }
 }
 
 fn stored_trade(row: &rusqlite::Row<'_>) -> rusqlite::Result<RowRead<StoredTrade>> {
@@ -1163,11 +1208,37 @@ mod tests {
         assert_eq!(e.extended_code, rusqlite::ffi::SQLITE_IOERR_DIR_FSYNC);
         let seq = |store: &TradeStore| store.trade("t1").map(|t| t.map(|t| t.state_seq));
         assert_eq!(seq(&store)?, Some(2));
-        assert_eq!(seq(&TradeStore::open(dir.path(), &KEY)?)?, Some(2));
+        // An open reads the row, which counts as committed only once a sync succeeded: the sync
+        // fails while the fault lasts, and leaves the connection usable.
+        let reopened = TradeStore::open(dir.path(), &KEY)?;
+        assert_eq!(seq(&reopened)?, Some(2));
+        let synced = reopened.sync();
+        let Err(StoreError::Sql(rusqlite::Error::SqliteFailure(e, _))) = synced else {
+            anyhow::bail!("a sync under the fault: {synced:?}");
+        };
+        assert_eq!(e.extended_code, rusqlite::ffi::SQLITE_IOERR_DIR_FSYNC);
         drop(fault);
+        reopened.sync()?;
+        assert_eq!(seq(&reopened)?, Some(2));
+        drop(reopened);
         let stale = store.commit(&row("t1", 2, b"two"), Some(1));
         assert!(matches!(stale, Err(StoreError::Stale)), "{stale:?}");
         store.commit(&row("t1", 3, b"three"), Some(2))?;
+        Ok(())
+    }
+
+    /// A rewrite writes back the very row it finds, so it never stands in for a commit.
+    #[test]
+    fn a_rewrite_of_a_row_with_another_record_is_stale_and_writes_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = TradeStore::open(dir.path(), &KEY)?;
+        store.commit(&row("t1", 1, b"one"), None)?;
+        let foreign = store.rewrite(&row("t1", 1, b"other"));
+        assert!(matches!(foreign, Err(StoreError::Stale)), "{foreign:?}");
+        let record = |store: &TradeStore| store.trade("t1").map(|t| t.map(|t| t.record.to_vec()));
+        assert_eq!(record(&store)?, Some(b"one".to_vec()));
+        store.rewrite(&row("t1", 1, b"one"))?;
+        assert_eq!(record(&store)?, Some(b"one".to_vec()));
         Ok(())
     }
 

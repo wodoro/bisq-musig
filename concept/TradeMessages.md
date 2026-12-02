@@ -152,7 +152,7 @@ Within one daemon run an identical request gets the stored response. A restart f
 | `SignDepositTx` of the trader that did not publish | nothing: the PSBT is byte-equal |
 | `SignDepositTx` of the trader that published | once its `PublishDepositTx` answered, the PSBT is combined with the peer's whole PSBT, not only with its signatures of the Deposit Tx |
 
-In `BuyerReadyToRelease` the buyer's answer to a repeated setup-mode `GetPartialSignatures` also has its `swapTxInputPartialSignature`, since the trade's state decides and not the request. The `partialSignatures` of a buyer's C or D leave it out, so a buyer's client removes it from any answer that it makes them from.
+In `BuyerReadyToRelease` too, the buyer's answer to a repeated setup-mode `GetPartialSignatures` leaves out its `swapTxInputPartialSignature`: the request's mode decides and not the trade's state, so the signature goes out only in the answer to a call with `buyerReadyToRelease` true, as in the first run. The `partialSignatures` of a buyer's C or D leave it out as well.
 
 A client that stored its first answers uses those, above all the `contractualTxIds`, and sends a message again from them. One that lost a first answer gets the same signatures again while the trade is in `Deposit`, and the deposit txid from `TradeChainStatus.depositTxId`. The Warning and Redirect txids come with `contractualTxIds` only; after a restart no repeated setup call returns them, and a client that lost them learns one only once the tx is sent (`PublishWarningTxResponse.warningTx`, for its own Warning Tx) or is seen on chain (`TradeChainStatus.spends`).
 

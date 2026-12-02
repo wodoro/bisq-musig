@@ -2,17 +2,22 @@
 //! from its seed words, and reorganized out of the chain. The node is the oracle: its UTXO set
 //! says which outputs to the wallet are confirmed, and at what height.
 
+use std::time::Duration;
+
 use anyhow::{Context as _, Result, ensure};
 use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
 use bdk_wallet::KeychainKind;
 use bdk_wallet::bitcoin::{Address, Amount, Network, Transaction, Txid, consensus};
 use bdk_wallet::serde_json::{Value, json};
 use chain::CBFScanner;
-use testenv::TestEnv;
+use testenv::{TestEnv, procs};
 use wallet::bmp_wallet::{
     BMPWallet, RECENT_CHECKPOINTS, RESTORE_LOOKAHEAD, SyncApplied, WalletApi as _,
 };
 use wallet::password::Password;
+
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: Duration = Duration::from_secs(600);
 
 fn password() -> Password {
     "Test-Passw0rd".parse().expect("follows the password rules")
@@ -87,6 +92,7 @@ async fn a_restore_finds_a_payment_that_is_in_range_only_once_its_tx_revealed_an
     // Above the reach of the other payment, so that only NEAR brings FAR into range.
     const NEAR: u32 = 100;
     const FAR: u32 = NEAR + RESTORE_LOOKAHEAD - 10;
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = funded_node()?;
     let original = BMPWallet::new(env.new_temp_path().into(), &password(), Network::Regtest)?;
     let words = original.get_seed_phrase(&password())?;
@@ -163,6 +169,7 @@ async fn paid_and_synced(depth: usize) -> Result<Paid> {
 /// at its new height after the next sync, with the confirmed balance the node has.
 #[tokio::test]
 async fn a_payment_reorganized_into_another_block_is_shown_at_its_new_height() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     reorganized_into_another_block(1).await
 }
 
@@ -170,6 +177,7 @@ async fn a_payment_reorganized_into_another_block_is_shown_at_its_new_height() -
 #[tokio::test]
 async fn a_payment_reorganized_seven_blocks_deep_into_another_block_is_shown_at_its_new_height()
 -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     reorganized_into_another_block(WALK_BACK_DEPTH).await
 }
 
@@ -207,12 +215,14 @@ async fn reorganized_into_another_block(depth: usize) -> Result<()> {
 /// its old height after the next sync, and the confirmed balance is the node's, none.
 #[tokio::test]
 async fn a_payment_reorganized_out_is_no_longer_shown_confirmed() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     reorganized_out(1).await
 }
 
 /// As above, with the payment as deep as the next sync walks back.
 #[tokio::test]
 async fn a_payment_reorganized_out_seven_blocks_deep_is_no_longer_shown_confirmed() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     reorganized_out(WALK_BACK_DEPTH).await
 }
 
@@ -252,6 +262,7 @@ async fn reorganized_out(depth: usize) -> Result<()> {
 /// wallet shows the payment unconfirmed, as the node has it, on the node's chain.
 #[tokio::test]
 async fn a_reorganization_deeper_than_the_walk_back_is_repaired_by_a_deeper_scan() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let Paid {
         mut env,
         mut wallet,
@@ -281,6 +292,7 @@ async fn a_reorganization_deeper_than_the_walk_back_is_repaired_by_a_deeper_scan
 #[tokio::test]
 async fn a_reorganization_deeper_than_the_copied_checkpoints_is_repaired_from_genesis() -> Result<()>
 {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     repaired_from_genesis(true).await
 }
 
@@ -290,6 +302,7 @@ async fn a_reorganization_deeper_than_the_copied_checkpoints_is_repaired_from_ge
 #[tokio::test]
 async fn a_payment_reorganized_out_deeper_than_the_copied_checkpoints_is_no_longer_confirmed()
 -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     repaired_from_genesis(false).await
 }
 

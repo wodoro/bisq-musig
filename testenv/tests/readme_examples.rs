@@ -5,10 +5,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use bdk_wallet::bitcoin::Amount;
-use testenv::{Config, TestEnv, TestEnvBuilder};
+use testenv::{Config, TestEnv, TestEnvBuilder, procs};
+
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: Duration = Duration::from_secs(600);
 
 #[test]
 fn basic_usage() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // Create environment (automatically downloads executables)
     let mut env = TestEnv::new()?;
     env.mine_block()?;
@@ -28,6 +32,7 @@ fn basic_usage() -> Result<()> {
 
 #[test]
 fn node_only_usage() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // Only bitcoind, for tests that talk to the node alone
     let mut env = TestEnv::node_only()?;
     let fork_point = env.best_block_hash()?;
@@ -40,6 +45,7 @@ fn node_only_usage() -> Result<()> {
 
 #[test]
 fn custom_configuration_usage() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // Create custom configuration
     let mut config = Config::default();
 
@@ -93,6 +99,7 @@ fn the_readme_examples_are_the_ones_run_here() {
 
 #[test]
 fn builder_usage() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let dir = tempfile::tempdir()?;
     let data_dir: PathBuf = dir.path().join("data");
     let env = TestEnvBuilder::new(Some("bitcoin".to_owned()))

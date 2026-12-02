@@ -35,7 +35,7 @@ use crate::protocol::{
     PeerWarningTxResponse, ProtocolErrorKind, TradeModel, TradeModelMemoryStore,
     TradeModelStore as _,
 };
-use crate::trade_store::blocking;
+use crate::runtime::blocking;
 use crate::trade_wallet::TradeWallet;
 
 mod timeouts;
@@ -211,7 +211,7 @@ impl ChainDriver {
         // no `Musig` call, and also while the wallet is held.
         if let Some(trade_wallet) = &self.trade_wallet {
             if let Err(e) = self.durable.load(&self.trade_models, &**trade_wallet).await {
-                debug!(error = %e, "The trade store is not open yet.");
+                debug!(error = %e, "The trade store is not open or not synced yet.");
             }
         }
         match self.sync_once().await {

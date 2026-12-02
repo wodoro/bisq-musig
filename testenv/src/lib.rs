@@ -309,6 +309,7 @@ fn start_lock() -> Result<Option<std::fs::File>> {
         Err(e) => return unheld(&e),
     };
     let start = std::time::Instant::now();
+    let mut told = false;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
@@ -318,6 +319,11 @@ fn start_lock() -> Result<Option<std::fs::File>> {
                     "another start held {} for {START_LOCK_WAIT:?}: it hangs, or its process is stopped",
                     path.display()
                 );
+                // A slow start of another binary shows here, not only as a slow test.
+                if !told && start.elapsed() > Duration::from_secs(5) {
+                    told = true;
+                    tracing::info!(path = %path.display(), "Waiting for another start to end.");
+                }
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(std::fs::TryLockError::Error(e)) => return unheld(&e),
@@ -532,26 +538,13 @@ impl TestEnv {
             .split(':')
             .next_back()
             .context("Failed to parse electrum port")?;
-
-        let mut container = std::process::Command::new("podman");
-        #[rustfmt::skip]
-        container.args(["run", "--rm",
-            "--name", container_name,
-            "-p", &format!("{browser_port}:3002"),
-            "--add-host=host.containers.internal:host-gateway",
-            "-e", "BTCEXP_BITCOIND_HOST=host.containers.internal",
-            "-e", "BTCEXP_HOST=0.0.0.0",
-            "-e", &format!("BTCEXP_BITCOIND_PORT={bitcoind_rpc_port}"),
-            "-e", "BTCEXP_BITCOIND_USER=bitcoin",
-            // Taken from podman's environment, so the password is in no command line.
-            "-e", "BTCEXP_BITCOIND_PASS",
-            "-e", "BTCEXP_ADDRESS_API=electrum",
-            "-e", &format!("BTCEXP_ELECTRUM_SERVERS=tcp://host.containers.internal:{electrum_port}"),
-            "docker.io/getumbrel/btc-rpc-explorer:v3.5.1",
-        ]);
-
-        container.env("BTCEXP_BITCOIND_PASS", &self.bitcoin_rpc_pwd);
-        Ok(container)
+        Ok(explorer_command(
+            container_name,
+            browser_port,
+            bitcoind_rpc_port,
+            electrum_port,
+            &self.bitcoin_rpc_pwd,
+        ))
     }
 
     pub fn debug_tx(&self, txid: Txid) {
@@ -1261,7 +1254,9 @@ pub mod procs {
         /// the watchdog first. The bound starts once the test has its turn: the node tests of a
         /// binary run one at a time anyway, as a [`super::TestEnv`] holds a process-wide lock for
         /// its life unless `TEST_MULTITHREADED` is set, so a bound that counted the queue would
-        /// end a healthy run of a binary with many tests on a machine with many cores.
+        /// end a healthy run of a binary with many tests on a machine with many cores. The
+        /// shutdown of the runtime that `#[tokio::test]` builds, after the test returned, is
+        /// outside the bound.
         #[must_use]
         pub fn for_test(bound: Duration) -> Self {
             static TURN: Mutex<()> = Mutex::new(());
@@ -1319,6 +1314,37 @@ pub mod procs {
             }
         }
     }
+}
+
+/// The podman command of [`TestEnv::start_explorer_in_container`], for a node whose RPC listens on
+/// `bitcoind_rpc_port` with `password` and an electrs on `electrum_port`.
+fn explorer_command(
+    container_name: &str,
+    browser_port: u16,
+    bitcoind_rpc_port: u16,
+    electrum_port: &str,
+    password: &str,
+) -> std::process::Command {
+    let mut container = std::process::Command::new("podman");
+    #[rustfmt::skip]
+    container.args(["run", "--rm",
+        "--name", container_name,
+        // On this host only: the explorer shows the node and passes calls to its RPC.
+        "-p", &format!("127.0.0.1:{browser_port}:3002"),
+        "--add-host=host.containers.internal:host-gateway",
+        "-e", "BTCEXP_BITCOIND_HOST=host.containers.internal",
+        "-e", "BTCEXP_HOST=0.0.0.0",
+        "-e", &format!("BTCEXP_BITCOIND_PORT={bitcoind_rpc_port}"),
+        "-e", "BTCEXP_BITCOIND_USER=bitcoin",
+        // Taken from podman's environment, so the password is in no command line.
+        "-e", "BTCEXP_BITCOIND_PASS",
+        "-e", "BTCEXP_ADDRESS_API=electrum",
+        "-e", &format!("BTCEXP_ELECTRUM_SERVERS=tcp://host.containers.internal:{electrum_port}"),
+        "docker.io/getumbrel/btc-rpc-explorer:v3.5.1",
+    ]);
+
+    container.env("BTCEXP_BITCOIND_PASS", password);
+    container
 }
 
 #[cfg(test)]
@@ -1399,6 +1425,7 @@ mod tests {
 
     #[test]
     fn a_given_password_is_refused_for_an_rpc_open_to_containers() {
+        let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
         // The open RPC listens for any host, so its password must not be one others know.
         let config = Config {
             password: Some("bitcoin".to_owned()),
@@ -1458,6 +1485,177 @@ mod tests {
                 .any(|(key, value)| key == "BTCEXP_BITCOIND_PASS"
                     && value == Some(std::ffi::OsStr::new(password)))
         );
+        Ok(())
+    }
+
+    /// The calls that start a node in a test binary of the workspace.
+    const NODE_STARTS: [&str; 5] = [
+        "TestEnv::new(",
+        "TestEnv::new_with_conf(",
+        "TestEnv::node_only(",
+        "TestEnv::enable_zmq(",
+        "TestEnvBuilder::new(",
+    ];
+
+    /// A node test that hangs holds its binary and the gate's slot to the outer timeout, with no
+    /// test named, unless a watchdog bounds it. Every test function of the workspace, in a test
+    /// binary or in a crate's own tests, that starts a node itself arms a `_watchdog` before its
+    /// first node start; an ignored one is not run. A test that starts its node through a helper is
+    /// not seen by that rule, so a test binary that starts a node anywhere must also hold a
+    /// watchdog somewhere.
+    #[test]
+    fn every_node_test_runs_under_the_watchdog() -> Result<()> {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .context("the workspace")?;
+        let mut sources = vec![];
+        for crate_dir in std::fs::read_dir(workspace)? {
+            let crate_dir = crate_dir?.path();
+            for dir in ["src", "tests"] {
+                rust_files(&crate_dir.join(dir), &mut sources)?;
+            }
+        }
+        let starts_node = |code: &str| NODE_STARTS.iter().any(|call| code.contains(call));
+        let mut unbounded = vec![];
+        for path in &sources {
+            let source = std::fs::read_to_string(path)?;
+            let name = path.strip_prefix(workspace)?.display().to_string();
+            let is_test_binary = path
+                .strip_prefix(workspace)?
+                .components()
+                .nth(1)
+                .is_some_and(|dir| dir.as_os_str() == "tests");
+            if is_test_binary && starts_node(&source) && !source.contains("Watchdog::for_test(") {
+                unbounded.push(name.clone());
+            }
+            for (test, body) in test_functions(&source) {
+                if !watchdog_before_node(body) {
+                    unbounded.push(format!("{name}: {test}"));
+                }
+            }
+        }
+        unbounded.sort();
+        assert!(unbounded.is_empty(), "no watchdog: {unbounded:?}");
+        Ok(())
+    }
+
+    /// Whether `body` binds its watchdog before its first node start, if it has one. A watchdog
+    /// bound later leaves the start unbounded, and one that is only named binds nothing.
+    fn watchdog_before_node(body: &str) -> bool {
+        let first_start = NODE_STARTS.iter().filter_map(|call| body.find(call)).min();
+        first_start.is_none_or(|start| {
+            body.find("let _watchdog = ")
+                .is_some_and(|watchdog| watchdog < start)
+        })
+    }
+
+    /// The `.rs` files under `dir`, if it exists, in every depth.
+    fn rust_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) -> Result<()> {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_dir() {
+                rust_files(&path, files)?;
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    /// How an ignored test starts its attribute; split, so that the gate's count of ignored tests
+    /// does not take this text for one.
+    const IGNORE: &str = concat!("#", "[ignore");
+
+    /// The name and the text, attributes to closing brace, of each test function in `source`
+    /// that is not ignored. It relies on rustfmt's layout: the function ends at the first line
+    /// that is a closing brace at the indentation of its attributes.
+    fn test_functions(source: &str) -> Vec<(&str, &str)> {
+        let lines = source.lines().collect::<Vec<_>>();
+        let offset = |line: &str| line.as_ptr() as usize - source.as_ptr() as usize;
+        let mut tests = vec![];
+        let mut i = 0;
+        while i < lines.len() {
+            let trimmed = lines[i].trim_start();
+            if !(trimmed.starts_with("#[test]") || trimmed.starts_with("#[tokio::test")) {
+                i += 1;
+                continue;
+            }
+            let indent = &lines[i][..lines[i].len() - trimmed.len()];
+            let end = format!("{indent}}}");
+            let Some(last) = (i..lines.len()).find(|&j| lines[j] == end) else {
+                break;
+            };
+            let text = &source[offset(lines[i])..offset(lines[last]) + lines[last].len()];
+            let ignored = lines[i..=last]
+                .iter()
+                .take_while(|line| !line.contains("fn "))
+                .any(|line| line.trim_start().starts_with(IGNORE));
+            let name = text
+                .split("fn ")
+                .nth(1)
+                .and_then(|rest| rest.split('(').next())
+                .unwrap_or("?");
+            if !ignored {
+                tests.push((name, text));
+            }
+            i = last + 1;
+        }
+        tests
+    }
+
+    /// The guard's reader finds each test with its own text, and leaves out an ignored one. The
+    /// sample's node starts are put in at run time, so the commit gate does not take this test
+    /// for a node test and skip it.
+    #[test]
+    fn the_watchdog_guard_reads_each_test_on_its_own() {
+        let source = &"    #[test]\n    fn bounded() {\n        let _watchdog = arm();\n        \
+                      START()?;\n    }\n\n    #[tokio::test]\n    async fn unbounded() {\n        \
+                      START()?;\n    }\n\n    #[test]\n    IGNORE = \"manual\"]\n    \
+                      fn manual() {\n        START()?;\n    }\n"
+            .replace("IGNORE", IGNORE)
+            .replace("START(", NODE_STARTS[0]);
+        let tests = test_functions(source);
+        let names = tests.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(names, ["bounded", "unbounded"]);
+        assert!(watchdog_before_node(tests[0].1) && !watchdog_before_node(tests[1].1));
+        assert!(tests[1].1.ends_with("new()?;\n    }"));
+    }
+
+    /// The guard wants the watchdog bound before the first node start. The sample's node starts
+    /// are put in at run time, as above.
+    #[test]
+    fn the_watchdog_guard_wants_the_watchdog_before_the_node() {
+        let start = format!("{})?;", NODE_STARTS[0]);
+        let bound = "let _watchdog = arm();";
+        for (body, bounded) in [
+            (format!("{bound}\n{start}\n{start}"), true),
+            (format!("{start}\n{bound}"), false),
+            (format!("let _ = {start}\n{bound}\n{start}"), false),
+            (format!("let _watchdog_note = 1;\n{start}"), false),
+            (start.clone(), false),
+            ("let x = 1;".to_owned(), true),
+        ] {
+            assert_eq!(watchdog_before_node(&body), bounded, "{body}");
+        }
+    }
+
+    /// The explorer gives a view of the node and its RPC, so only this host may reach it.
+    #[test]
+    fn the_explorer_is_published_on_localhost_only() -> Result<()> {
+        let container = explorer_command("btc-explorer-test", 1, 18443, "50001", "secret");
+        let args = container
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let published = args
+            .iter()
+            .skip_while(|arg| *arg != "-p")
+            .nth(1)
+            .context("no published port")?;
+        assert_eq!(published, "127.0.0.1:1:3002");
         Ok(())
     }
 

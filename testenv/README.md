@@ -75,7 +75,7 @@ It will destroy the container when Testenv is dropped.
 #### Step 2: Access the Web Interface
 
 When the frontend container is started, it will log the URL to access the explorer
-(via `tracing`, so make sure logging is not switched off with `RUST_LOG=off`). The port always changes and therefore
+(via `tracing`, so make sure logging is not switched off with `RUST_LOG=off`). The explorer listens on 127.0.0.1 only, so open it on the host that runs the test. The port always changes and therefore
 parallel testing works, even though it makes little sense to have more than one frontend container running.
 `env.debug_tx(txid)` logs the explorer URL of a specific transaction.
 

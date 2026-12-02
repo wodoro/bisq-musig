@@ -7,8 +7,11 @@ use bdk_wallet::bitcoin::Amount;
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
 use rpc::wallet::{TxConfidence, WalletService, WalletServiceImpl};
-use testenv::TestEnv;
+use testenv::{TestEnv, procs};
 use tokio::time::{self, Duration};
+
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: Duration = Duration::from_secs(600);
 
 /// How long the wallet may take to see a change on the chain.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -36,6 +39,7 @@ async fn confidence_where(
 // must not stall the worker that runs the wallet's sync task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_wallet_service_mine_single_tx() -> Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut testenv = TestEnv::new()?;
 
     let rpc_client = testenv.bitcoin_core_rpc_client()?;

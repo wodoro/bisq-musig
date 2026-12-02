@@ -1,4 +1,5 @@
 mod coin_selection;
+pub use coin_selection::MAX_FORCED_IMPORTED_INPUTS;
 pub mod utils;
 
 pub mod bmp_wallet;

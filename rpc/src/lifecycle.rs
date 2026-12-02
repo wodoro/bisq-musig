@@ -240,8 +240,67 @@ mod tests {
 
         drop(first);
         assert!(
-            DataDir::lock(&path).is_ok(),
+            lock_once_free(&path).is_ok(),
             "the lock goes with its holder"
+        );
+    }
+
+    /// [`DataDir::lock`] of `path`, waiting a bounded time while another process holds it. A
+    /// child that another test of this binary spawns holds the lock's file description from its
+    /// fork to its exec, as the next test shows, so a lock just dropped can still be held for that
+    /// moment. musigd spawns no child process, so the daemon itself never meets this.
+    fn lock_once_free(path: &Path) -> Result<DataDir, DataDirError> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match DataDir::lock(path) {
+                Err(DataDirError::InUse(_)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                locked => return locked,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_between_its_fork_and_its_exec_holds_the_lock_until_its_exec() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data");
+        let first = DataDir::lock(&path).unwrap();
+        let (mut forked, forked_tx) = io::pipe().unwrap();
+        let (go_rx, mut go) = io::pipe().unwrap();
+        let go_fd = go.as_raw_fd();
+        let mut child = std::process::Command::new("true");
+        // SAFETY: the closure runs in the forked child before its exec and only closes, writes and
+        // reads pipes, which is async-signal-safe and allocates nothing. The child's copy of `go`
+        // is closed by its descriptor alone: its value is never dropped in the child, which execs
+        // or exits.
+        unsafe {
+            child.pre_exec(move || {
+                // With its own copy closed, the child reads an end of file once the parent drops
+                // `go`, as when it fails before the write, rather than wait for good.
+                drop(OwnedFd::from_raw_fd(go_fd));
+                (&forked_tx).write_all(b"f")?;
+                (&go_rx).read_exact(&mut [0u8; 1])
+            });
+        }
+        let spawner = std::thread::spawn(move || child.status());
+        forked.read_exact(&mut [0u8; 1]).unwrap();
+        drop(first);
+        let held = DataDir::lock(&path).map(drop);
+        go.write_all(b"g").unwrap();
+        assert!(spawner.join().unwrap().unwrap().success());
+        assert!(
+            matches!(held, Err(DataDirError::InUse(_))),
+            "held by the child: {held:?}"
+        );
+        assert!(
+            lock_once_free(&path).is_ok(),
+            "free once the child ran its exec"
         );
     }
 
@@ -268,7 +327,7 @@ mod tests {
         let used = dir.path().join("used");
         drop(DataDir::lock(&used).unwrap());
         fs::write(used.join("musigd.log"), "").unwrap();
-        assert!(DataDir::lock(&used).is_ok());
+        assert!(lock_once_free(&used).is_ok());
     }
 
     #[cfg(unix)]

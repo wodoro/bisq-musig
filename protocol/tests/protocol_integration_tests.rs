@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use bdk_electrum::BdkElectrumClient;
 use bdk_electrum::electrum_client::Client as ElectrumClient;
 use bdk_wallet::bitcoin;
@@ -20,15 +21,20 @@ use protocol::protocol_musig_adaptor::{
 };
 use protocol::script_paths::{deposit_payout_descriptor, deposit_payout_tap_tree};
 use protocol::transaction::{
-    ANCHOR_AMOUNT, CustomPayoutTxBuilder, SIGNED_CUSTOM_PAYOUT_TX_WEIGHT,
+    ANCHOR_AMOUNT, CustomPayoutTxBuilder, DepositTxBuilder, SIGNED_CUSTOM_PAYOUT_TX_WEIGHT,
     SIGNED_FORWARDING_TX_WEIGHT, SIGNED_WARNING_TX_WEIGHT, TransactionExt as _,
 };
-use testenv::TestEnv;
+use rand_chacha::ChaCha20Rng;
+use rand_chacha::rand_core::SeedableRng as _;
+use testenv::{TestEnv, procs};
 use tokio::runtime::Runtime;
 use wallet::bmp_wallet::{BMPWallet, WalletApi as _};
 use wallet::password::Password;
 use wallet::protocol_wallet_api::{MemWallet, ProtocolWalletApi};
 use wallet::reclaim::reclaim_fee;
+
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: Duration = Duration::from_secs(600);
 
 /// The amounts of [`initial_tx_creation`]: BP pays the trade amount and the buyer's deposit,
 /// SP the seller's deposit.
@@ -73,6 +79,7 @@ fn test_password() -> Password {
 
 #[test]
 fn test_initial_tx_creation() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     // env.start_explorer_in_container()?;
     let (_, _) = initial_tx_creation(&mut env)?;
@@ -225,6 +232,7 @@ fn rounds_1_to_3_with(
 /// sends the same point for P' and Q'. A refused peer message does not use up the round.
 #[test]
 fn a_round_out_of_order_is_an_error_not_a_panic() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     let mut party = |role| -> anyhow::Result<BMPProtocol> {
         let context = BMPContext::new(
@@ -265,6 +273,7 @@ fn a_round_out_of_order_is_an_error_not_a_panic() -> anyhow::Result<()> {
 
 #[test]
 fn test_swap() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     // env.start_explorer_in_container()?;
 
@@ -375,6 +384,7 @@ fn sweep_key_path(
 /// late Deposit Tx then fails.
 #[test]
 fn a_seller_whose_deposit_the_buyer_never_signs_reclaims_its_inputs() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     let (mut alice, mut bob, alice_r3, bob_r3) = rounds_1_to_3(&mut env)?;
     let alice_r4 = alice.round4(bob_r3)?;
@@ -417,6 +427,7 @@ fn a_seller_whose_deposit_the_buyer_never_signs_reclaims_its_inputs() -> anyhow:
 
 #[test]
 fn test_warning() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     // env.start_explorer_in_container()?;
 
@@ -436,6 +447,7 @@ fn test_warning() -> anyhow::Result<()> {
 
 #[test]
 fn test_penalty() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     let (mut alice, bob) = initial_tx_creation(&mut env)?;
     // Trade is cooperatively closed. Alice learns Bob's key on her payout and uses it to
@@ -463,6 +475,7 @@ fn test_penalty() -> anyhow::Result<()> {
 
 #[test]
 fn test_claim() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     // env.start_explorer_in_container()?;
 
@@ -503,6 +516,7 @@ fn test_claim() -> anyhow::Result<()> {
 
 #[test]
 fn test_claim_too_early() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     // env.start_explorer_in_container()?;
 
@@ -529,6 +543,7 @@ fn test_claim_too_early() -> anyhow::Result<()> {
 
 #[test]
 fn test_redirect() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     // env.start_explorer_in_container()?;
 
@@ -600,6 +615,7 @@ fn test_redirect() -> anyhow::Result<()> {
 
 #[test]
 fn the_redirect_txs_pay_the_receivers_the_caller_supplies() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // The receivers (the DAO's payout addresses) come from the caller, as the daemon takes
     // them from the client; both traders' Redirect Txs pay exactly those, in their shares.
     let mut env = TestEnv::new()?;
@@ -626,6 +642,7 @@ fn the_redirect_txs_pay_the_receivers_the_caller_supplies() -> anyhow::Result<()
 
 #[test]
 fn test_custom_payout() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     let (mut alice, mut bob) = initial_tx_creation(&mut env)?;
     let mut builder = CustomPayoutTxBuilder::default();
@@ -670,6 +687,7 @@ fn test_custom_payout() -> anyhow::Result<()> {
 
 #[test]
 fn test_q_tik() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     // env.start_explorer_in_container()?;
 
@@ -729,6 +747,60 @@ fn test_q_tik() -> anyhow::Result<()> {
 
     alice.ctx.chain.transaction_broadcast(&tx)?;
     env.mine_block()?;
+    Ok(())
+}
+
+/// Anyone who knows a payout script can pay many coins to it, and the wallet forces imported coins
+/// into a half-deposit. It forces at most [`wallet::MAX_FORCED_IMPORTED_INPUTS`] of them, the
+/// largest, so a wallet that holds more than the [`protocol::MAX_ALLOWED_HALF_PSBT_INPUT_NUM`]
+/// inputs a half may have still builds one.
+#[test]
+fn a_half_deposit_from_more_imported_coins_than_a_half_may_spend_forces_only_its_bound()
+-> anyhow::Result<()> {
+    const IMPORTED_COINS: usize = 130;
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
+    let mut env = TestEnv::new()?;
+    let mut wallet = funded_bmp_wallet(&mut env);
+    let secret = Scalar::from_slice(&[0x42; 32])?;
+    ProtocolWalletApi::import_private_key(&mut wallet, secret, None)?;
+    let imported = wallet.imported_keys()[0].script_pubkey();
+    let address = Address::from_script(&imported, Network::Regtest)?;
+    let mut last = None;
+    for coin in 0..IMPORTED_COINS {
+        last = Some(env.fund_address(&address, Amount::from_sat(100_000))?);
+        // Within the node's limit on chains of unconfirmed txs.
+        if coin % 20 == 19 {
+            env.mine_block()?;
+        }
+    }
+    env.mine_block()?;
+    env.wait_for_tx(last.context("funded")?)?;
+    let chain = env.new_testchain()?;
+    Runtime::new()?.block_on(async { wallet.sync_all(&chain).await })?;
+
+    let mut rng = ChaCha20Rng::from_seed([0x67; 32]);
+    let mut builder = DepositTxBuilder::default();
+    builder
+        .set_buyers_security_deposit(Amount::from_btc(1.0)?)
+        .set_fee_rate(FeeRate::from_sat_per_vb(2).context("rate")?)
+        .init_buyers_half_psbt(&mut wallet, None, &mut rng)?;
+    let half = builder.buyers_half_psbt()?;
+    let forced = half
+        .inputs
+        .iter()
+        .filter(|input| {
+            input
+                .witness_utxo
+                .as_ref()
+                .is_some_and(|o| o.script_pubkey == imported)
+        })
+        .count();
+    assert_eq!(forced, wallet::MAX_FORCED_IMPORTED_INPUTS);
+    assert!(
+        half.inputs.len() > forced,
+        "the wallet's own coin pays the rest"
+    );
+    assert!(half.inputs.len() <= protocol::MAX_ALLOWED_HALF_PSBT_INPUT_NUM);
     Ok(())
 }
 

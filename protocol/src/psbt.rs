@@ -24,6 +24,11 @@ use crate::transaction::{Result, TransactionErrorKind, TxOutput};
 pub const MAX_ALLOWED_HALF_PSBT_INPUT_NUM: usize = 126;
 pub const MAX_ALLOWED_HALF_PSBT_OUTPUT_NUM: usize = 126;
 
+// The wallet forces imported coins into a half-deposit only up to its own bound, so that the half
+// leaves room within the input limit for at least as many coins that the wallet adds to reach the
+// amount. A wallet that needs more than that still gets its half refused.
+const _: () = assert!(wallet::MAX_FORCED_IMPORTED_INPUTS < MAX_ALLOWED_HALF_PSBT_INPUT_NUM);
+
 /// A `redirect_reserve` is paid to a fresh address of `wallet`, right after the trade fee
 /// receivers: the trader's Redirect reserve of ADR-0003 D4 (e), an own output that only the CPFP
 /// child of the trader's Redirect Tx spends while the trade may need it. It gets the fee overpay
@@ -45,8 +50,8 @@ pub fn create_half_deposit_psbt(
     }
 
     // TODO(trade coin selection): The BMP wallet selects with `AlwaysSpendImportedFirst`, so
-    //  every unlocked imported coin (such as an earlier trade's payout) becomes a required input,
-    //  and unconfirmed coins are not excluded. Trade funding needs its own policy.
+    //  the confirmed and unlocked imported coins (such as an earlier trade's payout) become
+    //  required inputs, up to the wallet's bounds. Trade funding needs its own policy.
     let mut psbt = wallet.create_psbt(recipients, fee_rate)?;
 
     // Calculate tx fee overpay unconditionally, as this performs additional checks on the PSBT:

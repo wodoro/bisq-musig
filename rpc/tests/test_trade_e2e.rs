@@ -2893,18 +2893,17 @@ async fn trade_across_kills(ending: Ending, engine_on: EngineOn) -> anyhow::Resu
         again, buyer_release,
         "a retried release of message E after a kill"
     );
-    // A setup-mode call answers the released signature too: the trade's state decides and not the
-    // request.
-    let setup_mode = t
-        .daemon(Buyer)?
-        .musig
-        .get_partial_signatures(partial_sigs_request(&seller_nonces))
-        .await?
-        .into_inner();
-    assert_eq!(
-        setup_mode, buyer_release,
-        "a repeated setup-mode GetPartialSignatures after the release"
-    );
+    // A setup-mode call gets the setup answer, by the request and not by the trade's state: the
+    // released signature goes out with a release-mode call only.
+    assert_signatures_kept_since_setup(
+        t.daemon(Buyer)?,
+        Buyer,
+        partial_sigs_request(&seller_nonces),
+        &buyer_sigs,
+        &seller_sigs,
+        "Buyer after a kill in BuyerReadyToRelease",
+    )
+    .await?;
     let close_request = |peers_prv_key_share: Option<Vec<u8>>| CloseTradeRequest {
         trade_id: TRADE_ID.to_owned(),
         my_output_peers_prv_key_share: peers_prv_key_share,
@@ -3487,6 +3486,15 @@ async fn publish_warning_when_valid(
 /// outputs under a relative lock of W blocks (BIP68), so a node accepts it from the tip
 /// `h_D + W - 1` on: the daemon must refuse it below that tip and send it there, the boundary
 /// that this checks when the first call came before it.
+///
+/// A call whose submission has no known outcome (`BROADCAST_FAILED` with an `Unknown` outcome,
+/// maybe applied) moved the trade to its own Warning state and queued the tx; the helper calls
+/// again until the outcome is known, for up to [`wait_timeout`]. A refusal that the backend gave
+/// (`BROADCAST_FAILED` with any other outcome) fails at once. That is stricter than a client can
+/// be today: the outcome is read from the message text, which is no contract, while a client
+/// retries every maybe-applied answer (ADR-0005 Open point 17). On compact block
+/// filters under load the filter node can lose its one peer as the tx goes out, and it starts again
+/// only after its restart pause.
 async fn publish_warning_when_valid_mining(
     env: &mut TestEnv,
     t: &mut Traders,
@@ -3495,12 +3503,20 @@ async fn publish_warning_when_valid_mining(
 ) -> anyhow::Result<Transaction> {
     let mut stream = chain_status_stream(t.daemon(side)?).await?;
     let mut refused = false;
-    for _ in 0..20 {
-        let tip = u32::try_from(env.block_count()?)?;
-        let view = next_chain_status_with(&mut stream, &format!("{side:?}'s sync of {tip}"), |s| {
-            s.tip_height >= tip
-        })
-        .await?;
+    // When and at which view the call that sent the Warning Tx left its outcome unknown.
+    let mut unknown_since = None;
+    let mut refusals = 0;
+    while refusals < 20 {
+        // A call again after an unknown outcome waits for no new view, as none may come.
+        let view = if let Some((_, sent_at)) = &unknown_since {
+            TradeChainStatus::clone(sent_at)
+        } else {
+            let tip = u32::try_from(env.block_count()?)?;
+            next_chain_status_with(&mut stream, &format!("{side:?}'s sync of {tip}"), |s| {
+                s.tip_height >= tip
+            })
+            .await?
+        };
         let request = rpc::pb::musigrpc::PublishWarningTxRequest {
             trade_id: TRADE_ID.to_owned(),
         };
@@ -3520,8 +3536,30 @@ async fn publish_warning_when_valid_mining(
                 );
                 return Ok(consensus::deserialize(&response.into_inner().warning_tx)?);
             }
+            // After an unknown outcome a backend that is not ready is waited for, not mined past.
+            Err(e)
+                if (rpc::error::detail(&e)
+                    .is_some_and(|d| d.reason() == Reason::BroadcastFailed)
+                    && e.message().contains("(Unknown("))
+                    || (unknown_since.is_some() && e.code() == Code::Unavailable) =>
+            {
+                // Shown by a run with --show-output, which tells whether a run took this path.
+                eprintln!("{side:?}'s Warning Tx has no known outcome yet, calling again: {e}");
+                let since = unknown_since.get_or_insert((Instant::now(), view)).0;
+                ensure!(
+                    since.elapsed() < wait_timeout(),
+                    "{side:?}'s Warning Tx had no known outcome for {:?}: {e}",
+                    wait_timeout()
+                );
+                tokio::time::sleep(WALLET_POLL_PERIOD).await;
+            }
             Err(e) if e.code() == Code::FailedPrecondition || e.code() == Code::Unavailable => {
+                ensure!(
+                    unknown_since.is_none(),
+                    "{side:?}'s sent Warning Tx refused: {e}"
+                );
                 refused = true;
+                refusals += 1;
                 mine(env)?;
                 // Paces a call that no block follows; the wait above is for readiness.
                 tokio::time::sleep(WALLET_POLL_PERIOD).await;
@@ -6295,9 +6333,42 @@ async fn swap_tx_beats_the_refused_payout_and_a_reorg_onto_it(
     })
     .await?;
     t.daemon(Buyer)?.wait_for_sync_end().await?;
+    // The seller's Reorged below is for the payout it saw confirmed, so it must have seen it
+    // before the reorg; under load its sync can trail the buyer's.
+    let mut sellers_stream = chain_status_stream(t.daemon(Seller)?).await?;
+    next_chain_status_with(
+        &mut sellers_stream,
+        "the seller's view of the payout in h_P",
+        |s| {
+            s.tip_height >= h_p
+                && s.spends
+                    .iter()
+                    .any(|x| x.tx_id == payout_txid.to_byte_array() && x.num_confirmations >= 1)
+        },
+    )
+    .await?;
 
     // --- A reorg replaces the payout's block by one with the Swap Tx ---
     if buyer_down_across_the_reorg {
+        // Killed once its wallet holds the payout in a block, else the check below that the
+        // wallet forgets the payout passes for a wallet that never held it.
+        let buyer_wallet = t.daemon(Buyer)?.wallet.clone();
+        wait_for("the buyer's wallet to hold the payout in a block", || {
+            let mut wallet = buyer_wallet.clone();
+            async move {
+                let utxos = wallet
+                    .list_utxos(ListUtxosRequest {})
+                    .await?
+                    .into_inner()
+                    .utxos;
+                let payout = payout_txid.to_string();
+                Ok(utxos
+                    .iter()
+                    .any(|u| u.tx_id == payout && u.num_confirmations >= 1)
+                    .then_some(()))
+            }
+        })
+        .await?;
         t.kill(Buyer);
     }
     rpc.invalidate_block(&payout_block)?;

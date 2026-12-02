@@ -115,6 +115,9 @@ pub struct TradeModel {
     deposit_seen: bool,
     /// `t_F` of ADR-0002 D4, the seller's only: the tip at which it released message F.
     released_tip: Option<u32>,
+    /// The first `t_F` read, kept over a reload like [`Self::deposit_seen`]: a failed commit may
+    /// have written the release with it, and the store refuses a retry with a later one.
+    pending_release_tip: Option<u32>,
     /// The known outcome (sent or refused) of the last submission of the finalized custom
     /// payout, stored so that its `sendState` survives a restart.
     custom_payout_last_send: Option<SendOutcome>,
@@ -383,6 +386,7 @@ impl TradeModel {
             deposit_clock: None,
             deposit_seen: false,
             released_tip: None,
+            pending_release_tip: None,
             custom_payout_last_send: None,
         };
         for txs in [&mut trade_model.buyer_txs, &mut trade_model.seller_txs] {
@@ -539,6 +543,12 @@ impl TradeModel {
         self.deposit_seen |= seen;
     }
 
+    /// Puts the trade in `state`, whatever it held before.
+    #[cfg(test)]
+    pub(crate) const fn set_state_for_test(&mut self, state: TradeState) {
+        self.state = state;
+    }
+
     /// Sets the deposit clock as a signed trade's record would hold it.
     #[cfg(test)]
     pub(crate) const fn set_deposit_clock_for_test(&mut self, start: Option<u32>) {
@@ -569,10 +579,30 @@ impl TradeModel {
     }
 
     /// Records `t_F` at `tip` for the seller (ADR-0002 D4). Write-once: a retried release keeps
-    /// the first tip, so a retry never postpones the Swap Tx.
-    pub const fn record_release_tip(&mut self, tip: u32) {
-        if !self.am_buyer() && self.released_tip.is_none() {
-            self.released_tip = Some(tip);
+    /// the first tip, also one whose commit failed and may have written it, so a retry never
+    /// postpones the Swap Tx. A retry reads no tip (`None`) while it has one to keep.
+    pub fn record_release_tip(&mut self, tip: impl Into<Option<u32>>) {
+        let tip = self.pending_release_tip.or(tip.into());
+        if !self.am_buyer() && self.released_tip.is_none() && tip.is_some() {
+            self.released_tip = tip;
+            self.pending_release_tip = tip;
+        }
+    }
+
+    /// The tip of a release whose commit failed, see [`Self::record_release_tip`].
+    pub const fn pending_release_tip(&self) -> Option<u32> {
+        self.pending_release_tip
+    }
+
+    /// Drops [`Self::pending_release_tip`], after a commit that provably wrote nothing.
+    pub const fn forget_pending_release_tip(&mut self) {
+        self.pending_release_tip = None;
+    }
+
+    /// Keeps [`Self::pending_release_tip`] of the model that this one takes the place of.
+    pub const fn keep_pending_release_tip(&mut self, tip: Option<u32>) {
+        if self.pending_release_tip.is_none() {
+            self.pending_release_tip = tip;
         }
     }
 

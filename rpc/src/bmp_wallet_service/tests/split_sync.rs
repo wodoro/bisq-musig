@@ -328,12 +328,15 @@ impl ChainApi for AcceptingBroadcaster {
     }
 }
 
+/// A service on `chain`. Its sends keep the wait limit of a daemon: the limit also bounds the
+/// password check, whose Argon2 takes about 0.3 s in a debug build and up to a second under load,
+/// so a short one fails payments that waited for nothing. [`soon`] catches a send that waits for
+/// a scan.
 pub(super) fn chain_service(chain: &TestChain) -> (TempDir, BMPWalletServiceImpl<TestChain>) {
     let dir = tempdir().unwrap();
     let service = BMPWalletServiceImpl::new(dir.path(), Network::Regtest)
         .with_chain_data_source(chain.clone())
-        .with_broadcaster(Arc::new(AcceptingBroadcaster))
-        .with_send_wait_limit(Duration::from_millis(500));
+        .with_broadcaster(Arc::new(AcceptingBroadcaster));
     (dir, service)
 }
 

@@ -1265,7 +1265,8 @@ impl musig_server::Musig for MusigImpl {
         request: Request<PartialSignaturesRequest>,
     ) -> Result<Response<PartialSignaturesMessage>> {
         self.handle_musig_request(request, move |request, trade_model| {
-            if request.buyer_ready_to_release {
+            let release = request.buyer_ready_to_release;
+            if release {
                 trade_model.set_buyer_ready_to_release()?;
             } else {
                 let peer_nonce_shares = request.peers_nonce_shares
@@ -1281,7 +1282,12 @@ impl musig_server::Musig for MusigImpl {
                 trade_model.aggregate_nonce_shares()?;
                 trade_model.sign_partial()?;
             }
-            let my_partial_signatures = trade_model.my_partial_signatures_on_peer_txs()?;
+            let mut my_partial_signatures = trade_model.my_partial_signatures_on_peer_txs()?;
+            // A setup call repeated after a restart gets the setup answer, also in the buyer's
+            // `BuyerReadyToRelease`: its signature of the Swap Tx goes out on release only.
+            if !release && trade_model.am_buyer() {
+                my_partial_signatures.swap_tx_input_partial_signature = None;
+            }
 
             Ok(my_partial_signatures.into())
         }).await
@@ -1521,7 +1527,7 @@ impl musig_server::Musig for MusigImpl {
         // keeps the first, so it reads none.
         let release_tip = if request.get_ref().seller_ready_to_release {
             self.clock_tip_if(&request.get_ref().trade_id, |m| {
-                !m.am_buyer() && m.released_tip().is_none()
+                !m.am_buyer() && m.released_tip().is_none() && m.pending_release_tip().is_none()
             })
             .await?
         } else {
@@ -1534,12 +1540,11 @@ impl musig_server::Musig for MusigImpl {
             if request.seller_ready_to_release {
                 trade_model.compute_signed_swap_tx()?;
                 trade_model.set_seller_ready_to_release()?;
-                if let Some(tip) = release_tip {
-                    trade_model.record_release_tip(tip);
-                }
-                let prv_key_share = trade_model.my_private_key_share_for_peer_output()?;
+                // Before the tip: a state that keeps the share also records no release.
+                let prv_key_share = trade_model.my_private_key_share_for_peer_output()?.serialize();
+                trade_model.record_release_tip(release_tip);
 
-                Ok(SwapTxSignatureResponse { peer_output_prv_key_share: Some(prv_key_share.serialize().into()) })
+                Ok(SwapTxSignatureResponse { peer_output_prv_key_share: Some(prv_key_share.into()) })
             } else {
                 trade_model.set_swap_tx_input_peers_partial_signature(
                     request.swap_tx_input_peers_partial_signature.try_proto_into()?)?;
@@ -2863,6 +2868,9 @@ mod tests {
     use crate::protocol::Role;
     use crate::trade_wallet::TradeWalletGuard;
     use crate::wallet::WalletTx;
+
+    /// The bound of each test that starts a node ([`testenv::procs::Watchdog::for_test`]).
+    const NODE_TEST_BOUND: Duration = Duration::from_secs(600);
 
     impl MusigImpl {
         /// Ends the waits of the calls for the wallet after `limit`.
@@ -5048,9 +5056,12 @@ mod tests {
         // After the commit a refusal of the backend, even one for the lock, is "maybe applied":
         // the trade is in its own Warning state and the package stays queued.
         let (musig, chain, outbox) = seller_to_post_a_warning(Some(kwu(10_000)), SPARE).await;
+        // The detail says maybe applied for each outcome; the message names it for logs and
+        // people, in a form that is no contract for a client (ADR-0005 Open point 17).
         for outcome in [
             chain::observe::BroadcastOutcome::NotYetValid { retry_at_tip: None },
             chain::observe::BroadcastOutcome::FeeTooLow,
+            chain::observe::BroadcastOutcome::Unknown("no peer fetched the tx".to_owned()),
         ] {
             chain.script_outcome(Some(outcome.clone()));
             let err = musig
@@ -5064,6 +5075,7 @@ mod tests {
             );
             let detail = error::detail(&err).expect("a detail");
             assert_eq!(detail.outcome(), Outcome::MaybeApplied);
+            assert!(err.message().contains(&format!("({outcome:?})")), "{err}");
             let queued = outbox.entries();
             assert_eq!(queued.len(), 1, "{outcome:?}");
             assert_eq!(detail.txid, Some(queued[0].txid().to_string()));
@@ -5501,6 +5513,7 @@ mod tests {
             blocks_until_accepted, fill_mempool_above, mine_exactly, tip_of,
             trade_with_a_confirmed_deposit_at,
         };
+        let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
 
         let mut config = testenv::Config::default();
         config.bitcoind.args.extend([
@@ -5597,6 +5610,7 @@ mod tests {
             blocks_until_accepted, fill_mempool_above, mine_exactly, tip_of,
             trade_with_a_confirmed_deposit_at,
         };
+        let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
 
         let mut config = testenv::Config::default();
         config.bitcoind.args.extend([
@@ -6872,6 +6886,97 @@ mod tests {
     const MOVE_ROW: &str = "UPDATE trades SET state_seq = state_seq + 1";
 
     #[tokio::test]
+    async fn a_setup_call_repeated_in_buyer_ready_to_release_after_a_restart_gets_the_setup_answer()
+    {
+        // With no stored response the answer is made again from the trade, whose state has moved
+        // on. The buyer's Swap Tx partial signature still goes out in the release call only.
+        use crate::pb::musigrpc::ReceiverAddressAndAmount;
+        use crate::protocol::trade_tests::{Trade, receivers};
+
+        let mut trade = Trade::new(true).unwrap();
+        let nonce_shares = trade.exchange_nonce_shares().unwrap();
+        let sellers_nonce_shares = nonce_shares[1].clone();
+        let signatures = trade.exchange_partial_signatures(nonce_shares).unwrap();
+        let buyers_first = signatures[0].clone();
+        let sellers_sighash = signatures[1].swap_tx_input_sighash.clone();
+        trade.sign_deposit_txs(signatures).unwrap();
+        trade.release_swap_partial_signature().unwrap();
+        let redirection_receivers = receivers(sellers_nonce_shares.redirection_amount_msat)
+            .into_iter()
+            .map(|r| ReceiverAddressAndAmount {
+                address: r.address.to_string(),
+                amount: r.amount.to_sat(),
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (musig, _, id) = storing_daemon(dir.path().into(), Box::new(trade.buyer)).await;
+
+        let again = musig
+            .get_partial_signatures(Request::new(PartialSignaturesRequest {
+                trade_id: id.clone(),
+                peers_nonce_shares: Some(sellers_nonce_shares),
+                redirection_receivers,
+                buyer_ready_to_release: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again.swap_tx_input_partial_signature, None);
+        assert_eq!(
+            again,
+            PartialSignaturesMessage {
+                contractual_tx_ids: None,
+                swap_tx_input_sighash: sellers_sighash,
+                ..buyers_first
+            }
+        );
+        let released = musig
+            .get_partial_signatures(release_request(&id))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(released.swap_tx_input_partial_signature.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_setup_call_repeated_by_the_seller_after_a_restart_keeps_its_swap_tx_signature() {
+        // Only the buyer's Swap Tx partial signature waits for the release; the seller's goes out
+        // in every setup answer, a repeated one included.
+        use crate::pb::musigrpc::ReceiverAddressAndAmount;
+        use crate::protocol::trade_tests::{Trade, receivers};
+
+        let mut trade = Trade::new(true).unwrap();
+        let nonce_shares = trade.exchange_nonce_shares().unwrap();
+        let buyers_nonce_shares = nonce_shares[0].clone();
+        let signatures = trade.exchange_partial_signatures(nonce_shares).unwrap();
+        let sellers_first = signatures[1].swap_tx_input_partial_signature.clone();
+        assert!(sellers_first.is_some());
+        trade.sign_deposit_txs(signatures).unwrap();
+        trade.release_swap_partial_signature().unwrap();
+        let redirection_receivers = receivers(buyers_nonce_shares.redirection_amount_msat)
+            .into_iter()
+            .map(|r| ReceiverAddressAndAmount {
+                address: r.address.to_string(),
+                amount: r.amount.to_sat(),
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (musig, _, id) = storing_daemon(dir.path().into(), Box::new(trade.seller)).await;
+
+        let again = musig
+            .get_partial_signatures(Request::new(PartialSignaturesRequest {
+                trade_id: id,
+                peers_nonce_shares: Some(buyers_nonce_shares),
+                redirection_receivers,
+                buyer_ready_to_release: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again.swap_tx_input_partial_signature, sellers_first);
+    }
+
+    #[tokio::test]
     async fn a_trade_that_may_still_sign_a_payout_is_unsettled_while_its_row_is_not_the_known_one()
     {
         use crate::protocol::trade_tests::Trade;
@@ -7251,6 +7356,319 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_late_key_share_in_a_peers_warning_state_is_stored_and_the_close_is_illegal_state() {
+        // The seller's share for the buyer's payout arrives after the seller's Warning Tx
+        // confirmed. The close is refused, but the share is kept and stored, so the answer to the
+        // Warning Tx is the Penalty Tx, also after a restart.
+        use bdk_wallet::bitcoin::hashes::Hash as _;
+
+        use crate::protocol::PeerWarningTxResponse;
+        use crate::protocol::trade_tests::Trade;
+
+        let mut trade = Trade::set_up(true).unwrap();
+        trade.release_swap_partial_signature().unwrap();
+        let seller = &mut trade.seller.model;
+        let sellers_warning = seller.my_warning_tx().unwrap().tx.compute_txid();
+        seller.compute_signed_swap_tx().unwrap();
+        seller.set_seller_ready_to_release().unwrap();
+        let share = seller.my_private_key_share_for_peer_output().unwrap();
+        let buyer = &mut trade.buyer.model;
+        assert!(
+            buyer
+                .record_peers_warning(sellers_warning, BlockHash::all_zeros())
+                .unwrap()
+        );
+        assert_eq!(buyer.state(), TradeState::SellersWarning);
+        let is_penalty = |musig: &MusigImpl, id: &str| {
+            let model = musig.trade_model(id).unwrap();
+            let response = model
+                .lock()
+                .unwrap()
+                .response_to_peers_warning_tx(kwu(5_000))
+                .unwrap();
+            matches!(response, PeerWarningTxResponse::Penalty(_))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (musig, start, id) = storing_daemon(dir.path().into(), Box::new(trade.buyer)).await;
+        assert!(!is_penalty(&musig, &id), "the Redirect Tx before the share");
+
+        let refused = musig
+            .close_trade(Request::new(CloseTradeRequest {
+                trade_id: id.clone(),
+                my_output_peers_prv_key_share: Some(share.serialize().to_vec()),
+                ..CloseTradeRequest::default()
+            }))
+            .await
+            .expect_err("no close in the peer's Warning state");
+        assert_eq!(reason_of(&refused), Reason::IllegalState, "{refused}");
+        assert_eq!(trade_state(&musig, &id), TradeState::SellersWarning);
+        assert!(is_penalty(&musig, &id));
+        drop(musig);
+        let restarted = start();
+        restarted.trades_ready().await.unwrap();
+        assert_eq!(trade_state(&restarted, &id), TradeState::SellersWarning);
+        assert!(is_penalty(&restarted, &id), "the share is stored");
+    }
+
+    /// A restart while the store does not sync loads the trades for the chain driver, but serves
+    /// no call, as a row it read may not be durable yet, until a call finds the sync working.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_while_the_store_does_not_sync_serves_no_call_until_it_does() {
+        use crate::protocol::trade_tests::Trade;
+        use crate::trade_store::FailingDirSync;
+
+        let trade = Trade::set_up(true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (musig, start, id) = storing_daemon(dir.path().into(), Box::new(trade.seller)).await;
+        drop(musig);
+        let fault = FailingDirSync::new(dir.path()).unwrap();
+        let restarted = start();
+        let call = || {
+            restarted.get_trade_status(Request::new(GetTradeStatusRequest {
+                trade_id: id.clone(),
+            }))
+        };
+        let refused = call().await.unwrap_err();
+        assert_eq!(reason_of(&refused), Reason::StoreFailure, "{refused}");
+        assert!(
+            restarted.trade_models.get_trade_model(&id).is_some(),
+            "loaded"
+        );
+        let again = call().await.unwrap_err();
+        assert_eq!(reason_of(&again), Reason::StoreFailure, "{again}");
+        drop(fault);
+        let served = status(&restarted, &id).await.unwrap();
+        assert_eq!(served, ("live".into(), "Deposit".into(), 1));
+    }
+
+    /// A release that the seller's state refuses records no release tip, with a store and
+    /// without one: the share's guard runs before the tip is recorded.
+    #[tokio::test]
+    async fn a_refused_release_records_no_release_tip_in_any_state() {
+        use crate::protocol::trade_tests::Trade;
+
+        for stored in [false, true] {
+            for state in TradeState::VALUES {
+                let mut trade = Trade::set_up(true).unwrap();
+                trade.release_swap_partial_signature().unwrap();
+                trade.seller.model.set_state_for_test(state);
+                let dir = tempfile::tempdir().unwrap();
+                let (musig, id) = if stored {
+                    let (musig, _, id) =
+                        storing_daemon(dir.path().into(), Box::new(trade.seller)).await;
+                    (musig, id)
+                } else {
+                    let id = trade.seller.model.trade_id().to_owned();
+                    let musig = MusigImpl::default();
+                    assert!(musig.trade_models.add_trade_model(trade.seller.model));
+                    (musig, id)
+                };
+                let chain = Arc::new(chain::mock::MockChain::new());
+                chain.mine_blocks(5);
+                let musig = MusigImpl {
+                    chain_engine: Some(Arc::new(ChainEngine::new(
+                        Arc::clone(&chain) as _,
+                        Arc::clone(&chain) as _,
+                        Arc::new(MemoryOutbox::default()),
+                        0,
+                    ))),
+                    ..musig
+                };
+                let released = musig
+                    .sign_swap_tx(Request::new(SwapTxSignatureRequest {
+                        trade_id: id.clone(),
+                        seller_ready_to_release: true,
+                        ..SwapTxSignatureRequest::default()
+                    }))
+                    .await;
+                let model = musig.trade_model(&id).unwrap();
+                let model = model.lock().unwrap();
+                let case = format!("{state}, stored {stored}");
+                if released.is_ok() {
+                    assert!(
+                        matches!(
+                            model.state(),
+                            TradeState::SellerReadyToRelease
+                                | TradeState::TradeClosed(ClosureType::Cooperative)
+                        ),
+                        "{case}"
+                    );
+                } else {
+                    let tips = (model.released_tip(), model.pending_release_tip());
+                    assert_eq!(tips, (None, None), "{case}");
+                }
+                if state == TradeState::BuyersWarning {
+                    assert!(released.is_err(), "{case}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_release_whose_commit_failed_keeps_its_first_tip_on_the_retry() {
+        // A failed commit may have written the release with its tip, and a retry with a later
+        // tip would make another record, which the store refuses over that row for good.
+        use crate::protocol::trade_tests::Trade;
+        use crate::trade_store::FailingDirSync;
+
+        let mut trade = Trade::set_up(true).unwrap();
+        trade.release_swap_partial_signature().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (musig, _, id) = storing_daemon(dir.path().into(), Box::new(trade.seller)).await;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let first_tip = chain.mine_blocks(5).height;
+        let musig = MusigImpl {
+            chain_engine: Some(Arc::new(ChainEngine::new(
+                Arc::clone(&chain) as _,
+                Arc::clone(&chain) as _,
+                Arc::new(MemoryOutbox::default()),
+                0,
+            ))),
+            ..musig
+        };
+        let release = || {
+            Request::new(SwapTxSignatureRequest {
+                trade_id: id.clone(),
+                seller_ready_to_release: true,
+                ..SwapTxSignatureRequest::default()
+            })
+        };
+
+        let fault = FailingDirSync::new(dir.path()).unwrap();
+        let failed = musig.sign_swap_tx(release()).await.unwrap_err();
+        assert_eq!(reason_of(&failed), Reason::StoreFailure, "{failed}");
+        drop(fault);
+        chain.mine_blocks(1);
+        let first = musig.sign_swap_tx(release()).await.unwrap().into_inner();
+        let released_tip = musig
+            .trade_model(&id)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .released_tip();
+        assert_eq!(released_tip, Some(first_tip));
+        assert_eq!(
+            status(&musig, &id).await.unwrap(),
+            ("live".into(), "SellerReadyToRelease".into(), 2)
+        );
+        let again = musig.sign_swap_tx(release()).await.unwrap().into_inner();
+        assert_eq!(again, first);
+    }
+
+    /// A release tip kept over a failed commit that wrote the release's row stays kept over a
+    /// later failed commit of another change, so the retry still makes the record on disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_kept_release_tip_outlives_a_failed_commit_of_another_change() {
+        use crate::protocol::trade_tests::Trade;
+        use crate::trade_store::FailingDirSync;
+
+        let mut trade = Trade::set_up(true).unwrap();
+        trade.release_swap_partial_signature().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (musig, _, id) = storing_daemon(dir.path().into(), Box::new(trade.seller)).await;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let first_tip = chain.mine_blocks(5).height;
+        let musig = MusigImpl {
+            chain_engine: Some(Arc::new(ChainEngine::new(
+                Arc::clone(&chain) as _,
+                Arc::clone(&chain) as _,
+                Arc::new(MemoryOutbox::default()),
+                0,
+            ))),
+            ..musig
+        };
+        let release = || {
+            musig.sign_swap_tx(Request::new(SwapTxSignatureRequest {
+                trade_id: id.clone(),
+                seller_ready_to_release: true,
+                ..SwapTxSignatureRequest::default()
+            }))
+        };
+
+        let fault = FailingDirSync::new(dir.path()).unwrap();
+        assert_eq!(
+            reason_of(&release().await.unwrap_err()),
+            Reason::StoreFailure
+        );
+        drop(fault);
+        {
+            let model = musig.trade_model(&id).unwrap();
+            let mut model = model.lock().unwrap();
+            // Another change of the trade, as a chain fact makes it: the store refuses it over
+            // the release's row.
+            model.set_start_height(1);
+            assert!(musig.durable.finish(&mut model, Ok(())).is_err());
+            assert_eq!(model.pending_release_tip(), Some(first_tip));
+        }
+        chain.mine_blocks(1);
+        release().await.unwrap();
+        let model = musig.trade_model(&id).unwrap();
+        assert_eq!(model.lock().unwrap().released_tip(), Some(first_tip));
+    }
+
+    /// A release whose commit failed keeps its tip only if the row may be on disk. One that wrote
+    /// nothing, as on a full disk, where SQLite rolls the transaction back, leaves the retry a new
+    /// tip; a row that cannot be read keeps it, as the commit may have written it.
+    #[tokio::test]
+    async fn a_release_whose_commit_wrote_nothing_reads_a_new_tip_on_the_retry() {
+        use crate::protocol::trade_tests::Trade;
+
+        let refuse = "CREATE TRIGGER refuse BEFORE UPDATE ON trades \
+                      BEGIN SELECT RAISE(ABORT, 'refused'); END";
+        let cases = [
+            (refuse, "DROP TRIGGER refuse", false),
+            (
+                "ALTER TABLE trades RENAME TO away",
+                "ALTER TABLE away RENAME TO trades",
+                true,
+            ),
+        ];
+        for (fault, undo, kept) in cases {
+            let mut trade = Trade::set_up(true).unwrap();
+            trade.release_swap_partial_signature().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (musig, _, id) = storing_daemon(dir.path().into(), Box::new(trade.seller)).await;
+            let chain = Arc::new(chain::mock::MockChain::new());
+            let first_tip = chain.mine_blocks(5).height;
+            let musig = MusigImpl {
+                chain_engine: Some(Arc::new(ChainEngine::new(
+                    Arc::clone(&chain) as _,
+                    Arc::clone(&chain) as _,
+                    Arc::new(MemoryOutbox::default()),
+                    0,
+                ))),
+                ..musig
+            };
+            let release = || {
+                musig.sign_swap_tx(Request::new(SwapTxSignatureRequest {
+                    trade_id: id.clone(),
+                    seller_ready_to_release: true,
+                    ..SwapTxSignatureRequest::default()
+                }))
+            };
+            let tips = || {
+                let model = musig.trade_model(&id).unwrap();
+                let model = model.lock().unwrap();
+                (model.released_tip(), model.pending_release_tip())
+            };
+
+            in_store(&musig, fault);
+            let failed = release().await.unwrap_err();
+            assert_eq!(reason_of(&failed), Reason::StoreFailure, "{failed}");
+            let pending = kept.then_some(first_tip);
+            assert_eq!(tips(), (None, pending), "kept {kept}");
+            in_store(&musig, undo);
+            let retry_tip = chain.mine_blocks(1).height;
+            release().await.unwrap();
+            let expected = if kept { first_tip } else { retry_tip };
+            assert_eq!(tips().0, Some(expected), "kept {kept}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_release_or_close_that_a_failed_commit_wrote_is_unsettled_until_the_daemon_knows_it()
@@ -7303,23 +7721,80 @@ mod tests {
                 storing_daemon(dir.path().into(), Box::new(trade.buyer)).await;
             let fault = FailingDirSync::new(dir.path()).unwrap();
             // The received share is committed first. The same commit, made anew as the failed
-            // step ends, finds its row, so the trade is settled again.
+            // step ends, finds its row but cannot sync it, so the trade stays unsettled, and a
+            // repeat of the close fails the same way before the close is tried.
             assert_failed(musig.close_trade(close()).await);
-            let stored = read("live", "BuyerReadyToRelease", 2);
-            assert_eq!(status(&musig, &id).await.unwrap(), stored);
-            // The close itself.
-            assert_failed(musig.close_trade(close()).await);
-            drop(fault);
-            let unsettled = read("unsettled", "BuyerReadyToRelease", 2);
+            let unsettled = read("unsettled", "BuyerReadyToRelease", 1);
             assert_eq!(status(&musig, &id).await.unwrap(), unsettled);
+            assert_failed(musig.close_trade(close()).await);
+            assert_eq!(status(&musig, &id).await.unwrap(), unsettled);
+            drop(fault);
+            if restart {
+                drop(musig);
+                musig = start();
+                let stored = read("live", "BuyerReadyToRelease", 2);
+                assert_eq!(status(&musig, &id).await.unwrap(), stored);
+            }
+            musig.close_trade(close()).await.unwrap();
             let settled = read("live", "TradeClosed:Cooperative", 3);
+            assert_eq!(status(&musig, &id).await.unwrap(), settled);
+        }
+    }
+
+    /// The received share is already on disk and synced, so only the close's own commit fails.
+    /// That commit wrote its row: a restart loads the closed trade, and without a restart the
+    /// repeat answers only once it wrote the row again with a sync.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_close_whose_own_commit_failed_is_unsettled_until_a_sync_or_a_restart() {
+        use crate::protocol::trade_tests::Trade;
+        use crate::trade_store::FailingDirSync;
+
+        fn assert_failed<T: std::fmt::Debug>(call: Result<T>) {
+            let expected = (Reason::StoreFailure, Outcome::MaybeApplied, None);
+            assert_eq!(refusal(&call.unwrap_err()), expected);
+        }
+        let read = |status: &str, state: &str, seq| (status.to_owned(), state.to_owned(), seq);
+
+        for restart in [false, true] {
+            let mut trade = Trade::set_up(true).unwrap();
+            trade.release_swap_partial_signature().unwrap();
+            let seller = &mut trade.seller.model;
+            seller.compute_signed_swap_tx().unwrap();
+            seller.set_seller_ready_to_release().unwrap();
+            let share = *seller.my_private_key_share_for_peer_output().unwrap();
+            let buyer = &mut trade.buyer.model;
+            buyer
+                .set_peer_private_key_share_for_my_output(share)
+                .unwrap();
+            buyer.aggregate_private_keys_for_my_output().unwrap();
+            let close = CloseTradeRequest {
+                trade_id: buyer.trade_id().to_owned(),
+                my_output_peers_prv_key_share: Some(share.serialize().to_vec()),
+                ..CloseTradeRequest::default()
+            };
+            let close = || Request::new(close.clone());
+            let dir = tempfile::tempdir().unwrap();
+            let (mut musig, start, id) =
+                storing_daemon(dir.path().into(), Box::new(trade.buyer)).await;
+            let unsettled = read("unsettled", "BuyerReadyToRelease", 1);
+            let fault = FailingDirSync::new(dir.path()).unwrap();
+            assert_failed(musig.close_trade(close()).await);
+            assert_eq!(status(&musig, &id).await.unwrap(), unsettled);
+            // The repeat finds the close row but cannot sync it again.
+            assert_failed(musig.close_trade(close()).await);
+            assert_eq!(status(&musig, &id).await.unwrap(), unsettled);
+            drop(fault);
+            let settled = read("live", "TradeClosed:Cooperative", 2);
             if restart {
                 drop(musig);
                 musig = start();
                 assert_eq!(status(&musig, &id).await.unwrap(), settled);
             }
-            musig.close_trade(close()).await.unwrap();
+            let closed = musig.close_trade(close()).await.unwrap().into_inner();
             assert_eq!(status(&musig, &id).await.unwrap(), settled);
+            let again = musig.close_trade(close()).await.unwrap().into_inner();
+            assert_eq!(again, closed);
         }
     }
 

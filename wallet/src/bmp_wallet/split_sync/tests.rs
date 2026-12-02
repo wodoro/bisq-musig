@@ -27,6 +27,9 @@ use crate::error::{ChainDataSourceError, Result, WalletErrorKind};
 use crate::protocol_wallet_api::ProtocolWalletApi;
 use crate::test_utils::{MemDbHandle, capture_log, test_password};
 
+/// The bound of each test that starts a node ([`testenv::procs::Watchdog::for_test`]).
+const NODE_TEST_BOUND: Duration = Duration::from_secs(600);
+
 const EXTERNAL: KeychainKind = KeychainKind::External;
 
 /// The updates of one pass by wallet index, or `None` for a pass that fails.
@@ -1546,6 +1549,7 @@ async fn cbf_synced(wallet: &mut BMPWallet, scan: super::SyncScan, source: &CBFS
 #[tokio::test]
 async fn a_copy_kept_from_a_cbf_scan_is_taken_again_and_finds_a_new_payment() -> anyhow::Result<()>
 {
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let (_mem, mut wallet) = new_wallet()?;

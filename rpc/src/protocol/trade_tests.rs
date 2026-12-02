@@ -39,6 +39,9 @@ use crate::pb::musigrpc::{
     PartialSignaturesMessage, SwapTxSignatureResponse,
 };
 
+/// The bound of each test that starts a node ([`testenv::procs::Watchdog::for_test`]).
+const NODE_TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
+
 mod malformed_rows;
 pub(crate) mod stale_rows;
 mod wallet_wait;
@@ -477,10 +480,10 @@ pub(crate) struct Trade {
 }
 
 /// The messages each trader sent to the other, buyer first.
-pub(super) type Sent<T> = [T; 2];
+pub(crate) type Sent<T> = [T; 2];
 
 impl Trade {
-    pub(super) fn new(buyer_is_maker: bool) -> Result<Self> {
+    pub(crate) fn new(buyer_is_maker: bool) -> Result<Self> {
         Self::with_wallets(buyer_is_maker, |role| {
             Ok(TestWallet::funded(Trader::keychain(role)))
         })
@@ -520,14 +523,14 @@ impl Trade {
         })
     }
 
-    pub(super) fn exchange_nonce_shares(&mut self) -> Result<Sent<NonceSharesMessage>> {
+    pub(crate) fn exchange_nonce_shares(&mut self) -> Result<Sent<NonceSharesMessage>> {
         Ok([
             self.buyer.get_nonce_shares(&self.seller_keys)?,
             self.seller.get_nonce_shares(&self.buyer_keys)?,
         ])
     }
 
-    pub(super) fn exchange_partial_signatures(
+    pub(crate) fn exchange_partial_signatures(
         &mut self,
         [from_buyer, from_seller]: Sent<NonceSharesMessage>,
     ) -> Result<Sent<PartialSignaturesMessage>> {
@@ -538,7 +541,7 @@ impl Trade {
         ])
     }
 
-    pub(super) fn sign_deposit_txs(
+    pub(crate) fn sign_deposit_txs(
         &mut self,
         [from_buyer, from_seller]: Sent<PartialSignaturesMessage>,
     ) -> Result<()> {
@@ -755,6 +758,15 @@ fn the_buyer_sends_its_swap_partial_signature_only_when_ready_to_release() -> Re
 
     trade.release_swap_partial_signature()?;
     assert_eq!(trade.buyer.model.state, TradeState::BuyerReadyToRelease);
+    for state in TradeState::VALUES {
+        trade.buyer.model.state = state;
+        let sigs = trade.buyer.model.my_partial_signatures_on_peer_txs()?;
+        assert_eq!(
+            sigs.swap_tx_input_partial_signature.is_some(),
+            state == TradeState::BuyerReadyToRelease,
+            "{state}"
+        );
+    }
     Ok(())
 }
 
@@ -2536,6 +2548,7 @@ fn a_bitcoin_node_accepts_each_prepared_tx_exactly_from_its_first_valid_height()
     // Tx.
     use protocol::fees::FEE_RATE_FLOOR as MIN_FEE_RATE;
     use protocol::transaction::NetworkParams as _;
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
     let blocks = |lock: relative::LockTime| lock.to_consensus_u32();
     let network = Network::Regtest;
     let mut env = TestEnv::new()?;
@@ -3164,6 +3177,7 @@ fn low_fee_warning_and_redirect_txs_are_bumped_by_cpfp_children_on_regtest() -> 
     use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
     use protocol::fees::{self, BumpInput, FEE_RATE_FLOOR};
     use wallet::cpfp::{CpfpFunding, CpfpRequest};
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
 
     let mut config = testenv::Config::default();
     config.bitcoind.args.extend([
@@ -3260,6 +3274,7 @@ fn a_swap_tx_below_the_mempool_minimum_confirms_with_a_child_of_its_own_output_o
     // the mock chain.
     use protocol::fees::{self, BumpInput, FEE_RATE_FLOOR};
     use wallet::cpfp::{CpfpFunding, CpfpRequest};
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
 
     let mut config = testenv::Config::default();
     config.bitcoind.args.extend([
@@ -3367,6 +3382,7 @@ fn the_redirect_and_the_claim_race_exactly_at_the_boundary_heights() -> Result<(
     // `TimelockParams` computes, and `choose_response` (INV-0002-10) answers with the Redirect
     // Tx by the tip at which it still wins.
     use protocol::timelocks::{REGTEST_TIMING, Response, ResponseInput, choose_response};
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
     let timelocks = protocol::timelocks::REGTEST_TIMELOCKS;
     let response_at = |h_w: u32, tip: u32| {
         choose_response(
@@ -3467,6 +3483,7 @@ fn the_redirect_and_the_claim_race_exactly_at_the_boundary_heights() -> Result<(
 
 #[test]
 fn a_node_takes_the_script_path_claim_of_either_poster_exactly_from_the_claim_tip() -> Result<()> {
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
     // INV-0001-17 through Bitcoin Core's interpreter: the claim leaf's CSV and checksig, the
     // control block and the three-item witness. For each poster, the script-path claim is
     // refused as non-BIP68-final one tip before the first claim tip and taken at it; one at a
@@ -3528,6 +3545,7 @@ fn a_node_takes_a_claim_leaf_with_a_two_byte_csv_operand_exactly_at_its_lock() -
     use bdk_wallet::bitcoin::taproot::TaprootBuilder;
     use protocol::claim::ScriptPathClaim;
     use protocol::script_paths::claim_script;
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
 
     let lock = relative::LockTime::from_height(200);
     let mut env = TestEnv::new()?;
@@ -3592,6 +3610,7 @@ fn an_unconfirmed_redirect_at_the_first_claim_tip_is_not_displaced_by_the_claim(
     // ADR-0003 D4 (e) (INV-0003-11, not built, a mainnet gate) to get into the mempool first; that
     // race is the reserve's test.
     use bdk_bitcoind_rpc::bitcoincore_rpc::RpcApi as _;
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
     let timelocks = protocol::timelocks::REGTEST_TIMELOCKS;
     let mut env = TestEnv::new()?;
     let (trade, _) = trade_with_a_confirmed_deposit_at(&mut env, FEE_RATE)?;
@@ -3637,6 +3656,7 @@ fn the_fee_rate_floor_is_taken_alone_by_a_node_with_default_relay_settings() -> 
     // floor alone from their first valid tips. A Bitcoin Core release that raises its default
     // minimum fails here.
     use protocol::fees::FEE_RATE_FLOOR;
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
     let mut env = TestEnv::new()?;
     let client = env.bitcoin_core_rpc_client()?;
     let floor = node_relay_floor(&client)?;
@@ -3661,6 +3681,7 @@ fn the_mainnet_locks_hold_on_a_node_exactly_at_their_boundary_heights() -> Resul
     // where the regtest profile has the one-byte OP_5. A node takes the Warning Tx and the Claim
     // Tx exactly from the tips `TimelockParams` computes, and the Redirect Tx at once.
     use protocol::timelocks::{MAINNET_TIMELOCKS, MAINNET_TIMING, NetworkProfile};
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
     let timelocks = MAINNET_TIMELOCKS;
     let profile = NetworkProfile {
         timelocks,
@@ -3754,6 +3775,7 @@ fn the_chain_engine_on_a_bitcoin_node_alerts_on_a_peer_warning_until_it_is_answe
 
     use crate::chain_backend::CoreRpcChain;
     use crate::chain_engine::{ChainEngine, MemoryOutbox, TradeChainStatus};
+    let _watchdog = testenv::procs::Watchdog::for_test(NODE_TEST_BOUND);
 
     let mut env = TestEnv::new()?;
     let mut trade = Trade::with_wallets(true, |role| {

@@ -51,8 +51,9 @@ use crate::chain_engine::{ChainEngine, Outbox as _, OutboxEntry};
 use crate::error::{self, DaemonError, Reason};
 use crate::pb::trade_store as pb;
 use crate::protocol::{TradeModel, TradeModelMemoryStore, TradeModelStore as _};
+use crate::runtime::blocking;
 use crate::trade_store::{
-    RowStatus, StoreError, StoreOutbox, StoredTrade, TradeRow, TradeStore, UnreadableRow, blocking,
+    RowStatus, StoreError, StoreOutbox, StoredTrade, TradeRow, TradeStore, UnreadableRow,
 };
 use crate::trade_wallet::{TradeWallet, TradeWalletGuard, WaitDeadline, lock_by};
 
@@ -212,6 +213,10 @@ pub(crate) struct DurableTrades {
     unnamed_row: AtomicBool,
     /// The last reason the store did not open, logged once rather than at every try.
     open_failure: Mutex<Option<String>>,
+    /// Whether the store loaded while its sync failed: a row it read may not be durable yet, so
+    /// no client call is served until a sync succeeds, while the driver watches the trades and
+    /// sends their queued txs again.
+    unsynced: AtomicBool,
     /// Served trades that a reload left without a part of their defence: one whose chain watch
     /// could not be set up, or whose stored outbox entry does not load and is not sent.
     degraded: Mutex<BTreeSet<String>>,
@@ -268,6 +273,9 @@ impl DurableTrades {
     /// use of the wallet ([`Self::reconcile`]). `UNAVAILABLE` until the wallet is open
     /// (`StoreLocked` of D2); a store that cannot be opened is `INTERNAL`. Past the key it does
     /// not await, so a caller that gives up cannot stop it half way.
+    ///
+    /// A store whose sync fails is loaded all the same, as the defence of its trades must not
+    /// wait for the disk, and this is `STORE_FAILURE` until a later call's sync succeeds.
     pub(crate) async fn load(
         &self,
         models: &TradeModelMemoryStore,
@@ -277,12 +285,15 @@ impl DurableTrades {
             return Ok(());
         };
         // Where trades are refused, nothing is created in the operator's directory.
-        if self.store().is_some() || !crate::server::trades_allowed_on(wallet.network()) {
+        if !crate::server::trades_allowed_on(wallet.network()) {
             return Ok(());
         }
+        if let Some(store) = self.store() {
+            return self.synced(&store);
+        }
         let _opening = self.opening.lock().await;
-        if self.store().is_some() {
-            return Ok(());
+        if let Some(store) = self.store() {
+            return self.synced(&store);
         }
         let key = wallet.trade_store_key().await.map_err(|e| {
             if e.downcast_ref::<WalletNotOpen>().is_some() {
@@ -299,6 +310,17 @@ impl DurableTrades {
         // The key setup, pragma checks and the reload's reads and writes wait for the disk.
         let store = Arc::new(blocking(|| TradeStore::open(dir, &key)).map_err(fail)?);
         drop(key);
+        let synced = store.sync();
+        match &synced {
+            Ok(()) => self.unsynced.store(false, Ordering::SeqCst),
+            Err(e) if !self.unsynced.swap(true, Ordering::SeqCst) => error!(
+                error = %e,
+                "The trade store does not sync, so a stored row may not be durable yet: its \
+                 trades are loaded and watched and their queued txs sent again, but no trade call \
+                 is served until a sync succeeds."
+            ),
+            Err(e) => debug!(error = %e, "The trade store still does not sync."),
+        }
         let reloaded = blocking(|| self.reload(&store, models, wallet)).map_err(fail)?;
         let mut all_entries_loaded = true;
         if let Some(outbox) = &self.outbox {
@@ -344,7 +366,26 @@ impl DurableTrades {
         *lock(&self.store) = Some(store);
         drop(pending);
         *lock(&self.open_failure) = None;
-        Ok(())
+        synced.map_err(|e| store_status(&e))
+    }
+
+    /// Ok once the loaded store has synced since its open, retrying the sync if it has not.
+    fn synced(&self, store: &TradeStore) -> Result<(), Status> {
+        if !self.unsynced.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match store.sync() {
+            Ok(()) => {
+                if self.unsynced.swap(false, Ordering::SeqCst) {
+                    info!("The trade store synced: trade calls are served again.");
+                }
+                Ok(())
+            }
+            Err(e) => {
+                debug!(error = %e, "The trade store still does not sync.");
+                Err(store_status(&e))
+            }
+        }
     }
 
     /// [`Self::load`], then the coin steps in the wallet as its first use would run them; a
@@ -460,7 +501,11 @@ impl DurableTrades {
             debug!(reason, "The trade store still does not open.");
             false
         } else {
-            error!(reason, "The trade store does not open.");
+            error!(
+                reason,
+                "The trade store does not open, so no stored trade is loaded, watched or sent \
+                 again until it does."
+            );
             *last = Some(reason.to_owned());
             true
         }
@@ -757,11 +802,29 @@ impl DurableTrades {
         ) {
             Ok(()) => {}
             Err(StoreError::Stale) => match store.trade(model.trade_id()) {
-                Ok(Some(row)) if is_live_row(&row, state_seq, &record) => {
-                    // An earlier commit whose outcome was unknown wrote this very row.
+                Ok(Some(stored)) if is_live_row(&stored, state_seq, &record) => {
+                    // An earlier commit whose outcome was unknown wrote this very row, but its
+                    // sync may have failed, and a power loss can then still take the row back. It
+                    // is written again, so that the answer leaves only once a sync succeeded.
+                    let rewritten = store.rewrite(&row(
+                        model,
+                        state_seq,
+                        error_state,
+                        RowStatus::Live,
+                        &record,
+                    ));
+                    if let Err(e) = rewritten {
+                        error!(
+                            trade_id = model.trade_id(),
+                            state_seq,
+                            error = %e,
+                            "A trade commit found its row on disk, but writing it again failed."
+                        );
+                        return Err(store_status(&e));
+                    }
                     info!(
                         trade_id = model.trade_id(),
-                        state_seq, "A trade commit was already on disk."
+                        state_seq, "A trade commit was already on disk; it is written again."
                     );
                 }
                 row => {
@@ -850,8 +913,13 @@ impl DurableTrades {
         if let Some(store) = store {
             match store.abort_setup(trade_id) {
                 Ok(true) => {}
-                Ok(false) if is_aborted_on_disk(&store, trade_id)? => {
-                    info!(trade_id, "A setup abort was already on disk.");
+                // Its sync may have failed, and a power loss can then still take the abort back,
+                // so it is written again before the coins go free.
+                Ok(false) if store.rewrite_abort(trade_id).map_err(store_failure)? => {
+                    info!(
+                        trade_id,
+                        "A setup abort was already on disk; it is written again."
+                    );
                 }
                 Ok(false) => {
                     error!(
@@ -1011,12 +1079,15 @@ impl DurableTrades {
 
     /// Puts `model` back to its last committed record, if it has one, but keeps a peer share for
     /// our payout that it holds, with the full key it gives: "no error and no reload discards it".
-    /// The same goes for a Deposit Tx that was seen in a block, which no record holds.
+    /// The same goes for a Deposit Tx that was seen in a block and the tip of a release, which no
+    /// record holds.
     fn reload_keeping_share(&self, model: &mut TradeModel) {
         let received = model.peer_private_key_share_for_my_output();
         let seen = model.deposit_seen();
+        let release_tip = model.pending_release_tip();
         self.reload_model(model);
         model.keep_deposit_seen(seen);
+        model.keep_pending_release_tip(release_tip);
         if let Some(share) = received {
             let kept = model
                 .set_peer_private_key_share_for_my_output(share)
@@ -1060,12 +1131,37 @@ impl DurableTrades {
         match committed {
             Ok(()) => outcome,
             Err(failure) => {
+                // Only a commit of the record that holds the kept tip decides on it: a failed
+                // commit of another change says nothing of the release's row.
+                let tip = model.pending_release_tip();
+                let wrote_nothing =
+                    tip.is_some() && model.released_tip() == tip && !self.may_be_on_disk(model);
                 self.reload_keeping_share(model);
+                if wrote_nothing {
+                    model.forget_pending_release_tip();
+                }
                 if let Err(e) = outcome {
                     warn!(trade_id = model.trade_id(), error = %e, "A failed step was not committed.");
                 }
                 Err(failure)
             }
+        }
+    }
+
+    /// Whether the row that a failed commit of `model` would have written may be on disk: it is
+    /// there, read through the connection that committed, or it cannot be read. A release tip is
+    /// kept over the failure only then, as the retry must make that very record; over a commit
+    /// that wrote nothing, the retry reads a new tip, so the peer's window for its message is not
+    /// cut short by the time the commit stayed failed.
+    fn may_be_on_disk(&self, model: &TradeModel) -> bool {
+        let Some(store) = self.store() else {
+            return false;
+        };
+        let state_seq = self.state_seq(model.trade_id()) + 1;
+        match store.trade(model.trade_id()) {
+            Ok(Some(row)) => is_live_row(&row, state_seq, &model.encode_record()),
+            Ok(None) => false,
+            Err(_) => true,
         }
     }
 
@@ -1200,12 +1296,6 @@ fn doubt(row: &ReadRow, committed_seq: u64) -> (String, &'static str) {
 /// Whether `row` is the live row with `state_seq` and `record`.
 fn is_live_row(row: &StoredTrade, state_seq: u64, record: &[u8]) -> bool {
     row.status == RowStatus::Live && row.state_seq == state_seq && **row.record == *record
-}
-
-/// Whether the row of `trade_id` is an aborted setup's.
-fn is_aborted_on_disk(store: &TradeStore, trade_id: &str) -> Result<bool, Status> {
-    let row = store.trade(trade_id).map_err(store_failure)?;
-    Ok(row.is_some_and(|row| row.status == RowStatus::Aborted))
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "a `map_err` function")]
@@ -1871,6 +1961,47 @@ pub(crate) mod tests {
         store.execute_for_test("UPDATE trades SET record = x'00'")?;
         assert!(!run.durable.is_settled(&id));
         assert_logged(status, COMMITS + 1, &stored, KEEP_RUNNING);
+        Ok(())
+    }
+
+    /// A commit whose directory sync failed may have left its row on disk, where a power loss can
+    /// still take it back. The repeat that finds the row writes it again, so it answers OK only
+    /// once a sync succeeded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repeated_commit_that_finds_its_row_answers_only_after_a_sync() -> Result<()> {
+        use crate::trade_store::FailingDirSync;
+
+        let dir = tempfile::tempdir()?;
+        let chain = Arc::new(chain::mock::MockChain::new());
+        let mut seller = Trade::set_up(true)?.seller.model;
+        let id = seller.trade_id().to_owned();
+        let run = Run::new(dir.path(), &chain);
+        run.durable
+            .open(&run.models, &StoreWallet::new(TestWallet::funded(0)))
+            .await?;
+        run.durable.commit(&seller)?;
+
+        let fault = FailingDirSync::new(dir.path())?;
+        seller.set_start_height(100);
+        let failed = run.durable.commit(&seller);
+        assert_eq!(reason(&failed), Some(Reason::StoreFailure));
+        // The case under test: the failed commit wrote its row, which the repeat then finds.
+        let stored = run
+            .durable
+            .store()
+            .expect("open")
+            .trade(&id)?
+            .expect("the row");
+        assert_eq!((stored.status, stored.state_seq), (RowStatus::Live, 2));
+        assert_eq!(*stored.record, *seller.encode_record());
+        let repeated = run.durable.commit(&seller);
+        assert_eq!(reason(&repeated), Some(Reason::StoreFailure));
+        assert!(!run.durable.is_settled(&id));
+        drop(fault);
+        run.durable.commit(&seller)?;
+        assert_eq!(run.durable.state_seq(&id), 2);
+        assert!(run.durable.is_settled(&id));
         Ok(())
     }
 

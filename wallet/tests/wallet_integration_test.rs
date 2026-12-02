@@ -1,6 +1,6 @@
 use std::fs;
 use std::str::FromStr as _;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use bdk_kyoto::bip157::tokio;
@@ -16,13 +16,16 @@ use rand::RngCore as _;
 use rusqlite::Connection;
 use secp::Scalar;
 use tempfile::{TempDir, tempdir};
-use testenv::TestEnv;
+use testenv::{TestEnv, procs};
 use wallet::bmp_wallet::*;
 use wallet::chain_data_source::{ChainDataSource, FlooredScanner, ScanSource};
 use wallet::error::WalletErrorKind;
 use wallet::password::Password;
 use wallet::persisted::DBStorage;
 use wallet::utils::derive_key_from_password;
+
+/// The bound of each test ([`procs::Watchdog::for_test`]).
+const TEST_BOUND: Duration = Duration::from_secs(600);
 
 /// A password that follows the wallet's password rules, for tests that need some password.
 const TEST_PASSWORD: &str = "Test-Passw0rd";
@@ -42,6 +45,7 @@ fn new_private_key() -> Scalar {
 
 #[tokio::test]
 async fn init_test() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     let chain = env.new_testchain()?;
 
@@ -65,6 +69,7 @@ async fn init_test() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_sync_with_imported_keys() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     let chain = env.new_testchain()?;
 
@@ -93,6 +98,7 @@ async fn test_sync_with_imported_keys() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_broadcast_transaction() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // This test broadcast a transaction created from main wallet balance only
     let mut env = TestEnv::new()?;
     let chain = env.new_testchain()?;
@@ -147,6 +153,7 @@ async fn test_broadcast_transaction() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_broadcast_transaction_two() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // This test broadcast a transaction created from imported wallets only
     let mut env = TestEnv::new()?;
     let chain = env.new_testchain()?;
@@ -196,6 +203,7 @@ async fn test_broadcast_transaction_two() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_broadcast_transaction_three() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // This test will attempt send a transaction created from both main wallet and imported keys
     // balance
     let mut env = TestEnv::new()?;
@@ -255,6 +263,7 @@ async fn test_broadcast_transaction_three() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_cbf_main_wallet() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let mut wallet = BMPWallet::new(
@@ -282,6 +291,7 @@ async fn test_cbf_main_wallet() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_wallet_paid_in_blocks_mined_before_its_first_sync_finds_the_funds() -> anyhow::Result<()>
 {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::node_only()?;
     env.mine_blocks(101)?;
     let mut wallet = BMPWallet::new(
@@ -309,6 +319,7 @@ async fn a_wallet_paid_in_blocks_mined_before_its_first_sync_finds_the_funds() -
 /// the repeated scan reaches because a used address sits near the edge of the first one.
 #[tokio::test]
 async fn restored_wallet_sees_the_funds_of_the_original() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     restore_and_find_the_funds_of_the_original(false).await
 }
 
@@ -317,6 +328,7 @@ async fn restored_wallet_sees_the_funds_of_the_original() -> anyhow::Result<()> 
 #[tokio::test]
 async fn restored_wallet_reopened_before_its_first_sync_still_finds_all_funds() -> anyhow::Result<()>
 {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     restore_and_find_the_funds_of_the_original(true).await
 }
 
@@ -393,6 +405,7 @@ fn at_node_tip(wallet: &BMPWallet, env: &TestEnv) -> anyhow::Result<bool> {
 /// past both lookaheads (the repeated pass starts at the floor too), and its chain connects.
 #[tokio::test]
 async fn a_restore_from_a_scan_floor_finds_the_funds_mined_after_it() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let (mut env, floor) = node_with_a_floor_at_its_tip()?;
     let original = BMPWallet::new(
         env.new_temp_path().into(),
@@ -427,6 +440,7 @@ async fn a_restore_from_a_scan_floor_finds_the_funds_mined_after_it() -> anyhow:
 /// payment, it still finds that payment, which a scan from the floor would skip.
 #[tokio::test]
 async fn a_new_wallet_syncs_from_a_scan_floor_and_then_from_its_checkpoint() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let (mut env, floor) = node_with_a_floor_at_its_tip()?;
     let dir = env.new_temp_path().to_path_buf();
     let dir = dir.as_path();
@@ -457,6 +471,7 @@ async fn a_new_wallet_syncs_from_a_scan_floor_and_then_from_its_checkpoint() -> 
 #[tokio::test]
 async fn a_new_wallet_finds_funds_beyond_the_gap_through_the_scan_floor() -> anyhow::Result<()> {
     const REVEALED: u32 = 120;
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let (mut env, floor) = node_with_a_floor_at_its_tip()?;
     let mut wallet = BMPWallet::new(
         env.new_temp_path().into(),
@@ -482,6 +497,7 @@ async fn a_new_wallet_finds_funds_beyond_the_gap_through_the_scan_floor() -> any
 /// starts with the block after it. On mainnet that block is the first with Taproot active.
 #[tokio::test]
 async fn funds_at_or_below_the_scan_floor_are_not_found() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::node_only()?;
     env.mine_blocks(101)?;
     let original = BMPWallet::new(
@@ -515,6 +531,7 @@ async fn funds_at_or_below_the_scan_floor_are_not_found() -> anyhow::Result<()> 
 
 #[tokio::test]
 async fn test_cbf_imported() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_block()?;
 
@@ -546,6 +563,7 @@ async fn test_cbf_imported() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_cbf_imported_and_main() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
 
     env.mine_block()?;
@@ -582,6 +600,7 @@ async fn test_cbf_imported_and_main() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_cbf_persistence() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
 
     env.mine_block()?;
@@ -634,6 +653,7 @@ async fn test_cbf_persistence() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_drain_wallet_with_main_balance() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // This test will attempt to drain the imported wallets UTXOs
     // With the main wallet having some balance it won't be touched.
     let mut env = TestEnv::new()?;
@@ -689,6 +709,7 @@ async fn test_drain_wallet_with_main_balance() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn test_drain_wallet_no_balance() {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     // In this test drain is called but the wallet doesn't have any imported key
     // insuffucient balance should be thrown
     let mut env = TestEnv::new().unwrap();
@@ -919,6 +940,7 @@ async fn a_reclaim_spends_locked_hd_and_imported_coins_back_to_the_wallet() -> a
     use bdk_wallet::bitcoin::OutPoint;
     use wallet::protocol_wallet_api::ProtocolWalletApi as _;
     use wallet::reclaim::reclaim_fee;
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
 
     let mut env = TestEnv::new()?;
     let chain = env.new_testchain()?;
@@ -1017,6 +1039,7 @@ fn cbf(env: &TestEnv) -> CBFScanner {
 /// index, after a first sync from genesis and after a second one with news.
 #[tokio::test]
 async fn a_split_sync_finds_what_a_sync_finds() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let mut whole = BMPWallet::new(
@@ -1061,6 +1084,7 @@ async fn a_split_sync_finds_what_a_sync_finds() -> anyhow::Result<()> {
 /// does, through the repeated recovery pass, and is recovering until the scan is applied.
 #[tokio::test]
 async fn a_split_restore_finds_the_funds_of_the_original() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let original = BMPWallet::new(
@@ -1108,6 +1132,7 @@ async fn a_split_restore_finds_the_funds_of_the_original() -> anyhow::Result<()>
 /// sync walks back for a reorg, so the scan does not see the funding again.
 #[tokio::test]
 async fn a_split_sync_finds_a_spend_with_no_change() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let mut wallet = BMPWallet::new(
@@ -1149,6 +1174,7 @@ async fn a_split_sync_finds_a_spend_with_no_change() -> anyhow::Result<()> {
 /// as the block that brings the first index into reach comes after the block that paid it.
 #[tokio::test]
 async fn a_split_sync_watches_the_lookahead_past_the_revealed_index() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let mut wallet = BMPWallet::new(
@@ -1183,6 +1209,7 @@ async fn a_split_sync_watches_the_lookahead_past_the_revealed_index() -> anyhow:
 #[tokio::test]
 async fn a_split_sync_above_genesis_finds_a_payment_past_the_wallets_lookahead()
 -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let mut wallet = BMPWallet::new(
@@ -1218,6 +1245,7 @@ async fn a_split_sync_above_genesis_finds_a_payment_past_the_wallets_lookahead()
 /// the scan finds both.
 #[tokio::test]
 async fn a_split_sync_reaches_further_with_each_block_it_applies() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let mut wallet = BMPWallet::new(
@@ -1266,6 +1294,7 @@ fn payout_tap_tree() -> TapTree<XOnlyPublicKey> {
 /// in one does.
 #[tokio::test]
 async fn a_split_sync_finds_payments_to_imported_keys() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let keys = [
@@ -1312,6 +1341,7 @@ async fn a_split_sync_finds_payments_to_imported_keys() -> anyhow::Result<()> {
 /// scan does not see the funding again.
 #[tokio::test]
 async fn a_split_sync_finds_a_spend_of_an_imported_coin_with_no_change() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(2)?;
     let secret = new_private_key();
@@ -1375,6 +1405,7 @@ async fn sync_alike(
 /// branch holds it.
 #[tokio::test]
 async fn a_split_sync_follows_a_reorg_as_a_sync_does() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(30)?;
     let mut whole = BMPWallet::new(
@@ -1414,6 +1445,7 @@ async fn a_split_sync_follows_a_reorg_as_a_sync_does() -> anyhow::Result<()> {
 /// one does.
 #[tokio::test]
 async fn a_split_sync_finds_a_payout_to_a_key_imported_after_many_syncs() -> anyhow::Result<()> {
+    let _watchdog = procs::Watchdog::for_test(TEST_BOUND);
     let mut env = TestEnv::new()?;
     env.mine_blocks(32)?;
     let mut whole = BMPWallet::new(

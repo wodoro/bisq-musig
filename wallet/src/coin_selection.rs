@@ -7,8 +7,8 @@ use bdk_wallet::coin_selection::{
 };
 
 /// Spends the given imported coins (the wallet passes the unlocked, mature and confirmed ones)
-/// that pay for their input, up to [`MAX_FORCED_IMPORTED_WEIGHT`], plus whatever else BDK's
-/// default selection adds.
+/// that pay for their input, up to [`MAX_FORCED_IMPORTED_WEIGHT`] and
+/// [`MAX_FORCED_IMPORTED_INPUTS`], plus whatever else BDK's default selection adds.
 ///
 /// Imported coins become required inputs, next to the coins the caller must spend
 /// (`required_utxos`, e.g. from `add_utxo`), which BDK's contract says are always selected.
@@ -21,13 +21,23 @@ pub struct SpendImportedOnly(pub Vec<WeightedUtxo>);
 /// The most input weight of imported coins forced into one transaction: a quarter of the
 /// standard transaction weight (400 000 wu). Anyone who knows a payout script can pay many coins
 /// to it, and forcing them all in would push every payment and half-deposit past what nodes
-/// relay. The largest coins go first; the rest are left for later transactions.
+/// relay. The largest coins go first; the rest are left for later transactions. For the wallet's
+/// own imported coins, key path spends, [`MAX_FORCED_IMPORTED_INPUTS`] binds long before this
+/// bound, which stays as the backstop for heavier inputs.
 pub(crate) const MAX_FORCED_IMPORTED_WEIGHT: Weight = Weight::from_wu(100_000);
 
+/// The most imported coins forced into one transaction. A half-deposit may have at most 126
+/// inputs, and the coins the wallet adds to reach the amount must fit beside the forced ones.
+/// Half of that limit is a provisional value: no code or spec derives one, and the right value
+/// waits on the maintainers. It bounds every transaction that forces imported coins, payments and
+/// the drain of imported coins included, so one payment spends at most this many of them, the
+/// largest, and the rest go out in later transactions.
+pub const MAX_FORCED_IMPORTED_INPUTS: usize = 63;
+
 /// `required` followed by the imported coins it does not already hold and that are worth more
-/// than their input costs at `fee_rate`, largest first, up to [`MAX_FORCED_IMPORTED_WEIGHT`]. A
-/// cheaper coin would only lower what the transaction can send, and anyone who knows a payout
-/// script can pay dust to it.
+/// than their input costs at `fee_rate`, largest first, up to [`MAX_FORCED_IMPORTED_WEIGHT`] and
+/// [`MAX_FORCED_IMPORTED_INPUTS`]. A cheaper coin would only lower what the transaction can send,
+/// and anyone who knows a payout script can pay dust to it.
 fn required_with_imported(
     mut required: Vec<WeightedUtxo>,
     imported: &[WeightedUtxo],
@@ -43,7 +53,7 @@ fn required_with_imported(
         .collect::<Vec<_>>();
     economic.sort_by_key(|utxo| Reverse(utxo.utxo.txout().value));
     let mut weight = Weight::ZERO;
-    for utxo in economic {
+    for utxo in economic.into_iter().take(MAX_FORCED_IMPORTED_INPUTS) {
         weight += input_weight(utxo);
         if weight > MAX_FORCED_IMPORTED_WEIGHT {
             break;
@@ -119,11 +129,12 @@ impl CoinSelectionAlgorithm for SpendImportedOnly {
 mod tests {
     use bdk_wallet::Utxo;
     use bdk_wallet::bitcoin::key::rand::thread_rng;
-    use bdk_wallet::bitcoin::{Amount, FeeRate, ScriptBuf, TxIn};
+    use bdk_wallet::bitcoin::{Amount, FeeRate, ScriptBuf, TxIn, Weight};
     use bdk_wallet::coin_selection::{CoinSelectionAlgorithm as _, Excess};
 
     use crate::coin_selection::{
-        AlwaysSpendImportedFirst, MAX_FORCED_IMPORTED_WEIGHT, SpendImportedOnly,
+        AlwaysSpendImportedFirst, MAX_FORCED_IMPORTED_INPUTS, MAX_FORCED_IMPORTED_WEIGHT,
+        SpendImportedOnly,
     };
     use crate::test_utils::{confirmed_utxo, foreign_utxo};
 
@@ -244,17 +255,20 @@ mod tests {
     /// the standard transaction weight.
     #[test]
     fn forced_imported_coins_are_bounded_by_weight_largest_first() {
+        // Heavy enough that the weight bound binds before the count bound.
         let coins = (0..500_u32)
             .map(|vout| {
-                let mut utxo = foreign_utxo(Amount::from_sat(10_000 + u64::from(vout)), 0);
+                let mut utxo = foreign_utxo(Amount::from_sat(100_000 + u64::from(vout)), 0);
                 if let Utxo::Foreign { outpoint, .. } = &mut utxo.utxo {
                     outpoint.vout = vout;
                 }
+                utxo.satisfaction_weight = Weight::from_wu(2_000);
                 utxo
             })
             .collect::<Vec<_>>();
         let input_weight = TxIn::default().segwit_weight() + coins[0].satisfaction_weight;
         let fit = MAX_FORCED_IMPORTED_WEIGHT.to_wu() / input_weight.to_wu();
+        assert!(fit < u64::try_from(MAX_FORCED_IMPORTED_INPUTS).unwrap());
 
         let drain = SpendImportedOnly(coins)
             .coin_select(
@@ -274,6 +288,48 @@ mod tests {
             .collect::<Vec<_>>();
         vouts.sort_unstable();
         let largest = (500 - u32::try_from(fit).unwrap()..500).collect::<Vec<_>>();
+        assert_eq!(vouts, largest);
+    }
+
+    /// However many economic coins are paid to imported scripts, at most
+    /// [`MAX_FORCED_IMPORTED_INPUTS`] of them are forced in, largest first, so that a half-deposit
+    /// keeps room within its input limit for the coins the wallet adds.
+    #[test]
+    fn forced_imported_coins_are_bounded_by_count() {
+        let coins = (0..200_u32)
+            .map(|vout| {
+                let mut utxo = foreign_utxo(Amount::from_sat(10_000 + u64::from(vout)), 0);
+                if let Utxo::Foreign { outpoint, .. } = &mut utxo.utxo {
+                    outpoint.vout = vout;
+                }
+                utxo
+            })
+            .collect::<Vec<_>>();
+        let input_weight = TxIn::default().segwit_weight() + coins[0].satisfaction_weight;
+        assert!(
+            input_weight * 200 < MAX_FORCED_IMPORTED_WEIGHT,
+            "the weight bound does not bind"
+        );
+
+        let drain = SpendImportedOnly(coins)
+            .coin_select(
+                vec![],
+                vec![],
+                FeeRate::from_sat_per_vb(1).unwrap(),
+                Amount::from_sat(1_000),
+                &ScriptBuf::default(),
+                &mut thread_rng(),
+            )
+            .unwrap();
+
+        let mut vouts = drain
+            .selected
+            .iter()
+            .map(|utxo| utxo.outpoint().vout)
+            .collect::<Vec<_>>();
+        vouts.sort_unstable();
+        let largest =
+            (200 - u32::try_from(MAX_FORCED_IMPORTED_INPUTS).unwrap()..200).collect::<Vec<_>>();
         assert_eq!(vouts, largest);
     }
 

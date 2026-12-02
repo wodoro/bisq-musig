@@ -326,8 +326,9 @@ trait WithFixedInputs<const N: usize> {
     fn key_spend_sighash(&self, tx: &Transaction, input_index: usize) -> Result<TapSighash> {
         let prevouts = self.inputs()?.map(|input| &input.prevout);
         let prevouts = Prevouts::All(&prevouts);
+        // rust-bitcoin checks the index only for ANYONECANPAY: a DEFAULT sighash encodes it as is.
+        tx.tx_in(input_index)?;
         let mut cache = SighashCache::new(tx);
-        // TODO: Report missing validation to rust-bitcoin if index is not correct.
         Ok(cache.taproot_key_spend_signature_hash(input_index, &prevouts, TapSighashType::Default)?)
     }
 }
@@ -1392,6 +1393,28 @@ mod tests {
         let signed_tx = builder.signed_tx()?;
 
         assert_eq!(&tx(BUYERS_REDIRECT_TX_V3_WITH_V2_SIGNATURE), signed_tx);
+        Ok(())
+    }
+
+    /// rust-bitcoin encodes the input index of a `SIGHASH_DEFAULT` key spend sighash without
+    /// checking it against the tx, so an index past the inputs would sign a message for an input
+    /// that does not exist.
+    #[test]
+    fn key_spend_sighash_refuses_an_out_of_range_input_index() -> Result<()> {
+        let builder = filled_redirect_tx_builder(&filled_warning_tx_builder(
+            &filled_deposit_tx_builder(false)?,
+        )?)?;
+        let tx = builder.unsigned_tx()?;
+        assert_eq!(tx.input.len(), 1);
+
+        builder.key_spend_sighash(tx, 0)?;
+        let err = builder
+            .key_spend_sighash(tx, 1)
+            .expect_err("there is no input 1");
+        assert!(
+            matches!(err, TransactionErrorKind::InputsIndex(_)),
+            "{err:?}"
+        );
         Ok(())
     }
 

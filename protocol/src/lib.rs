@@ -14,3 +14,5 @@ pub mod state;
 mod swap;
 pub mod timelocks;
 pub mod transaction;
+
+pub use psbt::MAX_ALLOWED_HALF_PSBT_INPUT_NUM;

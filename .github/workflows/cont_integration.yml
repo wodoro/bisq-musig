@@ -2,9 +2,10 @@ name: CI
 
 on: [push, pull_request, workflow_dispatch]
 
+# Only the path filter reads the API, and no step writes to a pull request.
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   changes:
@@ -52,6 +53,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Generate cache key
         run: echo "${{ matrix.rust }}" | tee .cache_key
       - name: Cache
@@ -92,6 +95,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Generate cache key
         run: echo "${{ matrix.rust }}" | tee .cache_key
       - name: Cache
@@ -136,6 +141,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Generate cache key
         run: echo "${{ matrix.rust }}" | tee .cache_key
       - name: Cache
@@ -187,6 +194,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -224,6 +233,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -254,6 +265,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Cache
         uses: actions/cache@v6
         with:
