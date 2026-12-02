@@ -606,8 +606,9 @@ mod tests {
     #[test]
     fn the_wallet_sizes_a_cpfp_child_as_these_rules_do() {
         // The wallet crate cannot depend on this one, so its copies of the floor, the child weight
-        // and the child fee are pinned here (the fee formula is the one the regtest node checked,
-        // 0067d64): a change to either side fails this test.
+        // and the child fee are pinned here (the fee formula, `cpfp_child_fee`, sizes by vsizes
+        // rounded up per tx and was checked against the regtest node): a change to either side
+        // fails this test.
         use wallet::cpfp::{self, CpfpFunding, CpfpRequest};
         assert_eq!(cpfp::CHILD_FEE_RATE_FLOOR, FEE_RATE_FLOOR);
         assert_eq!(cpfp::child_weight(2), CPFP_CHILD_WEIGHT);

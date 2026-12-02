@@ -2,7 +2,7 @@
 
 Status: Decided by the effort 2026-11-21, awaiting maintainer ratification.
 
-Code citations are at commit 4361cde.
+Code citations are as of this branch.
 
 ## Now
 
