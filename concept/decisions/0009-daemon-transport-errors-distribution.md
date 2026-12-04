@@ -2,6 +2,42 @@
 
 Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001. Scope: gRPC channel security, sandboxing musigd, structured RPC errors, the fate of `BmpProtocolService`, and distribution, packaging and lifecycle of musigd.
 
+## In brief
+
+**What it decides:** how bisq2 connects to musigd (the local MuSig daemon), how musigd reports errors so bisq2 knows if a retry is safe, how versions are checked, and how musigd is built, shipped and started.
+
+### Decisions
+
+| | Decision | Why | Origin | Built |
+|---|---|---|---|---|
+| D1 | musigd listens only on 127.0.0.1, and bisq2 dials only 127.0.0.1. No TLS. | Simple, and the same on all three OSes. | Loopback follows a maintainer | Yes |
+| D2 | musigd writes a cookie in its owner-only data folder: port, pid, instance id and a fresh 256-bit token. Every call carries the token. bisq2 first calls GetInfo and sends nothing else until the instance id matches. One daemon per data folder. No secrets on the command line. | A maintainer: "localhost binding alone is not authorization". bisq2 sends the wallet password, so it must know it talks to its own daemon. | Requirement follows a maintainer; design is new | Yes |
+| D3 | Every error carries a reason and an outcome: not applied and permanent, not applied and retryable, or maybe applied. Only a permanent error fails a trade, and only before deposit signing starts. After that, bisq2 records the problem and retries; an unrecoverable error raises an alert and leaves the dispute path. Peers see only a generic category. Wallet payments are never retried automatically. | A trade with escrowed funds must not be abandoned because of a local error. | Error type follows a maintainer; rest is new | Yes |
+| D4 | Every trade step is idempotent: the same request returns the stored answer and creates nothing new; one that differs in a field the step uses is refused. bisq2 saves each request and resends the same bytes. A step that waits over 50 seconds for the wallet is refused as retryable. Trade calls have a 60-second deadline. | A retry after a timeout or restart must never sign twice or with other values. | New | Partly: bisq2 does not store request bytes; musigd keeps step answers in memory only |
+| D5 | GetInfo reports API version, network, supported trade protocol versions, instance id and readiness. bisq2 refuses a daemon with another API major, too old a minor, another network or no matching protocol version. bisq2 copies the proto files from one pinned bisq-musig commit, with a few listed edits, and a test checks the copies. | bisq2 must know its daemon before any trade call. | Field rules follow a maintainer | Yes |
+| D6, D9 | Housekeeping: musigd serves only the trade, wallet and daemon services (the legacy wallet service only behind a developer flag). Sandboxing is not a release gate, but musigd stays sandbox-friendly. | None needed | Follows a maintainer | Yes |
+| D7 | A release workflow builds musigd reproducibly for five platforms, PGP-signed. bisq2 pins and verifies it before every launch. musigd starts when the user opted in, or whenever a committed trade exists. | Verifiable binaries; open trades stay watched after MuSig is switched off. | New, reusing how bisq2 ships sandy | Not yet |
+| D8 | One bisq2 service launches musigd, reads its cookie and restarts it after a crash; after repeated failures it alerts but keeps trying while a trade is committed. musigd exits with bisq2. On a panic musigd exits and is restarted. | A silently dead chain watch is worse than a restart. | New | Not yet: the user starts musigd by hand; no restart, and a panic does not exit |
+
+### Questions for maintainers
+
+For each question, "Today" says what the PR does now. Please reply "keep", or name the option you want; the last column says what changes then.
+
+| | Question | Today | Other options, and what they change |
+|---|---|---|---|
+| 1 | Is loopback plus cookie token plus instance id enough, without TLS? | Yes, no TLS | TLS with a per-launch certificate named in the cookie |
+| 2 | Who starts musigd, and may users run their own outside dev mode? | Not implemented: a user starts musigd with bisq2's data folder; bisq2 reads the cookie there. No launcher or restarts yet | bisq2 launches and supervises it (D8) |
+| 3 | On a panic: exit and restart, or keep running? | Keep running; only the trade hit by the panic is refused | Exit and restart (setups in progress abort; a restart may need the wallet password) |
+| 4 | Remove the legacy wallet service? | Behind a developer flag | Remove it |
+| 5 | Wallet payments: deadline and safe retries? | 90-second deadline, no automatic retry | A client request id for safe retries |
+| 6 | Sandbox: who writes the policies, who launches musigd once bisq2 is sandboxed? | Not implemented | Make it a release gate; name owners |
+| 7 | Who signs releases, and how is the key rotated? | Not implemented: no release workflow yet | Decide; no protocol change |
+| 8 | Should the headless API app run musigd? | Not implemented | Yes, as the ADR assumes |
+
+### Depends on
+
+ADR-0001 (key custody), ADR-0004 (stored steps for replay), ADR-0005 (chain watching). ADR-0008 uses GetInfo.
+
 ## Context
 
 This ADR settles how bisq2 reaches `musigd`, who may call it, how errors cross the gRPC boundary into the bisq2 trade state machine and UI, how the daemon API is versioned, and how `musigd` is built, signed, bundled, launched and supervised. Persistence (ADR-0004), chain observation and broadcast (ADR-0005) and dispute payouts (ADR-0006) are not decided here; assumptions about those ADRs are in Open points, by decision id.

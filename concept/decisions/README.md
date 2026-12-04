@@ -13,6 +13,38 @@ All nine ADRs were reconciled with each other on 2026-11-17. Their bisq-musig co
 
 After the reconciliation, the implementation added provisional decisions and notes to seven ADRs. They are listed under [Amendments and provisional decisions](#amendments-and-provisional-decisions). Each is Proposed and needs the same ratification as the ADR it changes. This index was last checked against this branch with the end-to-end tests merged.
 
+## In brief
+
+The nine ADRs below are proposals. No maintainer has approved any of them yet. Together they are about 120,000 words, so each ADR now starts with a short "In brief" section of under 1,000 words:
+
+- **What it decides**, in one or two sentences.
+- **Decisions**: one row per decision, with why, whether it follows a maintainer's stated position or is new, and **Built**: what the code of this branch does for it (Yes, Partly, Not yet).
+- **Questions for maintainers**: the choices the authors could not settle. "Today" says what the code does now. Please reply "keep", or name the option you want.
+- The full ADR text follows below the brief, unchanged in substance.
+
+To approve an ADR, or an ADR except some decisions, say so on the pull request and name the decision numbers (D1, D2, ...).
+
+| ADR | What it decides, in one line |
+|---|---|
+| [0001](0001-transaction-set-model.md) | The trade transactions: Deposit, Swap, Warning, Redirect, Claim and Penalty Tx, how each is signed and locked, and how a peer is kept from blocking a defensive transaction. |
+| [0002](0002-timelocks.md) | Lock lengths (10 days for the Warning and Claim locks on mainnet, 1 block for the Redirect), fixed per network and protocol version, and when musigd acts on its own. |
+| [0003](0003-fees.md) | Where fee rates come from, how both traders agree on them, how stuck transactions get a fee-paying child (CPFP), and who pays which fee. |
+| [0004](0004-trade-state-persistence.md) | musigd keeps trades, keys and signed transactions in an encrypted store keyed from the wallet seed; every trade step is safe to repeat after a crash. |
+| [0005](0005-chain-observation-broadcast.md) | musigd watches the chain itself (compact block filters by default) and sends every chain-triggered transaction, including the answer to a peer's Warning Tx, with no bisq2 connected. |
+| [0006](0006-dispute-custom-payouts.md) | A mediator's split becomes a payout both traders sign once; arbitration is the Warning Tx answered by the Redirect Tx, and the arbitrator pays results outside the trade. |
+| [0007](0007-trade-fee-burningman.md) | The trade fee is one output of the Deposit Tx to one burningman, picked from the oracle-signed burningman list that both traders agree on. |
+| [0008](0008-limits-deposits-activation.md) | Trade limits (1,000 USD in beta, 10,000 USD in general availability), equal security deposits, and one gate that switches MuSig on for mainnet. |
+| [0009](0009-daemon-transport-errors-distribution.md) | bisq2 talks to musigd over 127.0.0.1 with a token, errors say whether a retry is safe, and how musigd is built, signed, shipped and started. |
+
+Main parts that are designed but not built yet, from the Built columns:
+
+- bisq2 does not start musigd; the user starts it by hand (ADR-0009 D8). There is no release build of musigd (ADR-0009 D7).
+- bisq2 has no fee-rate source and sends no estimate; musigd uses a fixed rate on regtest (ADR-0003 D1).
+- Trade fee rates are 0, and the oracle publishes no burningman list yet; regtest uses a fixed developer list (ADR-0007 D1, D2, D4).
+- No consent step and no activation date, so a release build keeps MuSig off (ADR-0008 D5).
+- Keys are not yet erased after a trade is final (ADR-0004 D9, D10).
+- No chain check for arbitrators (`GetTxStatus`), so nothing pays an arbitration result yet (ADR-0005 D9, ADR-0006 D8, D9).
+
 ## Index
 
 | Number | Title | Status | Depends on |

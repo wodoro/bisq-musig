@@ -2,6 +2,38 @@
 
 Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001.
 
+## In brief
+
+**What it decides:** how long each lock on the prepared transactions is, how both traders agree on those values, and when musigd acts on its own after the trade ends or after a peer posts a Warning Tx.
+
+### Decisions
+
+| | Decision | Why | Origin | Built |
+|---|---|---|---|---|
+| D1 | All locks count blocks (relative, BIP68). No time-based or absolute locks. | Simple and predictable; matches the existing code. | Follows a maintainer | Yes |
+| D2 | Mainnet and public testnets: Warning lock W = 1440 blocks (about 10 days), Redirect lock R = 1 block, Claim lock C = 1440 blocks. Regtest: 5, 1, 5. | C goes up from the old 720: with 720, a trader who checks Bisq once a week could miss the window and lose the escrow. An uncontested claim then takes W + C, about 20 days. | W follows a maintainer placeholder; C is new | Yes |
+| D3 | The values come from the network and the protocol version only. Peers never send or adopt them; any change bumps the protocol version. A peer with other values cannot finish setup. Each trade stores its values, so a restored trade keeps them. | Nothing to negotiate means nothing to attack or get wrong. | New (derivation from the network follows a maintainer) | Yes |
+| D4 | After the seller releases its key share (message F), its musigd sends the Swap Tx itself if the buyer's key share (G) does not arrive within about a day (144 blocks), and at the latest about a day before the buyer could post a Warning Tx. A late release is still allowed; the Swap Tx then goes out at once. Release is refused once a peer's Warning Tx has confirmed or the trader decided to post its own. | The seller gets paid even if the buyer disappears, and the rule survives a restart because it lives in musigd, not in a bisq2 timer. | New; replaces bisq2's 24 h in-memory timer | Yes |
+| D5 | When the peer's Warning Tx confirms: the Penalty Tx goes out at once if the trader holds the key for it. Otherwise the Redirect Tx goes out after a short grace for pending messages (6 blocks, or sooner when bisq2 says all messages are processed), and at the latest about a day before the peer can claim. The poster's own Claim Tx goes out at the first block it is valid. | A late key share can still turn the answer into a Penalty, while the Redirect is never too late. | New | Partly: no bisq2 signal yet, so the Redirect always waits the 6 blocks |
+| D6, D7 | Housekeeping: unknown closure types return a typed error; test-only lock values stay test-only. | None needed | New | Yes |
+
+### Questions for maintainers
+
+For each question, "Today" says what the PR does now. Please reply "keep", or name the option you want; the last column says what changes then.
+
+| | Question | Today | Other options, and what they change |
+|---|---|---|---|
+| 1 | How long is the Warning lock W? | 1440 blocks (about 10 days) on every market | 1728 blocks; or a value per market, as in Bisq 1 (needs the market type passed to musigd and a protocol version bump) |
+| 2 | How long is the Claim lock C? Is "a trader checks Bisq at least once a week" the assumption we design for? | 1440 blocks, safe for a weekly check | 720 blocks (only safe if traders check at least every 4 days); or 2016 for more slack. Either is a one-constant change |
+| 3 | Who waits for the buyer's key share G after the seller releases F? | musigd, with the wait stored on disk | bisq2's existing 24 h timer (lost on restart); or send the Swap Tx with every F (no cooperative close any more) |
+| 4 | Which values do public test networks use? | The mainnet values | A shorter test profile, for faster test trades |
+| 5 | Which bisq2 event tells musigd "all pending trade messages are processed"? | None yet: musigd waits 6 blocks instead | Name an event; musigd then answers sooner after a restart |
+| 6 | Trade messages expire after 10 days, about as long as W. Should bisq2 re-send its last trade message when it reconnects? | Partly: bisq2 re-sends the account data and the taker's deposit message, but not the later messages E, F and G | Re-send the last message of every step on reconnect, in bisq2 only (no change to musigd) |
+
+### Depends on
+
+ADR-0001 (the transaction set). Fees (ADR-0003), persistence (ADR-0004) and chain watching (ADR-0005) must support these timings.
+
 ## Context
 
 This ADR sets the relative lock values of the prepared transactions per `Network` variant, the local timing policy on top of them (when the seller's SwapTx is due after message F, the response margin and the grace for pending trade messages), and how the values are agreed and checked between peers. It builds on [ADR-0001](0001-transaction-set-model.md): the 1-block Redirect lock (D2), the seller's exits after F (D3 (e)) and the confirmed-only response to a peer WarningTx (D4, D6 (c)). Fees are ADR-0003, persistence ADR-0004, chain observation and broadcast ADR-0005, limits ADR-0008 (see [README.md](README.md)).

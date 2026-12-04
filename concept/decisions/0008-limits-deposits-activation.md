@@ -2,6 +2,40 @@
 
 Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001.
 
+## In brief
+
+**What it decides:** how large a MuSig trade and its security deposits are, how a release switches MuSig on for mainnet in two phases (beta, then general availability, GA), and what a trading halt does to trades with funds in escrow.
+
+### Decisions
+
+| | Decision | Why | Origin | Built |
+|---|---|---|---|---|
+| D1 | Limits stay in USD with the existing payment rail factors and the 10 USD minimum. Maximum per trade: 1,000 USD in beta, 10,000 USD in GA, times the rail factor (500 USD for SEPA in beta). One escrow then holds at most 1,500 or 20,000 USD. Beta and GA allow BTC/fiat markets only. | A beta must limit what a bug can lose per trade. Outside BTC/fiat no buyer limit applies. | Low-limit beta follows a maintainer; the values and market rule are new | Yes |
+| D2 | Equal deposits for both traders. Beta: exactly 25%. GA: the maker picks 25% to 50%. Each deposit is at least 50,000 sat. A trade starts only if the Swap Tx fee is at most half of the seller's deposit. | A 0% deposit offer would leave the taker unprotected. The seller's exit is paid from its deposit and needs room for a fee bump. | 25% and a sat floor follow a maintainer; floor value and fee rule are new | Partly: the Swap Tx fee rule is checked in bisq2 only, not in musigd |
+| D3 | One function computes both deposits, used by setup, mediation, arbitration and the screens. A mediated payout may not pay more than proposed. | Different code paths computed deposits differently. | New; payout bound follows a maintainer | Yes |
+| D4 | Only the BTC buyer in BTC/fiat markets has a personal limit, from an imported Bisq 1 signed account age witness and the oracle-attested account age; not the reputation score. Without an attested age: the new-user tier, 10% of the GA cap. From GA the seller's node checks the buyer's limit before signing the deposit, and a trade rate limit must exist. | The check runs on the node it protects, with data the buyer cannot fake. | Follows a maintainer, but contested; the seller-side check is new | Partly: every buyer gets the new-user tier; no rate limit |
+| D5 | One gate decides if MuSig runs. Dev mode: only with a test-network musigd. Release: phase is beta or GA, an activation date fixed in code has passed, musigd reports mainnet, and the user accepted a risk notice for this phase. Each trade signs its protocol version into the contract. musigd's own mainnet switch opens last. | Dev mode trusts published dev keys, so on mainnet any peer could install its own mediator. | Activation flag and date follow a maintainer; the rest is new | Partly: no consent step and no activation date, so a release build stays off |
+| D6 | A trade is committed once its node starts signing the deposit. A halt or minimum-version alert blocks new offers, takes and setups. For committed trades, most peer messages are held and run after the alert ends; user actions are refused. musigd's chain responses always run. | Dropping a message would cost the cooperative close; holding it keeps the emergency brake. | Halt rules follow a maintainer; holding is new | Yes |
+
+### Questions for maintainers
+
+For each question, "Today" says what the PR does now. Please reply "keep", or name the option you want; the last column says what changes then.
+
+| | Question | Today | Other options, and what they change |
+|---|---|---|---|
+| 1 | Beta values: maximum per trade, and the activation date (planned: set in the beta release, at least 14 days after publication; GA no earlier than 8 weeks later). | 1,000 USD; no date set and no consent step yet, so a release build cannot switch MuSig on | Other values; one constant each |
+| 2 | Deposits: GA minimum 25% or 15%? Is a 50,000 sat floor right? | Beta build: exactly 25%, GA range 25% to 50%; 50,000 sat, so small trades start only at low fee rates | 15%; a higher floor; or a higher minimum trade |
+| 3 | Is the buyer limit model final, and how does the rate limit work if no oracle answers? | Not implemented: every buyer gets the new-user tier; no rate limit | Confirm before GA; the ADR proposes that no oracle answer means no trade |
+| 4 | Should a halt hold messages of committed trades? | Held; chain responses run | Let committed trades run on (no brake for a buggy handler) |
+| 5 | Should alerts get a protocol scope? | No: a MuSig halt also halts Bisq Easy, and vice versa | Add a scope to alerts |
+| 6 | Beta bounds each trade, not their number. Accept? | Yes | Cap open trades per node (for example 3); or the rate limit already in beta |
+| 7 | Altcoin markets at GA? | Excluded | A later ADR with their own caps |
+| 8 | A BTC ceiling against a wrong price? Bonded roles barred from dev mode? A network tag on offers? | Not implemented | Add any of them |
+
+### Depends on
+
+ADR-0001 (what one escrow risks). Uses ADR-0003, ADR-0004 and ADR-0009.
+
 ## Context
 
 This ADR settles how large a MuSig trade may be, how the security deposits are sized and derived, which account-age data limits a buyer, what keeps MuSig off until maintainers ratify the release, and what a halt or rollback does to open trades. Code was read at bisq-musig branch `feat/musig-completion` (re-read at the reconciliation, see the second revision note), and bisq2 branch `feat/musig-completion` as of the reconciliation. Files marked bisq2 are in the bisq2 repository and are cited by class file name, which is unique there, or by path from its root; all other paths are in bisq-musig. Chat logs, issues and reports are cited as data. No code was built or run.

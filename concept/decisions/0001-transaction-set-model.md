@@ -2,6 +2,40 @@
 
 Status: Proposed (needs maintainer ratification). Date: 2026-11-17.
 
+## In brief
+
+**What it decides:** which transactions a MuSig trade uses, how each is signed and locked, and how a peer is kept from blocking ("pinning") a defensive transaction.
+
+### Decisions
+
+| | Decision | Why | Origin | Built |
+|---|---|---|---|---|
+| D1 | Two ways to claim the own escrow after a Warning Tx: the Claim Tx presigned at setup, used when its fee is enough, else a script-path claim the poster builds alone at a current fee rate. | Privacy normally, and a claim that works after fees rose. | Follows a maintainer; two other maintainer texts keep only one of the two | Yes |
+| D2 | The Redirect Tx can be mined only 1 block after the Warning Tx (BIP68), on every network. | Then the peer cannot hang transactions on an unconfirmed Warning Tx to stall it, an attack that ends with the attacker taking the escrow. | Follows a maintainer; another recalled an unnamed problem with it | Yes |
+| D3 | The Swap Tx stays seller-only; the buyer signs it blind (adaptor signature). The seller also sends the hash of the Swap Tx outputs, so the buyer computes what it signs; further key checks run before any signing. After releasing its key share (message F) the seller never posts a Warning Tx. | The buyer never learns the seller's address, and the signature can only spend the seller's payout. | Blind signing follows the maintainers; the checks are new | Yes |
+| D4 | musigd signs the Penalty Tx (which takes a cheating peer's escrow) when the peer's Warning Tx confirms, at the fee rate of that moment. It keeps the full escrow key, encrypted, until a closing spend is final. It reacts to confirmed transactions only. Accepted risk: a trader whose Bisq stays closed through the claim window (about 10 days) can lose its payout to a peer posting an old Warning Tx. | A Penalty may be needed months after closure. | Follows the maintainers; signing late is new | Yes |
+| D5 | Each escrow keeps one script leaf: the poster's never-sent key share plus the claim lock. | The only claim needing neither the peer nor a presigned fee. | Follows the maintainers | Yes |
+| D6 | Warning and Redirect Tx each carry one 330 sat anchor (a small output for a fee-paying child, CPFP) that only their broadcaster can spend. The answer to a confirmed peer Warning Tx is the Penalty if the full key is held, else the Redirect with its child. The Redirect Tx is TRUC (version 3: relay rules allow one small unconfirmed child), at most 10,000 vB. | Otherwise a Redirect receiver could block the child. | Anchors follow the maintainers; TRUC is new | Yes |
+
+### Questions for maintainers
+
+For each question, "Today" says what the PR does now. Please reply "keep", or name the option you want; the last column says what changes then.
+
+| | Question | Today | Other options, and what they change |
+|---|---|---|---|
+| 1 | Does the Redirect Tx wait 1 block? A maintainer recalled a problem with it: please name it. | 1 block | No wait: only the TRUC relay rule then stops the pinning |
+| 2 | Keep both claim paths? | Both | Drop the presigned Claim Tx: less signing, but every claim shows a script on chain |
+| 3 | Must the buyer compute the Swap Tx message from the outputs hash? | Yes; without it the buyer refuses to sign | Drop it: safety rests on the key checks alone; or the buyer builds the Swap Tx (no blind signing, but it can broadcast it after F) |
+| 4 | How is a trader protected who is offline after the trade? | Not implemented: only a running Bisq with its wallet open answers | An automatic sweep of the own payout before the warning lock ends (one extra transaction); an external watchtower |
+| 5 | Who holds the full escrow key for the Penalty? | musigd; the wallet also gets the own payout key at close | The wallet alone, with the escrow script imported: one key holder |
+| 6 | Is the Redirect Tx TRUC? | Yes | A normal Redirect with a well-funded child: some pinning risk stays, bounded by trade limits |
+| 7 | Which key locks the script-path claim? No proof covers a MuSig2 key share that also signs alone. | The poster's never-sent key share | A new key per trader (one more wire field); or the wallet key of the deposit leaf (survives loss of the share) |
+| 8 | React to confirmed transactions only in the first version? | Yes, no mempool view | Also react to a Warning Tx seen in the mempool, where a backend has a mempool view |
+
+### Depends on
+
+ADR-0002 (lock values and deadlines) must be approved before release. ADR-0003 (fees, anchor keys, the Redirect fee reserve), ADR-0004 (key storage), ADR-0005 (chain watching) and ADR-0007 (Redirect receivers) build on this set.
+
 ## Context
 
 This ADR settles which transactions the trade protocol uses, how each one is signed, which relative locks they carry, which tap leaves the MuSig2 outputs commit to, and which pinning countermeasures the protocol relies on. Timelock values other than the Redirect lock, fee sourcing, persistence, chain observation and dispute payouts are left to ADR-0002 to ADR-0006, and the burningman receiver list to ADR-0007 (see [README.md](README.md)). Code was first read at branch `feat/musig-completion` on upstream 7a322e9 plus #235 and #236; file and line citations and the "at HEAD" statements were re-mapped and re-read at the reconciliation (see the second revision note), so "HEAD" below means the code at the reconciliation unless a sentence names another state. Paths are relative to the repository root unless they name bisq2 or a dependency crate. Chat logs and issue texts are cited as data.

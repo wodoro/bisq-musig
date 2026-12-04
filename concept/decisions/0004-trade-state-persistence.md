@@ -2,6 +2,42 @@
 
 Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001. Scope: persistence of `TradeModel` state and key material, the `TradeState` refactor (one Penalty closure type, `SellerReadyToRelease` to `BuyersWarning`), persistence of imported keys at import, the state side of conflicting chain events (`TradeErrorState`, D6) and the key import and closure commitments.
 
+## In brief
+
+**What it decides:** where musigd keeps trade state, keys and signed transactions, how that survives a crash, and what bisq2 keeps.
+
+### Decisions
+
+| | Decision | Why | Origin | Built |
+|---|---|---|---|---|
+| D1 | musigd stores everything needed to finish a trade. bisq2 keeps its trade data and the key shares of messages F and G. | Secrets stay in musigd; bisq2's copy is evidence. | Follows a maintainer; bisq2 keeping shares is new | Yes |
+| D2 | A separate encrypted file (SQLCipher) next to the wallet database, keyed from the wallet seed. Until the wallet is open, trade calls answer "store locked". | One password; nothing extra to rekey. | One data directory follows a maintainer; the rest is new | Yes |
+| D3 | One row per trade, committed before an answer leaves or a transaction is sent. Secret nonces (one-time MuSig values) are never written. A trade row that fails its consistency checks when musigd loads it is still watched and answered but signs nothing new; other trades run. | Disk is never behind memory. | Saving at each state follows a maintainer; the rest is new | Partly: a row that does not load is not watched; one that loads but fails a check is |
+| D4, D5 | A trade is committed, with its own key shares on disk, at `SignDepositTx`. A restart during setup aborts it and frees its coins. A setup not committed within 24 hours, or given up by bisq2 (new call `AbortTradeSetup`), is aborted. After the commit, deposit coins stay locked until the deposit or a conflicting spend is final. | A failed take frees the maker's coins at once. | Abort on restart follows a maintainer; the rest is new | Yes |
+| D6 | One Penalty closure type for both roles; a seller who is ready to release can still switch to answering the buyer's Warning Tx. State only moves forward; a closed trade only changes its closure type. Other conflicts go into a separate error state that blocks attacking moves. | The state order stays simple. | Follows a maintainer; the error type follows a tentative idea of one | Yes |
+| D7 | Every changing call is safe to repeat: same request, same answer; a different one is refused. After a restart, the own Warning Tx, custom payout signatures and share releases wait until bisq2 proves what it holds (`ReconcileTrade`). bisq2 saves each message before calling musigd. | An old restored store must not post a Warning Tx after a release. | Refusing a different repeat follows a maintainer's tentative view; the rest is new | Partly: no `ReconcileTrade`; musigd keeps the stored answer of each step in memory only, except a signed custom payout |
+| D8 | An imported key is saved before the import returns. The payout key import and every broadcast go through an outbox (pending sends, written first, resent after a restart until final). | Sending and saving cannot be one atomic step. | New | Partly: broadcasts use the outbox; the payout key import does not |
+| D9, D10 | Housekeeping: versioned schema with forward-only migrations; secrets erased once the own payout and every escrow are spent at final depth (6 blocks, ADR-0005). | None needed | New | Partly: no erasure yet |
+
+### Questions for maintainers
+
+For each question, "Today" says what the PR does now. Please reply "keep", or name the option you want; the last column says what changes then.
+
+| | Question | Today | Other options, and what they change |
+|---|---|---|---|
+| 1 | Which key encrypts the trade store? | Derived from the wallet seed | A random key in the wallet database: the store is lost with the wallet file |
+| 2 | When must own key shares be on disk? | At `SignDepositTx`; a restart during setup aborts it | At `InitTrade`: only useful if setups should survive restarts |
+| 3 | Must attacking moves wait for `ReconcileTrade` after a restart? | Not implemented: error states exist, but no `ReconcileTrade` and no stale-store check | Build the gate; or drop it and accept that an old restored store goes unnoticed |
+| 4 | Should trades be watched while bisq2 is closed or the wallet locked? | No: the store opens only with the wallet | A password-free store of public data and presigned Redirects: costs privacy |
+| 5 | What does bisq2 keep? | Both shares while the trade is open; closing it drops all key material | Keep both shares until musigd reports erasure (bisq2's plaintext store then holds half of each payout key) |
+| 6 | What if the daemon store is lost after the deposit? | Random key shares, no recovery tool; only a cooperative payout remains | Shares derived from seed and trade id; or a recovery tool in the first release |
+| 7 | May bisq2 abort a failed setup at once? | Yes, `AbortTradeSetup`, plus the 24 hour sweep | Sweep only: no new call, but a failed take locks the maker's coins up to a day |
+| 8 | The peer's Warning Tx confirms after a close whose payout is not final: when does the closure type change? | When the answer confirms | At once, as the ADR's table says; bisq2 then sees the Warning path sooner |
+
+### Depends on
+
+ADR-0001 (what must be stored). ADR-0002, ADR-0003, ADR-0005 and ADR-0009 rely on this store for timings, coin reservations, final depth, the outbox and error reasons.
+
 ## Context
 
 This ADR settles where musigd keeps per-trade state, keys, signatures and presigned txs, how that store is encrypted and kept consistent across crashes, how conflicting chain events are represented (`TradeErrorState`), how the stored form is versioned, and what bisq2 keeps. Chain observation and broadcast stay with ADR-0005. Code was read at musig (re-read at the reconciliation, see the revision note) and bisq2 (`feat/musig-completion`, as of the reconciliation); paths are relative to the musig root unless they start with `bisq2`. Nothing was built or run.

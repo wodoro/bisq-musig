@@ -2,6 +2,44 @@
 
 Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001. Scope: the custom payout design questions of bisq2#4888, its later iterations (retry, restart, stalled peer), payout validation and undistributed arbitration funds, the arbitration mechanics on the Rust side, readjusting a custom payout, the peer PSBT that reaches a seller after message F, and the CustomPayoutTx commitment. The security deposit amounts are ADR-0008 D3's and only cited by the pot check of D2; the fee rate source is ADR-0003 D7's and cited in D3.
 
+## In brief
+
+**What it decides:** how a mediator's suggested split becomes a payout both traders sign and publish safely, and what arbitration means once the Redirect Tx sent the escrow to the burningmen (DAO contributors paid from fees, see ADR-0007).
+
+### Decisions
+
+| | Decision | Why | Origin | Built |
+|---|---|---|---|---|
+| D1 | Accepting the mediator's result means signing the payout. musigd signs only before the seller's key share release (message F), with the Deposit Tx confirmed and both escrow outputs unspent. | A signature cannot be taken back, so all checks run before it. | Follows a maintainer; daemon checks new | Yes |
+| D2 | Only a result paying out the whole escrow reaches musigd. musigd checks dust and fee before signing; bisq2 checks the returned amounts again. | The call carries only the seller's amount, so a shortfall would silently go to the buyer. | Follows a maintainer; checks new | Yes |
+| D3 | One fee rate for both traders, sent in the request, between floor and cap, not below the node's relay minimum, fee at most 5% of the escrow. A preview call shows the tx without signing. The seller pays half the fee rounded down. | Both traders must build the same tx. A draft can change; a signature cannot. | Split follows a maintainer; rate rules new | Yes |
+| D4 | At most one payout signature per trade. The same request again returns it; other values are an error. A request older than 60 s never signs. | Each extra signed version is a payout the peer could publish. | Follows a maintainer; replay rules new | Yes |
+| D5 | The finalizer takes only the peer's two signatures, verifies the whole tx, stores and publishes it, then closes. The other trader closes at the first confirmation. musigd watches until the spend is final (6 blocks). | A peer's PSBT is untrusted input. | New ("closes there and then" follows a maintainer) | Yes |
+| D6 | Nothing happens automatically on a stalled or rejected payout; no timeout signs or sends anything. The exit is the trader's own Warning Tx once the warning lock expires. | Signing and sending stay the user's decision. | Follows a maintainer | Yes |
+| D7 | A seller signs the payout or releases message F, never both. A buyer that signed the payout ignores a late F. | After F, a payout can never get both signatures. | Follows a maintainer | Yes |
+| D8 | Arbitration on chain is the Warning Tx answered by the Redirect Tx. The arbitrator holds no key and signs no transaction; its result is a reimbursement paid outside the trade. | No third party controls user funds. | Follows a maintainer; the reimbursement reading is new | Partly: nothing pays a result yet |
+| D9 | A nonzero arbitration payout needs the arbitrator's own chain check: a final Redirect of this trade to the right receivers, payouts at most what arrived, proof each payee was in the trade, no earlier case. Until then nothing is paid. | No paying twice or to a stranger. | New | Not yet: no chain check |
+| D10 | An arbitration result pays the two traders together at most the escrow, never more. What is not awarded is not paid out. | The trade never pays out more than it put at risk. | Follows a maintainer; the rest is new | Yes |
+
+### Questions for maintainers
+
+For each question, "Today" says what the PR does now. Please reply "keep", or name the option you want; the last column says what changes then.
+
+| | Question | Today | Other options, and what they change |
+|---|---|---|---|
+| 1 | Finalization: the finalizer closes at publication, the other trader at one confirmation, no second signature. Right? | Yes | Both close on confirmation; or allow signing again (the peer then publishes the version it prefers) |
+| 2 | Which fee rate does the payout use? | The request's rate; bisq2 sends the rate agreed at trade start | musigd accepts only that agreed rate (one check); or a rate the mediator signs |
+| 3 | May a buyer sign after starting the fiat payment? A paid seller then picks the better outcome. | Yes, with no specific warning | Add a warning; or no buyer signing once payment started (most payment disputes then go to arbitration) |
+| 4 | Should a buyer that signed keep the seller's key share from a late message F? | Not implemented: the buyer ignores F | Keep it, to answer a seller's Warning Tx with the Penalty Tx; needs a new daemon setter |
+| 5 | How is an arbitration result paid? | Not implemented: nothing pays a result | An arbitrator fronts funds, or a DAO process pays |
+| 6 | Arbitration without mediation? | No: it needs a closed mediation | Allow it after a final Redirect, once the D9 checks exist |
+| 7 | What if a small share would be dust after its fee? | musigd refuses; exits are arbitration, normal completion, or the Warning Tx | The mediator reissues the result with that amount moved to the other side (needs a one-output payout) |
+| 8 | How low may the payout rate be? At the relay minimum it may stay unconfirmed until the peer's Warning Tx wins against an offline trader. | musigd refuses rates below its node's relay minimum | A minimum from the live fee estimate; an alert for a long-unconfirmed payout; or accept the risk within trade limits |
+
+### Depends on
+
+ADR-0001 (the transaction set); also ADR-0003 (fees), ADR-0004, ADR-0005, ADR-0007 and ADR-0008.
+
 ## Context
 
 This ADR settles the mediated custom payout (`SignCustomPayoutTx`, `CustomCloseTrade`), its validation and stall handling, and the arbitrator's role once the 2-of-2 is unresolvable and the escrow went to the burningmen (BM). Transactions, locks and the WarningTx response are ADR-0001's. Code was read, not built or run, at bisq-musig `feat/musig-completion` (re-read at the reconciliation, see the revision note) and bisq2 `feat/musig-completion` as of the reconciliation, with dependencies at the `Cargo.lock` versions (bitcoin 0.32.102, bdk_wallet 3.1.0, miniscript 12.3.7). "Fails at HEAD" means expected from reading, not run. Chats and issues are cited as data. Notation follows ADR-0001 (BP, SP, messages E, F, G). The bisq2 specs `docs/specs/trade/mu_sig/mediation/custom-payout-settlement.md` and `custom-payout-interface.md` are cited as `settlement.md` and `interface.md`.

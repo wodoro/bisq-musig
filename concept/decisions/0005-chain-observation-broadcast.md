@@ -2,6 +2,43 @@
 
 Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001 (Proposed). Scope: the chain observation API, mock and real chain integration of the protocol, the chain side of conflicting chain events, the daemon broadcast of deposit, swap and custom payout txs, coin recovery after a failed broadcast, broadcast and persistence order, and the SwapTx broadcast.
 
+## In brief
+
+**What it decides:** how musigd watches the chain, reports to bisq2, and sends trade transactions, including the answer to a peer's Warning Tx, with no client connected.
+
+### Decisions
+
+| | Decision | Why | Origin | Built |
+|---|---|---|---|---|
+| D1 | musigd sends every chain-triggered transaction itself (deposit, reclaim, Redirect, Penalty, Claim, the seller's Swap Tx when due, custom payout). bisq2 owns user decisions. New call `PublishWarningTx`, refused once the own key share was released. | Every step through Java is another way to miss a deadline. | Maintainer documents differ; this follows the one that puts it in Rust | Yes |
+| D2 | musigd watches spends of outputs, not txids, and one function names every spend; an unknown spend raises an alert. A Warning Tx ends only the payout watches; its escrow stays watched. | The Swap Tx and a re-signed Penalty have no txid known in advance. | Watching any deposit spend follows a maintainer; the rest is new | Yes |
+| D3 | Default backend: compact block filters (CBF: no scripts sent to a server, no mempool) on one long-running node. On mainnet at least 2 peers from distinct network groups (address ranges, as Bitcoin Core groups its peers) must agree on filter headers. A Bitcoin Core node is the other backend; no Electrum. | Privacy. | CBF follows maintainers; the quorum is new | Partly: the CBF trade watcher is the default on regtest only, else a Bitcoin Core node; no network-group rule |
+| D4 | Answers start at 1 confirmation. Watches end, keys are erased and coins freed only at final depth, 6 blocks (about an hour). Chain facts are recomputed at every tip; trade state only moves forward. | A key erased too early turns a short reorg into a lost escrow. | 1 confirmation follows a maintainer; the rest is new | Partly: no key erasure yet |
+| D5 | One stream per trade (`SubscribeTradeChainStatus`) of complete snapshots, with obligations, deadlines and alerts. No secrets. | Safe across reconnects. | Streaming follows a maintainer; snapshots are new | Partly: snapshots hold chain facts and alerts only, no obligations or deadlines; alerts are kept in memory |
+| D6 | The chain, not the node's answer, shows whether a send worked. A parent that needs a fee child goes as a package, with fallbacks. An alert fires near a deadline whatever the send said. Both traders send the deposit. | On CBF a send always "succeeds". | Packages follow a maintainer; the rest is new | Partly: only the taker sends the deposit, and that call waits for the node; no deadline alert |
+| D7 | One pure function picks due actions at every tip and at start. A Redirect waits until bisq2 confirms it processed pending messages (`AckObligations`) or a grace period ends. A deposit not confirmed 144 blocks (about a day) after `SignDepositTx` is reclaimed to an own address. | A missed event is found again at the next tip. | The reclaim follows a maintainer; the rest is new | Partly: no `AckObligations`; grace only |
+| D8 | Each trade transaction is saved before its first send and resent at every block until final. No lock an answer needs is held across a network call. Wallet payments keep their record-first order. | Sending and saving cannot be one atomic step. | Record-first follows a maintainer; the rest is new | Yes |
+| D9 | A read-only `GetTxStatus` from musigd's own chain view, for arbitrators. | Arbitrators need a chain view no trader can fake. | New | Not yet |
+
+### Questions for maintainers
+
+For each question, "Today" says what the PR does now. Please reply "keep", or name the option you want; the last column says what changes then.
+
+| | Question | Today | Other options, and what they change |
+|---|---|---|---|
+| 1 | Final depth, and when may fiat payment start? | Final depth 6 blocks; payment after 1 confirmation of the deposit | A later payment start: fewer reorg cases, slower trades |
+| 2 | Should anything watch trades while bisq2 is closed? | No: musigd runs only with bisq2 and an unlocked wallet | Always-on watching (a watchtower) |
+| 3 | How much do we trust CBF peers on mainnet? | 2 agreeing peers on distinct IP addresses (wallet sync). The CBF trade watcher runs on regtest only; elsewhere a Bitcoin Core node | Add the network-group rule; or more peers. Colluding peers stay undetectable |
+| 4 | Ack handshake or grace only before a Redirect? | Grace only: no `AckObligations` yet | The handshake: Redirect and Swap Tx go out sooner |
+| 5 | Should the maker also send the deposit? | Not implemented: only the taker sends it | Maker sends too: needs a setup message change |
+| 6 | Deposit reclaim: automatic after 144 blocks, built once? | Yes, automatic, built once and resent | Rebuild at a rising rate; or a user action |
+| 7 | How do we stop a wallet sync from blocking trade calls? | A sync locks the wallet only to copy and apply its results, not during the filter scan | A cap on sync time (a cut sync keeps nothing); or one CBF node for wallet and watcher |
+| 8 | Where do arbitrators get their chain view? | Not implemented: no `GetTxStatus`; the arbitrator signs a result with no chain check, and nothing pays it | `GetTxStatus` on a watch-only musigd; or an arbitrator-run Bitcoin Core node |
+
+### Depends on
+
+ADR-0001 (what to answer), ADR-0002 (deadlines, grace, the 144 block timeout), ADR-0003 (fees, reserve, coin reservations), ADR-0004 (the store).
+
 ## Context
 
 This ADR decides how the daemon observes the chain, reports to bisq2, broadcasts trade txs and keeps answering a peer's WarningTx as ADR-0001 requires. Code was read at `feat/musig-completion` (the `chain`, `wallet`, `rpc` and `protocol` crates were unchanged between the first reading and the ADR-0001 reading; re-read at the reconciliation, see the revision note), and bisq2 at `feat/musig-completion` as of the reconciliation. Paths are relative to the musig root unless they start with `bisq2` or name a dependency crate (read at the `Cargo.lock` versions). Nothing was built or run. Bitcoin Core behaviour is taken from its documentation and unverified; the decisions hold whichever way the node answers, and regtest invariants pin it. Chats and issues are cited as data.

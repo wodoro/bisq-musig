@@ -2,6 +2,42 @@
 
 Status: Proposed (needs maintainer ratification). Date: 2026-11-17. Depends on: ADR-0001.
 
+## In brief
+
+**What it decides:** how the trade fee is paid, which burningman (BM, a DAO contributor paid from fees and redirected escrows) gets it, and how both traders agree on the BM list the Redirect Tx pays.
+
+### Decisions
+
+| | Decision | Why | Origin | Built |
+|---|---|---|---|---|
+| D1 | The trade fee is at most one plain output of the Deposit Tx, paying one BM, funded by the seller's half. | Paid with the trade, already in the Rust code. Cost: as in Bisq 1, the tx is recognisable. | Follows a maintainer; others proposed alternatives | Partly: fee rates are 0, so no fee output yet |
+| D2 | Maker and taker each pay a fee, as in Bisq 1, from one bisq2 function of the contract amount. bisq2 moves the buyer's fee into musigd's inputs (more buyer deposit, less trade amount), so the escrow outputs stay as without a fee. | Maintainers' model, no Rust change. Mediators keep using contract amounts. | Follows a maintainer; mapping rules new | Partly: rates are 0 |
+| D3 | The fee receiver is a weighted pick by BM share, from a seed of the snapshot hash and the trade ID. | Anyone can check it. A BM taker with a modified client can steer the fee of its own trades to itself; traders lose nothing. | New | Yes |
+| D4 | The only BM source is the oracle-signed list from the Bisq 1 bridge. A list is unusable if empty, malformed, too old, or its kept shares sum too low; two different oracle lists for one height make that height unusable. Without a usable list there are no MuSig trades. | Fail closed. Maintainers accepted oracle trust. | Oracle source follows a maintainer; rules new | Partly: the oracle publishes no lists yet; regtest uses a fixed developer list |
+| D5 | The taker puts the snapshot height and hash into the contract. The maker accepts only the same list at one of its two newest heights; on a mismatch the taker retries once with its second newest. Snapshot, fees and receiver are fixed at take time. Java computes the Redirect list; Rust checks the total. | Peers and arbitrator use the same data. | Java computation follows a maintainer; rest new | Partly: the taker does not retry |
+| D6 | At most 229 Redirect receivers, so the Redirect stays under 40,000 weight units (the limit for TRUC, version 3, transactions) with a one-byte output count. musigd refuses longer lists before signing. | A long list could make the Redirect non-standard. | Check follows a maintainer; values new | Yes |
+| D7 | Included shares must sum to at least a minimum, or the setup is refused. A remainder receiver takes the gap once maintainers name one. The legacy BM donation addresses are not MuSig receivers. | Spreading the gap without limit lifts every BM above its cap. | Mixed: maintainers differ on a hard-coded bin | Yes |
+| D8 | BMs may trade; the design assumes a peer may control a Redirect or fee output. Before a nonzero arbitration payout the arbitrator recomputes the receivers from its own snapshot and the confirmed Redirect. | Addresses carry no identity, so exclusion cannot be enforced. | New | Not yet: the check exists, but nothing calls it |
+
+### Questions for maintainers
+
+For each question, "Today" says what the PR does now. Please reply "keep", or name the option you want; the last column says what changes then.
+
+| | Question | Today | Other options, and what they change |
+|---|---|---|---|
+| 1 | Which fee mechanism, and is a fee needed in the first release (2.2.0)? | A fee output in the Deposit Tx; with rates of 0 no fee is charged yet | Silent payments (no code yet); fee txs outside the trade (need coin reservation first); or no fee in 2.2.0 |
+| 2 | Fee rates, floor and cap: protocol constants or DAO parameters? | bisq2 constants: rates 0, floor 546 sat, total fee bound 0 | Set rates (a protocol version bump); or DAO parameters from the oracle |
+| 3 | Accept that a BM taker can steer its own trades' fees? | Yes, the seeded pick | A commit-reveal seed (reorders setup); or split the fee over all BMs (many tiny outputs) |
+| 4 | Should a remainder receiver exist, with which address? | None on any network | A bisq2 constant per network (a maintainer's suggestion); or oracle data the DAO can change. Without one, a large share gap blocks mainnet |
+| 5 | Which share minimum? Refusing some small trades: acceptable? | 0.9; real bridge output not measured | Lower passes more lists but lifts BMs further above their cap |
+| 6 | Snapshot age and rollout | Lists older than 7 days are unusable. The oracle does not publish the lists yet; regtest uses a fixed developer list | Another age; a chain-height bound; a minimum client version before publishing |
+| 7 | Oracle trust: one key or two, and halt on conflict? | One key is enough; conflicting lists stop that height | Require two matching oracle lists; or no halt |
+| 8 | Snapshot hash format? | A byte format of its own | Add floating point to bisq2's canonical encoding |
+
+### Depends on
+
+ADR-0001 (the transaction set and the TRUC Redirect); also ADR-0003, ADR-0004 and ADR-0008. ADR-0006 uses the receiver check.
+
 ## Context
 
 This ADR settles how a MuSig trade pays its trade fee, where the burningman (BM) receiver list for the RedirectTx and for the trade fee comes from in bisq2, how both peers derive identical outputs from it, which caps apply, and whether a BM may trade. ADR-0001 leaves these points to this ADR (its Open point 7). Code was read at bisq-musig `feat/musig-completion` (re-read at the reconciliation, see the revision note) and bisq2 `feat/musig-completion` as of the reconciliation. Unprefixed paths are bisq-musig paths. Chats and issues are cited as data. No code was built or run.
